@@ -1,0 +1,174 @@
+# Emulated Antigravity installer (Windows 10/11).
+# One command (PowerShell):
+#   irm https://raw.githubusercontent.com/lflowers01/emulated-antigravity/main/install.ps1 | iex
+# Re-running it updates an existing install and keeps your sign-in.
+# Unofficial student project; not affiliated with Purdue University or Google.
+
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$Repo = 'lflowers01/emulated-antigravity'
+$Dir = if ($env:EMULATED_ANTIGRAVITY_DIR) { $env:EMULATED_ANTIGRAVITY_DIR } else { Join-Path $env:LOCALAPPDATA 'EmulatedAntigravity' }
+
+function Step($msg) { Write-Host "`n==> $msg" -ForegroundColor Yellow }
+function Done($msg) { Write-Host "    $msg" -ForegroundColor DarkGray }
+function Fail($msg) { Write-Host "`nInstall failed: $msg" -ForegroundColor Red; throw $msg }
+
+Write-Host "Emulated Antigravity: Gemini Enterprise models in Google Antigravity" -ForegroundColor White
+Write-Host "Unofficial student project. Not affiliated with Purdue University or Google." -ForegroundColor DarkGray
+Write-Host "Install folder: $Dir" -ForegroundColor DarkGray
+
+# --- 1. Python 3.10+ -----------------------------------------------------------------------
+function Find-Python {
+    # returns the full path of a python.exe >= 3.10 (skips the Microsoft Store stub)
+    $candidates = New-Object System.Collections.Generic.List[string]
+    foreach ($cmd in @('py', 'python')) {
+        $c = Get-Command $cmd -ErrorAction SilentlyContinue
+        if ($c -and $c.Source -notlike '*WindowsApps*') { $candidates.Add($c.Source) }
+    }
+    Get-ChildItem "$env:LOCALAPPDATA\Programs\Python\Python3*\python.exe" -ErrorAction SilentlyContinue |
+        Sort-Object FullName -Descending | ForEach-Object { $candidates.Add($_.FullName) }
+    foreach ($exe in $candidates) {
+        $pyArgs = @(); if ($exe -like '*\py.exe') { $pyArgs = @('-3') }
+        try {
+            $out = @(& $exe @pyArgs -c "import sys; print(sys.executable); print(sys.version_info >= (3, 10))" 2>$null)
+            if ($LASTEXITCODE -eq 0 -and $out.Count -ge 2 -and $out[1] -eq 'True') { return $out[0] }
+        } catch {}
+    }
+    return $null
+}
+
+Step "Checking Python"
+$Python = Find-Python
+if (-not $Python) {
+    Done "Python 3.10+ not found; installing Python 3.12 for this user with winget..."
+    if (Get-Command winget -ErrorAction SilentlyContinue) {
+        winget install -e --id Python.Python.3.12 --scope user --silent --accept-package-agreements --accept-source-agreements | Out-Host
+    } else {  # no winget (e.g. Windows Sandbox, some LTSC builds): official python.org installer, per-user
+        $pyExe = Join-Path $env:TEMP 'python-3.12.10-amd64.exe'
+        Invoke-WebRequest 'https://www.python.org/ftp/python/3.12.10/python-3.12.10-amd64.exe' -OutFile $pyExe -UseBasicParsing
+        Start-Process $pyExe -ArgumentList '/quiet', 'InstallAllUsers=0', 'PrependPath=1', 'Include_test=0' -Wait
+    }
+    $Python = Find-Python
+    if (-not $Python) { Fail "Python installed but not found. Open a new PowerShell window and run the installer again." }
+}
+Done "Python: $Python"
+
+# --- 2. Stop a running copy (exes are locked while running) --------------------------------
+Step "Stopping any running connector"
+Get-Process EmulatedAntigravityTray -ErrorAction SilentlyContinue | Stop-Process -Force
+try { Invoke-WebRequest -Method Post -Uri 'http://127.0.0.1:48765/shutdown' -UseBasicParsing -TimeoutSec 3 | Out-Null } catch {}
+Start-Sleep -Seconds 1
+
+# --- 3. Get the code -----------------------------------------------------------------------
+Step "Downloading Emulated Antigravity"
+New-Item -ItemType Directory -Force $Dir | Out-Null
+$src = $null
+if ($PSScriptRoot -and (Test-Path (Join-Path $PSScriptRoot 'gemproxy.py'))) {
+    $src = $PSScriptRoot   # running from a cloned/unzipped copy
+    Done "Using local copy at $src"
+} else {
+    $tmp = Join-Path $env:TEMP ("emulated-antigravity-" + [guid]::NewGuid())
+    New-Item -ItemType Directory -Force $tmp | Out-Null
+    $zip = Join-Path $tmp 'src.zip'
+    Invoke-WebRequest "https://github.com/$Repo/archive/refs/heads/main.zip" -OutFile $zip -UseBasicParsing
+    Expand-Archive $zip -DestinationPath $tmp -Force
+    $src = (Get-ChildItem $tmp -Directory | Select-Object -First 1).FullName
+}
+if ($src -ne $Dir) {
+    foreach ($item in @('gemproxy.py', 'agy-gemini.cs', 'EmulatedAntigravityTray.cs', 'agy-settings.json', 'README.md', 'install.ps1', 'assets', 'tests')) {
+        $p = Join-Path $src $item
+        if (Test-Path $p) { Copy-Item $p -Destination $Dir -Recurse -Force }
+    }
+}
+Done "Files in $Dir"
+
+# --- 4. Python packages + headless Firefox -------------------------------------------------
+Step "Installing Playwright + Firefox (headless browser that holds your sign-in)"
+& $Python -m pip install --user --disable-pip-version-check -q "playwright>=1.45" | Out-Host
+if ($LASTEXITCODE -ne 0) { Fail "pip install playwright failed" }
+& $Python -m playwright install firefox | Out-Host
+if ($LASTEXITCODE -ne 0) { Fail "playwright install firefox failed" }
+
+# --- 5. Antigravity CLI (agy) --------------------------------------------------------------
+Step "Checking the Antigravity CLI (agy)"
+function Find-Agy {
+    $p = Join-Path $env:LOCALAPPDATA 'agy\bin\agy.exe'
+    if (Test-Path $p) { return $p }
+    $c = Get-Command agy -ErrorAction SilentlyContinue
+    if ($c) { return $c.Source }
+    return $null
+}
+$Agy = Find-Agy
+if (-not $Agy) {
+    Done "Not found; running Google's official installer (https://antigravity.google/cli/install.ps1)..."
+    Invoke-RestMethod https://antigravity.google/cli/install.ps1 | Invoke-Expression
+    $Agy = Find-Agy
+    if (-not $Agy) { Fail "Antigravity CLI install did not produce agy.exe. Install it from https://antigravity.google and run this again." }
+}
+Done "agy: $Agy ($(& $Agy --version))"
+
+# --- 6. Build the two small Windows programs ------------------------------------------------
+Step "Building launcher and tray app"
+$csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+if (-not (Test-Path $csc)) { $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe' }
+if (-not (Test-Path $csc)) { Fail ".NET Framework 4 compiler (csc.exe) not found; it ships with Windows 10/11." }
+Push-Location $Dir
+try {
+    # T3 Code only accepts a custom Antigravity binary named agy.exe; bin\ is not on PATH.
+    New-Item -ItemType Directory -Force bin | Out-Null
+    # a terminal session may still be running the old exes: Windows can rename a running exe but not overwrite it
+    Get-ChildItem bin\*.old-*.exe, *.old-*.exe -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+    $stamp = [DateTime]::Now.Ticks
+    foreach ($exe in @('bin\agy.exe', 'EmulatedAntigravityTray.exe')) {
+        if (Test-Path $exe) { try { Remove-Item $exe -Force -ErrorAction Stop } catch { Rename-Item $exe "$exe.old-$stamp.exe" } }
+    }
+    & $csc /nologo /out:bin\agy.exe agy-gemini.cs | Out-Host
+    if ($LASTEXITCODE -ne 0) { Fail "building bin\agy.exe failed" }
+    & $csc /nologo /target:winexe /r:System.Windows.Forms.dll /r:System.Drawing.dll /out:EmulatedAntigravityTray.exe EmulatedAntigravityTray.cs | Out-Host
+    if ($LASTEXITCODE -ne 0) { Fail "building EmulatedAntigravityTray.exe failed" }
+} finally { Pop-Location }
+
+# --- 7. Config ------------------------------------------------------------------------------
+$cfgScript = @'
+import json, sys, pathlib
+f = pathlib.Path(sys.argv[1])
+try: c = json.loads(f.read_text(encoding="utf-8"))
+except Exception: c = {}
+c.update(python=sys.argv[2], agy=sys.argv[3])
+c.setdefault("full_access", True)  # terminal agent runs tools without approval prompts; set false to be asked
+f.write_text(json.dumps(c, indent=2), encoding="utf-8")
+'@
+& $Python -c $cfgScript (Join-Path $Dir 'config.json') $Python $Agy
+if ($LASTEXITCODE -ne 0) { Fail "writing config.json failed" }
+
+# --- 8. Sign in ----------------------------------------------------------------------------
+if (-not (Test-Path (Join-Path $Dir 'profile'))) {
+    Step "Sign in: a Firefox window will open. Sign in with your Purdue account (Gemini Enterprise)."
+    & $Python (Join-Path $Dir 'gemproxy.py') login
+    if ($LASTEXITCODE -ne 0) { Write-Host "    Sign-in didn't finish. You can do it later from the tray icon: Sign in / switch account." -ForegroundColor Red }
+} else { Step "Already signed in (keeping your saved session)" }
+
+# --- 9. T3 Code (optional GUI) -------------------------------------------------------------
+if (Test-Path (Join-Path $env:USERPROFILE '.t3\userdata\settings.json')) {
+    Step "T3 Code found: adding the 'Emulated Antigravity' provider"
+    & $Python (Join-Path $Dir 'gemproxy.py') setup-t3 | Out-Host
+} else { Done "T3 Code not found (optional). Later: tray menu -> Add to T3 Code." }
+
+# --- 10. Startup + Start menu ---------------------------------------------------------------
+Step "Adding Start menu shortcuts and starting with Windows"
+$tray = Join-Path $Dir 'EmulatedAntigravityTray.exe'
+New-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'EmulatedAntigravity' -Value "`"$tray`"" -PropertyType String -Force | Out-Null
+$menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'Emulated Antigravity'
+New-Item -ItemType Directory -Force $menu | Out-Null
+$sh = New-Object -ComObject WScript.Shell
+$l = $sh.CreateShortcut((Join-Path $menu 'Emulated Antigravity.lnk')); $l.TargetPath = $tray; $l.Arguments = '--show'; $l.WorkingDirectory = $Dir; $l.Save()
+$l = $sh.CreateShortcut((Join-Path $menu 'Emulated Antigravity (terminal).lnk')); $l.TargetPath = (Join-Path $Dir 'bin\agy.exe'); $l.WorkingDirectory = $env:USERPROFILE; $l.Save()
+
+Start-Process $tray -ArgumentList '--show'
+
+Write-Host "`nDone." -ForegroundColor Green
+Write-Host "  - The flower icon in your system tray shows the connector's health (hover it; click for details)."
+Write-Host "  - Terminal: Start menu -> 'Emulated Antigravity (terminal)', or run: `"$Dir\bin\agy.exe`""
+Write-Host "  - T3 Code: pick the 'Emulated Antigravity' provider (restart T3 Code if it doesn't show up)."
+Write-Host "  - Full access is on: the terminal agent edits files and runs commands without asking."
+Write-Host "    To be asked first, set `"full_access`": false in $Dir\config.json."

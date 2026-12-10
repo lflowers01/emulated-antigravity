@@ -1,0 +1,17 @@
+# Allowlist: this folder also holds a signed-in browser profile, cookies and logs. Never publish those.
+*
+!.gitignore
+!README.md
+!LICENSE
+!install.ps1
+!gemproxy.py
+!agy-gemini.cs
+!EmulatedAntigravityTray.cs
+!agy-settings.json
+!assets/
+!assets/flower.png
+!tests/
+!tests/test_proxy.py
+!tests/test_session_cleanup.py
+!tests/acp_probe.py
+!tests/test_parser.py

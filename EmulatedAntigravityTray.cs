@@ -1,0 +1,481 @@
+// Emulated Antigravity tray app: keeps the gemproxy connector running and shows its health.
+// OLED black + Purdue old gold. C# 5 only (built with the csc.exe that ships with Windows).
+// Unofficial student project; not affiliated with Purdue University or Google.
+using System;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.IO;
+using System.Net;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+static class Theme {
+    public static readonly Color Bg = Color.Black;
+    public static readonly Color Panel = Color.FromArgb(14, 14, 14);
+    public static readonly Color Line = Color.FromArgb(38, 38, 38);
+    public static readonly Color Text = Color.FromArgb(235, 235, 235);
+    public static readonly Color Dim = Color.FromArgb(140, 140, 140);
+    public static readonly Color Gold = Color.FromArgb(207, 185, 145);  // Purdue old gold #CFB991
+    public static readonly Color Ok = Color.FromArgb(80, 200, 120);
+    public static readonly Color Warn = Color.FromArgb(230, 170, 60);
+    public static readonly Color Bad = Color.FromArgb(230, 80, 80);
+}
+
+class DarkColors : ProfessionalColorTable {
+    public override Color ToolStripDropDownBackground { get { return Theme.Panel; } }
+    public override Color MenuItemSelected { get { return Color.FromArgb(40, 36, 28); } }
+    public override Color MenuItemBorder { get { return Theme.Gold; } }
+    public override Color MenuBorder { get { return Theme.Line; } }
+    public override Color ImageMarginGradientBegin { get { return Theme.Panel; } }
+    public override Color ImageMarginGradientMiddle { get { return Theme.Panel; } }
+    public override Color ImageMarginGradientEnd { get { return Theme.Panel; } }
+    public override Color SeparatorDark { get { return Theme.Line; } }
+    public override Color SeparatorLight { get { return Theme.Line; } }
+    public override Color CheckBackground { get { return Color.FromArgb(40, 36, 28); } }
+    public override Color CheckSelectedBackground { get { return Color.FromArgb(60, 52, 36); } }
+}
+
+class Health {
+    public string Status = "offline", Account, LastModel, LastError;
+    public int Requests, Errors, Blocked, Busy, Uptime;
+    public double LastRequest;
+
+    static string S(string json, string key) {
+        var m = Regex.Match(json, "\"" + key + "\"\\s*:\\s*(null|\"((?:[^\"\\\\]|\\\\.)*)\"|[-\\d.]+)");
+        if (!m.Success || m.Groups[1].Value == "null") return null;
+        return m.Groups[2].Success ? Regex.Unescape(m.Groups[2].Value) : m.Groups[1].Value;
+    }
+    static int I(string json, string key) { double d; return double.TryParse(S(json, key), out d) ? (int)d : 0; }
+
+    public static Health Fetch(int port) {
+        var h = new Health();
+        try {
+            var req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + port + "/health");
+            req.Timeout = 2000;
+            using (var r = req.GetResponse())
+            using (var sr = new StreamReader(r.GetResponseStream())) {
+                var j = sr.ReadToEnd();
+                h.Status = S(j, "status") ?? "unknown"; h.Account = S(j, "account");
+                h.LastModel = S(j, "last_model"); h.LastError = S(j, "last_error");
+                h.Requests = I(j, "requests"); h.Errors = I(j, "errors"); h.Blocked = I(j, "blocked");
+                h.Busy = I(j, "busy"); h.Uptime = I(j, "uptime");
+                double lr; h.LastRequest = double.TryParse(S(j, "last_request"), out lr) ? lr : 0;
+            }
+        } catch { }
+        return h;
+    }
+
+    public string Label {
+        get {
+            if (Status == "ready" && Busy > 0) return "Working";
+            switch (Status) {
+                case "ready": return "Ready";
+                case "starting": return "Starting";
+                case "signed_out": return "Signed out";
+                case "error": return "Error";
+                case "offline": return "Stopped";
+                default: return Status;
+            }
+        }
+    }
+    public Color Dot {
+        get {
+            if (Status == "ready") return Busy > 0 ? Theme.Gold : Theme.Ok;
+            if (Status == "starting") return Theme.Warn;
+            if (Status == "offline") return Theme.Dim;
+            return Theme.Bad;
+        }
+    }
+    public string Ago {
+        get {
+            if (LastRequest <= 0) return "never";
+            var s = (int)((DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalSeconds - LastRequest);
+            return s < 60 ? s + "s ago" : s < 3600 ? (s / 60) + "m ago" : (s / 3600) + "h ago";
+        }
+    }
+}
+
+class TrayApp : ApplicationContext {
+    const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run", RunName = "EmulatedAntigravity";
+    readonly string dir = AppDomain.CurrentDomain.BaseDirectory;
+    readonly NotifyIcon icon = new NotifyIcon();
+    readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+    readonly Bitmap flower;
+    Health health = new Health();
+    string lastStatus = "";
+    bool busyAction, stoppedByUser;
+    StatusForm form;
+    ToolStripMenuItem miStatus, miStartStop, miStartup;
+
+    public int Port { get { int p; return int.TryParse(ConfigValue("port"), out p) ? p : 48765; } }
+
+    public TrayApp() {
+        var forceHandle = ui.Handle;
+        flower = File.Exists(Path.Combine(dir, @"assets\flower.png")) ? new Bitmap(Path.Combine(dir, @"assets\flower.png")) : null;
+        var menu = new ContextMenuStrip { Renderer = new ToolStripProfessionalRenderer(new DarkColors()), ShowImageMargin = false };
+        menu.ForeColor = Theme.Text;
+        miStatus = new ToolStripMenuItem("Emulated Antigravity") { Enabled = false };
+        miStartStop = new ToolStripMenuItem("Stop connector", null, delegate { ToggleProxy(); });
+        miStartup = new ToolStripMenuItem("Start with Windows", null, delegate { SetStartup(!StartupEnabled()); }) { CheckOnClick = false };
+        menu.Items.AddRange(new ToolStripItem[] {
+            miStatus,
+            new ToolStripSeparator(),
+            new ToolStripMenuItem("Status && settings...", null, delegate { ShowForm(); }),
+            new ToolStripMenuItem("Open Antigravity (terminal)", null, delegate { OpenTerminal(); }),
+            new ToolStripSeparator(),
+            miStartStop,
+            new ToolStripMenuItem("Sign in / switch account...", null, delegate { SignIn(false); }),
+            new ToolStripMenuItem("Sign out", null, delegate { SignOut(); }),
+            new ToolStripSeparator(),
+            new ToolStripMenuItem("Open log", null, delegate { OpenFile("proxy.log"); }),
+            new ToolStripMenuItem("Open last prompt", null, delegate { OpenFile("last_prompt.txt"); }),
+            new ToolStripMenuItem("Open Gemini Enterprise (web)", null, delegate { OpenWeb(); }),
+            new ToolStripMenuItem("Add to T3 Code", null, delegate { RunPy("setup-t3", true); }),
+            miStartup,
+            new ToolStripSeparator(),
+            new ToolStripMenuItem("Quit (stops connector)", null, delegate { Quit(); }),
+        });
+        foreach (ToolStripItem it in menu.Items) it.ForeColor = Theme.Text;
+        miStatus.ForeColor = Theme.Gold;
+        menu.Opening += delegate { miStartup.Checked = StartupEnabled(); };
+        icon.ContextMenuStrip = menu;
+        icon.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) ShowForm(); };
+        icon.BalloonTipClicked += delegate { if (health.Status == "signed_out") SignIn(false); };
+        icon.Visible = true;
+
+        StartProxy();
+        Refresh();
+        timer.Interval = 4000;
+        timer.Tick += delegate { Refresh(); };
+        timer.Start();
+    }
+
+    // ---------------------------------------------------------------- config / paths
+    public string ConfigValue(string key) {
+        try {
+            var m = Regex.Match(File.ReadAllText(Path.Combine(dir, "config.json")),
+                                "\"" + key + "\"\\s*:\\s*(\"((?:[^\"\\\\]|\\\\.)*)\"|\\w+)");
+            if (!m.Success) return null;
+            return m.Groups[2].Success ? Regex.Unescape(m.Groups[2].Value) : m.Groups[1].Value;
+        } catch { return null; }
+    }
+    string Python { get { var p = ConfigValue("python"); return p != null && File.Exists(p) ? p : "python.exe"; } }
+    string Pythonw { get { var w = Path.Combine(Path.GetDirectoryName(Python) ?? "", "pythonw.exe"); return File.Exists(w) ? w : "pythonw.exe"; } }
+    static string Q(string s) { return "\"" + s + "\""; }
+
+    // ---------------------------------------------------------------- health / icon
+    void Refresh() {
+        ThreadPool.QueueUserWorkItem(delegate {
+            var h = Health.Fetch(Port);
+            try { form_invoke(delegate { Apply(h); }); } catch { }
+        });
+    }
+    readonly Control ui = new Control();  // handle forced in ctor; marshals background work to the UI thread
+    void form_invoke(Action a) {
+        if (ui.InvokeRequired) ui.BeginInvoke(a); else a();
+    }
+
+    void Apply(Health h) {
+        health = h;
+        string acct = h.Account != null ? h.Account.Split('@')[0] : "";
+        string tip = "Emulated Antigravity: " + h.Label;
+        if (h.Status == "ready") tip += "\n" + h.Requests + " req, " + h.Errors + " err" + (acct != "" ? ", " + acct : "");
+        else if (h.Status == "signed_out") tip += "\nClick to sign in";
+        icon.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;
+        icon.Icon = MakeIcon(h.Dot);
+        miStatus.Text = "Emulated Antigravity: " + h.Label;
+        miStartStop.Text = h.Status == "offline" ? "Start connector" : "Stop connector";
+        if (h.Status != lastStatus) {
+            if (h.Status == "signed_out")
+                icon.ShowBalloonTip(5000, "Emulated Antigravity", "Your Gemini Enterprise session expired. Click here to sign in again.", ToolTipIcon.Warning);
+            else if (h.Status == "offline" && lastStatus == "ready" && !stoppedByUser && !busyAction)
+                StartProxy();  // crashed: bring it back
+            lastStatus = h.Status;
+        }
+        if (form != null && !form.IsDisposed) form.Show(h);
+    }
+
+    Icon MakeIcon(Color dot) {
+        using (var bmp = new Bitmap(32, 32)) {
+            using (var g = Graphics.FromImage(bmp)) {
+                g.Clear(Color.Transparent);
+                g.InterpolationMode = InterpolationMode.NearestNeighbor;
+                g.PixelOffsetMode = PixelOffsetMode.Half;
+                if (flower != null) g.DrawImage(flower, new Rectangle(3, 0, 23, 30));
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (var b = new SolidBrush(dot)) g.FillEllipse(b, 19, 19, 12, 12);
+                using (var p = new Pen(Color.Black, 2)) g.DrawEllipse(p, 19, 19, 12, 12);
+            }
+            var hIcon = bmp.GetHicon();
+            return Icon.FromHandle(hIcon);  // ponytail: leaks one small GDI handle per status change; fine for a tray app
+        }
+    }
+
+    // ---------------------------------------------------------------- actions
+    public void StartProxy() {
+        stoppedByUser = false;
+        if (Health.Fetch(Port).Status != "offline") return;
+        Process.Start(new ProcessStartInfo(Pythonw, Q(Path.Combine(dir, "gemproxy.py")) + " serve") {
+            UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = dir });
+    }
+
+    public void StopProxy() {
+        stoppedByUser = true;
+        try {
+            var req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + Port + "/shutdown");
+            req.Method = "POST"; req.ContentLength = 0; req.Timeout = 3000;
+            req.GetResponse().Close();
+        } catch { }
+        for (int i = 0; i < 20 && Health.Fetch(Port).Status != "offline"; i++) Thread.Sleep(250);
+    }
+
+    public void ToggleProxy() {
+        bool start = health.Status == "offline";
+        ThreadPool.QueueUserWorkItem(delegate {
+            if (start) StartProxy(); else StopProxy();
+            form_invoke(Refresh);
+        });
+    }
+
+    public void SignIn(bool fresh) {
+        if (busyAction) return;
+        busyAction = true;
+        icon.ShowBalloonTip(4000, "Emulated Antigravity", "A Firefox window will open. Sign in with your Purdue account.", ToolTipIcon.Info);
+        ThreadPool.QueueUserWorkItem(delegate {
+            StopProxy();  // the browser profile can only be open once
+            if (fresh) RunPySync("logout");
+            int code = RunPySync("login");
+            StartProxy();
+            busyAction = false;
+            form_invoke(delegate {
+                icon.ShowBalloonTip(4000, "Emulated Antigravity", code == 0 ? "Signed in. Connector restarting." : "Sign-in did not finish.",
+                                    code == 0 ? ToolTipIcon.Info : ToolTipIcon.Warning);
+                Refresh();
+            });
+        });
+    }
+
+    public void SignOut() {
+        if (MessageBox.Show("Sign out of Gemini Enterprise on this PC?\n\nThis deletes the saved browser session. You'll need to sign in again to use the connector.",
+                            "Emulated Antigravity", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+        ThreadPool.QueueUserWorkItem(delegate { StopProxy(); RunPySync("logout"); StartProxy(); form_invoke(Refresh); });
+    }
+
+    public bool ShowBrowser { get { return ConfigValue("show_browser") == "true"; } }
+
+    public void SetShowBrowser(bool on) {
+        ThreadPool.QueueUserWorkItem(delegate {
+            try {  // running: the connector swaps its browser in place, no restart
+                var req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + Port + "/browser");
+                req.Method = "POST"; req.ContentType = "application/json"; req.Timeout = 3000;
+                var b = System.Text.Encoding.UTF8.GetBytes(on ? "{\"show\": true}" : "{\"show\": false}");
+                req.ContentLength = b.Length;
+                using (var st = req.GetRequestStream()) st.Write(b, 0, b.Length);
+                req.GetResponse().Close();
+            } catch {  // not running: just save the setting for next start
+                RunPySync("set show_browser " + (on ? "true" : "false"));
+            }
+            form_invoke(Refresh);
+        });
+    }
+
+    public void SetConfig(string key, bool on) {
+        ThreadPool.QueueUserWorkItem(delegate { RunPySync("set " + key + " " + (on ? "true" : "false")); form_invoke(Refresh); });
+    }
+
+    int RunPySync(string args) {
+        try {
+            var p = Process.Start(new ProcessStartInfo(Python, Q(Path.Combine(dir, "gemproxy.py")) + " " + args) {
+                UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = dir });
+            p.WaitForExit();
+            return p.ExitCode;
+        } catch { return -1; }
+    }
+
+    public void RunPy(string args, bool report) {
+        ThreadPool.QueueUserWorkItem(delegate {
+            try {
+                var p = Process.Start(new ProcessStartInfo(Python, Q(Path.Combine(dir, "gemproxy.py")) + " " + args) {
+                    UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = dir });
+                string output = p.StandardOutput.ReadToEnd() + p.StandardError.ReadToEnd();
+                p.WaitForExit();
+                if (report) form_invoke(delegate { MessageBox.Show(output.Trim(), "Emulated Antigravity"); });
+            } catch (Exception e) { form_invoke(delegate { MessageBox.Show(e.Message, "Emulated Antigravity"); }); }
+        });
+    }
+
+    public void OpenTerminal() {
+        string agy = Path.Combine(dir, @"bin\agy.exe");
+        string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        try { Process.Start(new ProcessStartInfo("wt.exe", "-d " + Q(home) + " " + Q(agy)) { UseShellExecute = true }); }
+        catch { Process.Start(new ProcessStartInfo("cmd.exe", "/k " + Q(agy)) { WorkingDirectory = home, UseShellExecute = true }); }
+    }
+
+    public void OpenFile(string name) {
+        var f = Path.Combine(dir, name);
+        if (!File.Exists(f)) { MessageBox.Show(name + " doesn't exist yet.", "Emulated Antigravity"); return; }
+        Process.Start(new ProcessStartInfo("notepad.exe", Q(f)) { UseShellExecute = true });
+    }
+
+    public void OpenWeb() {
+        Process.Start(new ProcessStartInfo(ConfigValue("app_url") ?? "https://vertexaisearch.cloud.google.com/") { UseShellExecute = true });
+    }
+
+    public bool StartupEnabled() {
+        using (var k = Registry.CurrentUser.OpenSubKey(RunKey)) return k != null && k.GetValue(RunName) != null;
+    }
+
+    public void SetStartup(bool on) {
+        using (var k = Registry.CurrentUser.CreateSubKey(RunKey)) {
+            if (on) k.SetValue(RunName, Q(Application.ExecutablePath)); else k.DeleteValue(RunName, false);
+        }
+        if (form != null && !form.IsDisposed) form.Show(health);
+    }
+
+    void ShowForm() {
+        if (form == null || form.IsDisposed) form = new StatusForm(this, flower);
+        form.Show(health);
+        form.Show();
+        form.Activate();
+    }
+
+    void Quit() {
+        timer.Stop();
+        StopProxy();
+        icon.Visible = false;
+        Application.Exit();
+    }
+
+    [STAThread]
+    static void Main(string[] args) {
+        bool created;
+        using (new Mutex(true, "EmulatedAntigravityTray", out created)) {
+            if (!created) return;  // already running
+            Application.EnableVisualStyles();
+            var app = new TrayApp();
+            if (Array.IndexOf(args, "--show") >= 0) app.ShowFormPublic();
+            Application.Run(app);
+        }
+    }
+
+    public void ShowFormPublic() { ShowForm(); }
+}
+
+class StatusForm : Form {
+    readonly TrayApp app;
+    readonly Label status, details;
+    readonly Panel dot;
+    readonly Button startStop;
+    readonly CheckBox startup, browser, cleanup;
+    bool updating;
+
+    static Button Btn(string text, EventHandler click) {
+        var b = new Button { Text = text, FlatStyle = FlatStyle.Flat, BackColor = Theme.Panel, ForeColor = Theme.Text,
+                             Height = 30, Width = 196, Margin = new Padding(4), Cursor = Cursors.Hand, Font = new Font("Segoe UI", 9f) };
+        b.FlatAppearance.BorderColor = Theme.Line;
+        b.FlatAppearance.MouseOverBackColor = Color.FromArgb(40, 36, 28);
+        b.FlatAppearance.MouseDownBackColor = Color.FromArgb(60, 52, 36);
+        b.Click += click;
+        return b;
+    }
+
+    public StatusForm(TrayApp app, Bitmap flower) {
+        this.app = app;
+        Text = "Emulated Antigravity";
+        BackColor = Theme.Bg; ForeColor = Theme.Text;
+        FormBorderStyle = FormBorderStyle.FixedSingle; MaximizeBox = false;
+        StartPosition = FormStartPosition.Manual;
+        ClientSize = new Size(440, 512);
+        var wa = Screen.PrimaryScreen.WorkingArea;
+        Location = new Point(wa.Right - Width - 12, wa.Bottom - Height - 12);
+        Font = new Font("Segoe UI", 9.5f);
+        if (flower != null) { try { Icon = Icon.FromHandle(new Bitmap(flower, 32, 32).GetHicon()); } catch { } }
+
+        var logo = new PictureBox { Location = new Point(20, 18), Size = new Size(37, 47), SizeMode = PictureBoxSizeMode.Zoom, Image = flower };
+        var title = new Label { Text = "Emulated Antigravity", Location = new Point(70, 16), AutoSize = true,
+                                Font = new Font("Segoe UI Semibold", 15f), ForeColor = Theme.Text };
+        var sub = new Label { Text = "Gemini Enterprise models in Antigravity  ·  for Purdue students", Location = new Point(72, 46),
+                              AutoSize = true, ForeColor = Theme.Gold, Font = new Font("Segoe UI", 8.5f) };
+        var rule = new Panel { Location = new Point(20, 78), Size = new Size(400, 2), BackColor = Theme.Gold };
+
+        dot = new Panel { Location = new Point(22, 98), Size = new Size(12, 12) };
+        dot.Paint += (s, e) => {
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var b = new SolidBrush((Color)dot.Tag)) e.Graphics.FillEllipse(b, 0, 0, 11, 11);
+        };
+        dot.Tag = Theme.Dim;
+        status = new Label { Location = new Point(42, 92), AutoSize = true, Font = new Font("Segoe UI Semibold", 12f) };
+        details = new Label { Location = new Point(22, 124), Size = new Size(400, 150), ForeColor = Theme.Dim, Font = new Font("Consolas", 9f) };
+
+        var flow = new FlowLayoutPanel { Location = new Point(16, 280), Size = new Size(412, 160), BackColor = Theme.Bg };
+        startStop = Btn("Stop connector", delegate { app.ToggleProxy(); });
+        flow.Controls.AddRange(new Control[] {
+            startStop,
+            Btn("Open Antigravity (terminal)", delegate { app.OpenTerminal(); }),
+            Btn("Sign in / switch account", delegate { app.SignIn(false); }),
+            Btn("Sign out", delegate { app.SignOut(); }),
+            Btn("Open log", delegate { app.OpenFile("proxy.log"); }),
+            Btn("Open last prompt", delegate { app.OpenFile("last_prompt.txt"); }),
+            Btn("Open Gemini Enterprise (web)", delegate { app.OpenWeb(); }),
+            Btn("Add to T3 Code", delegate { app.RunPy("setup-t3", true); }),
+        });
+        // collapsible "Debug settings" section under the buttons
+        var toggle = new Label { Text = "\u25B8  Debug settings", Location = new Point(22, 448), AutoSize = true,
+                                 ForeColor = Theme.Gold, Cursor = Cursors.Hand, Font = new Font("Segoe UI", 9f) };
+        var section = new Panel { Location = new Point(16, 472), Size = new Size(412, 84), BackColor = Theme.Bg, Visible = false };
+        startup = new CheckBox { Text = "Start with Windows", Location = new Point(10, 2), AutoSize = true, ForeColor = Theme.Text };
+        startup.CheckedChanged += delegate { if (!updating) app.SetStartup(startup.Checked); };
+        browser = new CheckBox { Text = "Expose browser window", Location = new Point(10, 28), AutoSize = true, ForeColor = Theme.Text };
+        new ToolTip().SetToolTip(browser, "Shows the Firefox window the connector uses to stay signed in.\n" +
+            "Toggling it doesn't interrupt running requests. Leave it off for normal use.");
+        browser.CheckedChanged += delegate { if (!updating) app.SetShowBrowser(browser.Checked); };
+        cleanup = new CheckBox { Text = "Delete connector chats from web history", Location = new Point(10, 54), AutoSize = true, ForeColor = Theme.Text };
+        new ToolTip().SetToolTip(cleanup, "Each agent step uses a temporary Gemini Enterprise chat.\n" +
+            "On: they're deleted right away so your web Recent list stays clean. Applies immediately.");
+        cleanup.CheckedChanged += delegate { if (!updating) app.SetConfig("delete_chats", cleanup.Checked); };
+        section.Controls.AddRange(new Control[] { startup, browser, cleanup });
+        var foot = new Label { Text = "Unofficial student project. Not affiliated with Purdue University or Google.",
+                               Location = new Point(22, 480), AutoSize = true, ForeColor = Color.FromArgb(90, 90, 90), Font = new Font("Segoe UI", 8f) };
+        toggle.Click += delegate {  // grow or shrink upward so the window stays anchored above the taskbar
+            int d = section.Visible ? -section.Height : section.Height;
+            section.Visible = !section.Visible;
+            toggle.Text = (section.Visible ? "\u25BE" : "\u25B8") + "  Debug settings";
+            foot.Top += d; Top -= d; ClientSize = new Size(ClientSize.Width, ClientSize.Height + d);
+        };
+
+        Controls.AddRange(new Control[] { logo, title, sub, rule, dot, status, details, flow, toggle, section, foot });
+        FormClosing += (s, e) => { if (e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); } };
+        HandleCreated += delegate {  // dark title bar (Windows 10 2004+ / 11)
+            int on = 1;
+            try { DwmSetWindowAttribute(Handle, 20, ref on, 4); } catch { }
+        };
+    }
+
+    [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
+    static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+
+    public void Show(Health h) {
+        updating = true;
+        dot.Tag = h.Dot; dot.Invalidate();
+        status.Text = h.Label; status.ForeColor = h.Dot == Theme.Dim ? Theme.Text : h.Dot;
+        string up = h.Uptime >= 3600 ? (h.Uptime / 3600) + "h " + (h.Uptime % 3600 / 60) + "m" : (h.Uptime / 60) + "m " + (h.Uptime % 60) + "s";
+        details.Text = h.Status == "offline" ? "The connector isn't running.\nUse Start connector, or it starts by itself when T3 Code\nor the terminal agent needs it."
+            : "Account       " + (h.Account ?? "-") + "\n" +
+              "Uptime        " + up + "\n" +
+              "Requests      " + h.Requests + (h.Busy > 0 ? "  (" + h.Busy + " running)" : "") + "\n" +
+              "Errors        " + h.Errors + "\n" +
+              "Policy blocks " + h.Blocked + "  (retried automatically)\n" +
+              "Last model    " + (h.LastModel ?? "-") + "\n" +
+              "Last request  " + h.Ago + "\n" +
+              (h.LastError != null ? "Last error    " + (h.LastError.Length > 44 ? h.LastError.Substring(0, 44) + "..." : h.LastError) : "") +
+              (h.Status == "signed_out" ? "\n\nSession expired: click 'Sign in / switch account'." : "");
+        startStop.Text = h.Status == "offline" ? "Start connector" : "Stop connector";
+        startup.Checked = app.StartupEnabled();
+        browser.Checked = app.ShowBrowser;
+        cleanup.Checked = app.ConfigValue("delete_chats") != "false";
+        updating = false;
+    }
+}
