@@ -1,50 +1,78 @@
-<p align="center"><img src="assets/flower.png" width="56" alt="flower"></p>
+<div align="center">
 
-<h1 align="center">Emulated Antigravity</h1>
+<img src="assets/flower.png" width="72" alt="Emulated Antigravity flower logo">
 
-<p align="center">Use the Gemini models in your Purdue <b>Gemini Enterprise</b> account inside <b>Google Antigravity</b>,<br>
-from a terminal or from <a href="https://github.com/pingdotgg/t3code">T3 Code</a>. A small tray app runs it and shows its health.</p>
+# Emulated Antigravity
 
-<p align="center"><b>Beta</b> · Windows 10/11 · <sub>Unofficial student project. Not affiliated with, endorsed by, or supported by Purdue University or Google.</sub></p>
+**Use your Purdue Gemini Enterprise models inside Google Antigravity, the coding agent.**<br>
+Gemini 4 Neon, Carbon, Hydrogen and Argon read your code, edit files and run commands from a terminal or T3 Code.
+
+[![Release](https://img.shields.io/github/v/release/lflowers01/emulated-antigravity?include_prereleases&label=release&color=CFB991)](https://github.com/lflowers01/emulated-antigravity/releases)
+![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-black)
+[![License](https://img.shields.io/badge/license-MIT-black)](LICENSE)
+
+[Quick start](#quick-start) · [How it works](#how-it-works) · [Using it](#using-it) · [Troubleshooting](#troubleshooting) · [For AI agents](#for-ai-agents-installing-or-debugging-this)
+
+<sub>Unofficial student project, in beta. Not affiliated with, endorsed by, or supported by Purdue University or Google.</sub>
+
+</div>
 
 ---
 
+## Why
+
+Purdue gives students **Gemini Enterprise**, with Google's newest models, but only as a web chat. A chat window
+can't open your project, edit files or run your tests. **Antigravity** can, but on its own it can't use your
+Gemini Enterprise access. This connector joins the two: Antigravity does the agent work, and your Purdue Gemini
+Enterprise account provides the model.
+
 ## Quick start
 
-Open **PowerShell** and run:
+**Humans:** open **PowerShell** and paste:
 
 ```powershell
 irm https://raw.githubusercontent.com/lflowers01/emulated-antigravity/main/install.ps1 | iex
 ```
 
-A Firefox window opens. Sign in with your Purdue account, and the window closes by itself. Then:
+A Firefox window opens. Sign in with your Purdue account, and the window closes by itself when you're done.
+That's it. Now:
 
-- **Terminal:** Start menu → **Emulated Antigravity (terminal)**, or run `%LOCALAPPDATA%\EmulatedAntigravity\bin\agy.exe` in a project folder.
+- **Terminal:** Start menu → **Emulated Antigravity (terminal)**, or run
+  `%LOCALAPPDATA%\EmulatedAntigravity\bin\agy.exe` inside a project folder.
 - **T3 Code:** pick the **Emulated Antigravity** provider.
-- **Tray:** the flower icon shows whether the connector is healthy. Hover over it for a summary, or click it for details.
+- **Tray:** a flower icon near the clock shows whether everything is healthy. Hover over it for a summary, or
+  click it for details and settings.
 
-Run the same command again to update. Your sign-in is kept.
+To update, run the same command again. Your sign-in is kept.
 
-## What it does
+**AI agents** (Claude Code, Codex, Antigravity, ...) asked to set this up for a user: run the same command. The
+only step that needs the human is **signing in** in the Firefox window. Never enter credentials yourself.
+Details are in [For AI agents](#for-ai-agents-installing-or-debugging-this).
 
-Purdue's Gemini Enterprise (`vertexaisearch.cloud.google.com`) has **Gemini 4 Neon, Carbon, Hydrogen, Argon,
-3.8 Flash and 3.5 Flash**, but only in a web chat. This project lets **Antigravity**, Google's coding agent,
-use those models with all of its tools: reading and editing files, running commands, searching, and subagents.
+## How it works
+
+1. **You sign in once.** A Firefox window is the only place you type your Purdue password. The connector then
+   keeps a hidden copy of that browser open so your session stays alive, the same as leaving a tab open.
+2. **Antigravity thinks it's talking to Google's Gemini API.** It's actually talking to a small program on your
+   own PC (`127.0.0.1:48765`), the connector.
+3. **The connector turns each request into a Gemini Enterprise chat message**, sends it through your signed-in
+   session, and hands the reply back to Antigravity.
+4. **Tools work through text.** The web chat can't call tools by itself. So the connector lists Antigravity's
+   tools (read file, edit file, run command, ...) in the message, the model answers with small ```` ```call ````
+   blocks, and the connector turns those back into real tool calls for Antigravity to run on your PC.
+5. **Nothing piles up.** Each step's temporary web chat is deleted afterwards, so your Gemini Enterprise
+   history stays clean.
 
 ```
-T3 Code / terminal ──> bin\agy.exe (launcher) ──> agy (real Antigravity CLI)
-                                                    │ Gemini API requests
-                                                    ▼
-                         gemproxy.py on 127.0.0.1:48765 ──> headless Firefox, signed in to Gemini Enterprise
+ you ─▶ Antigravity (terminal or T3 Code)
+           │  "Gemini API" request
+           ▼
+        connector on your PC ──▶ hidden Firefox, signed in ──▶ Purdue Gemini Enterprise
+           ▲                                                          │
+           └──────────── reply + tool calls ◀─────────────────────────┘
 ```
 
-- **`gemproxy.py`** is a local server that looks like the Gemini API to Antigravity. It sends each request through
-  your signed-in web session. A headless Firefox keeps that session alive.
-- **The launcher** starts the real `agy` in its official Gemini-API mode, pointed at the local server.
-- **Tool calls:** the web app has no tool calling. The proxy lists the tools in the prompt, then turns the
-  model's ```` ```call ```` code-block replies into real tool calls.
-- **The tray app** keeps the connector running and restarts it if it crashes. It also handles sign-in and shows
-  the connector's health.
+Everything runs on your computer. Your sign-in never leaves your PC except to talk to Google, as it would in the browser.
 
 ## What the installer does
 

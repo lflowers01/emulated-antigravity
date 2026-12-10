@@ -10,6 +10,7 @@
 !agy-settings.json
 !assets/
 !assets/flower.png
+!assets/flower.ico
 !tests/
 !tests/test_proxy.py
 !tests/test_session_cleanup.py

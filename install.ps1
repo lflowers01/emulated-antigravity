@@ -122,9 +122,9 @@ try {
     foreach ($exe in @('bin\agy.exe', 'EmulatedAntigravityTray.exe')) {
         if (Test-Path $exe) { try { Remove-Item $exe -Force -ErrorAction Stop } catch { Rename-Item $exe "$exe.old-$stamp.exe" } }
     }
-    & $csc /nologo /out:bin\agy.exe agy-gemini.cs | Out-Host
+    & $csc /nologo /win32icon:assets\flower.ico /out:bin\agy.exe agy-gemini.cs | Out-Host
     if ($LASTEXITCODE -ne 0) { Fail "building bin\agy.exe failed" }
-    & $csc /nologo /target:winexe /r:System.Windows.Forms.dll /r:System.Drawing.dll /out:EmulatedAntigravityTray.exe EmulatedAntigravityTray.cs | Out-Host
+    & $csc /nologo /target:winexe /win32icon:assets\flower.ico /r:System.Windows.Forms.dll /r:System.Drawing.dll /out:EmulatedAntigravityTray.exe EmulatedAntigravityTray.cs | Out-Host
     if ($LASTEXITCODE -ne 0) { Fail "building EmulatedAntigravityTray.exe failed" }
 } finally { Pop-Location }
 

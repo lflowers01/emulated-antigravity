@@ -392,7 +392,7 @@ class StatusForm : Form {
         var wa = Screen.PrimaryScreen.WorkingArea;
         Location = new Point(wa.Right - Width - 12, wa.Bottom - Height - 12);
         Font = new Font("Segoe UI", 9.5f);
-        if (flower != null) { try { Icon = Icon.FromHandle(new Bitmap(flower, 32, 32).GetHicon()); } catch { } }
+        try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }  // flower.ico baked into the exe
 
         var logo = new PictureBox { Location = new Point(20, 18), Size = new Size(37, 47), SizeMode = PictureBoxSizeMode.Zoom, Image = flower };
         var title = new Label { Text = "Emulated Antigravity", Location = new Point(70, 16), AutoSize = true,
