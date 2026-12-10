@@ -388,7 +388,7 @@ class StatusForm : Form {
         BackColor = Theme.Bg; ForeColor = Theme.Text;
         FormBorderStyle = FormBorderStyle.FixedSingle; MaximizeBox = false;
         StartPosition = FormStartPosition.Manual;
-        ClientSize = new Size(440, 512);
+        ClientSize = new Size(440, 542);
         var wa = Screen.PrimaryScreen.WorkingArea;
         Location = new Point(wa.Right - Width - 12, wa.Bottom - Height - 12);
         Font = new Font("Segoe UI", 9.5f);
@@ -423,22 +423,22 @@ class StatusForm : Form {
             Btn("Add to T3 Code", delegate { app.RunPy("setup-t3", true); }),
         });
         // collapsible "Debug settings" section under the buttons
-        var toggle = new Label { Text = "\u25B8  Debug settings", Location = new Point(22, 448), AutoSize = true,
+        var toggle = new Label { Text = "\u25B8  Debug settings", Location = new Point(22, 478), AutoSize = true,
                                  ForeColor = Theme.Gold, Cursor = Cursors.Hand, Font = new Font("Segoe UI", 9f) };
-        var section = new Panel { Location = new Point(16, 472), Size = new Size(412, 84), BackColor = Theme.Bg, Visible = false };
-        startup = new CheckBox { Text = "Start with Windows", Location = new Point(10, 2), AutoSize = true, ForeColor = Theme.Text };
+        var section = new Panel { Location = new Point(16, 502), Size = new Size(412, 58), BackColor = Theme.Bg, Visible = false };
+        startup = new CheckBox { Text = "Start with Windows", Location = new Point(22, 448), AutoSize = true, ForeColor = Theme.Text };
         startup.CheckedChanged += delegate { if (!updating) app.SetStartup(startup.Checked); };
-        browser = new CheckBox { Text = "Expose browser window", Location = new Point(10, 28), AutoSize = true, ForeColor = Theme.Text };
+        browser = new CheckBox { Text = "Expose browser window", Location = new Point(10, 2), AutoSize = true, ForeColor = Theme.Text };
         new ToolTip().SetToolTip(browser, "Shows the Firefox window the connector uses to stay signed in.\n" +
             "Toggling it doesn't interrupt running requests. Leave it off for normal use.");
         browser.CheckedChanged += delegate { if (!updating) app.SetShowBrowser(browser.Checked); };
-        cleanup = new CheckBox { Text = "Delete connector chats from web history", Location = new Point(10, 54), AutoSize = true, ForeColor = Theme.Text };
+        cleanup = new CheckBox { Text = "Delete connector chats from web history", Location = new Point(10, 28), AutoSize = true, ForeColor = Theme.Text };
         new ToolTip().SetToolTip(cleanup, "Each agent step uses a temporary Gemini Enterprise chat.\n" +
             "On: they're deleted right away so your web Recent list stays clean. Applies immediately.");
         cleanup.CheckedChanged += delegate { if (!updating) app.SetConfig("delete_chats", cleanup.Checked); };
-        section.Controls.AddRange(new Control[] { startup, browser, cleanup });
+        section.Controls.AddRange(new Control[] { browser, cleanup });
         var foot = new Label { Text = "Unofficial student project. Not affiliated with Purdue University or Google.",
-                               Location = new Point(22, 480), AutoSize = true, ForeColor = Color.FromArgb(90, 90, 90), Font = new Font("Segoe UI", 8f) };
+                               Location = new Point(22, 510), AutoSize = true, ForeColor = Color.FromArgb(90, 90, 90), Font = new Font("Segoe UI", 8f) };
         toggle.Click += delegate {  // grow or shrink upward so the window stays anchored above the taskbar
             int d = section.Visible ? -section.Height : section.Height;
             section.Visible = !section.Visible;
@@ -446,7 +446,7 @@ class StatusForm : Form {
             foot.Top += d; Top -= d; ClientSize = new Size(ClientSize.Width, ClientSize.Height + d);
         };
 
-        Controls.AddRange(new Control[] { logo, title, sub, rule, dot, status, details, flow, toggle, section, foot });
+        Controls.AddRange(new Control[] { logo, title, sub, rule, dot, status, details, flow, startup, toggle, section, foot });
         FormClosing += (s, e) => { if (e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); } };
         HandleCreated += delegate {  // dark title bar (Windows 10 2004+ / 11)
             int on = 1;

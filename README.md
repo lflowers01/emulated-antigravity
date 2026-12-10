@@ -67,8 +67,7 @@ T3 Code / terminal ──> bin\agy.exe (launcher) ──> agy (real Antigravity 
 - **Status window** (click the tray icon) shows the account, uptime, requests, errors and the last model.
   Its buttons can: start or stop the connector, open the terminal, sign in or switch account, sign out, open the
   log, open the last prompt, open Gemini Enterprise on the web, and add the provider to T3 Code.
-  **Debug settings** (collapsed by default):
-  - *Start with Windows*: on by default.
+  Below the buttons: *Start with Windows* (on by default). **Debug settings** (collapsed by default):
   - *Expose browser window*: off by default. Shows the connector's Firefox window. Turning it on or off doesn't
     interrupt running requests.
   - *Delete connector chats from web history*: on by default. Each agent step uses a temporary web chat, and
