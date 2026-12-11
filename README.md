@@ -126,9 +126,11 @@ Everything runs on your computer. Your sign-in never leaves your PC except to ta
   whole, not streamed. The web backend has no prompt caching, so every step resends the conversation.
   Several sessions can run at once without waiting on each other.
 - **Context:** the full context window is available. Prompts of about 750k tokens were tested.
-- **Security filter:** Gemini Enterprise blocks replies that look like raw function-call JSON. That's why tool
-  calls are written as ordinary code blocks, and in testing this stopped the blocks. If a reply is still
-  blocked, the proxy retries it, then answers that step with Gemini 4 Carbon and says so in the reply.
+- **Tool calls:** Gemini Enterprise's web chat can only reply with text. When the model wants to read a file or
+  run a command, it writes the request as a short code block in its reply. The connector finds these blocks and
+  turns them into tool calls that the Antigravity CLI runs on your computer. It then sends the results back to
+  Gemini as text. If Gemini Enterprise blocks a reply, the proxy retries it, then answers that step with
+  Gemini 4 Carbon and says so in the reply.
 - **`/agents` is empty in the terminal.** It lists Google's cloud agents, and those need a Google sign-in rather
   than API mode. Subagents still work.
 - **Text only:** images and attachments aren't sent, and the effort setting has no effect.
@@ -190,7 +192,7 @@ Follow these steps exactly. Never handle the user's credentials.
    | `delete_chats` | default `true` |
 
    Debugging: `last_prompt.txt` and `last_reply.txt` hold the latest exchange. `POST /debug/raw {"prompt", "model"}`
-   sends one unwrapped prompt, which is useful for finding what trips the security filter.
+   sends one unwrapped prompt, which is useful for finding out why a reply gets blocked.
 
 ### Files
 
