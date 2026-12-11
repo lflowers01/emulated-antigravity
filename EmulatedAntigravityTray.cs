@@ -247,10 +247,20 @@ class TrayApp : ApplicationContext {
 
     public void Snooze(string version) { SetConfigRaw("update_skipped", version); }  // "Not now": skip this version
 
+    // Runs the NEWEST install.ps1 from GitHub (not the copy in the install folder), so a fixed installer
+    // takes effect on the first click. Private repo: fetched through the GitHub CLI's sign-in. Falls back to the local copy.
     public void RunUpdate() {
-        var psi = new ProcessStartInfo("powershell.exe",
-            "-NoProfile -NoExit -ExecutionPolicy Bypass -File " + Q(Path.Combine(dir, "install.ps1"))) { UseShellExecute = false };
-        psi.EnvironmentVariables["EMULATED_ANTIGRAVITY_UPDATE"] = "1";  // download the new code instead of reinstalling this copy
+        string local = Path.Combine(dir, "install.ps1").Replace("'", "''");
+        string script =
+            "$ProgressPreference = 'SilentlyContinue'\n" +
+            "[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12\n" +
+            "$s = $null\n" +
+            "try { $s = Invoke-RestMethod 'https://raw.githubusercontent.com/" + Repo + "/main/install.ps1' } catch {}\n" +
+            "if (-not $s -and (Get-Command gh -ErrorAction SilentlyContinue)) { $s = (gh api repos/" + Repo + "/contents/install.ps1 -H 'Accept: application/vnd.github.raw') -join \"`n\" }\n" +
+            "if ($s) { Invoke-Expression $s } else { & '" + local + "' }\n";
+        var psi = new ProcessStartInfo("powershell.exe", "-NoProfile -NoExit -ExecutionPolicy Bypass -EncodedCommand " +
+            Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(script))) { UseShellExecute = false };
+        psi.EnvironmentVariables["EMULATED_ANTIGRAVITY_UPDATE"] = "1";  // the local fallback downloads the new code too
         try { Process.Start(psi); } catch { }
     }
 
