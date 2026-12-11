@@ -761,9 +761,10 @@ class UpdateForm : Form {
         yes.Width = 200; yes.Location = new Point(18, 140); yes.ForeColor = Theme.Gold; yes.FlatAppearance.BorderColor = Theme.Gold;
         var later = StatusForm.Btn("Not now", delegate { Close(); });
         later.Width = 110; later.Location = new Point(226, 140);
-        var history = new LinkLabel { Text = "See full version history", Location = new Point(18, 182), AutoSize = true,
+        var history = new LinkLabel { Text = "See update details", Location = new Point(18, 182), AutoSize = true,
                                       LinkColor = Theme.Gold, ActiveLinkColor = Theme.Text, VisitedLinkColor = Theme.Gold, LinkBehavior = LinkBehavior.HoverUnderline };
-        history.LinkClicked += delegate { TrayApp.OpenHistory(); };
+        history.LinkClicked += delegate {  // this version's change page on GitHub
+            try { Process.Start(TrayApp.HistoryUrl.Replace("/commits/main", "/commit/" + version)); } catch { } };
         FormClosed += delegate { if (!chose) app.Snooze(version); };
         Controls.AddRange(new Control[] { head, what, body, yes, later, history });
         AcceptButton = yes; CancelButton = later;
