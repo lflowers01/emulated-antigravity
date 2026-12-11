@@ -283,4 +283,18 @@ for who in ("who are you?", "what's your name"):  # asked directly: the answer s
     replies[:] = ["I'm Antigravity, an agentic coding assistant."]
     txt = post({"contents": [{"role": "user", "parts": [{"text": who}]}]})["candidates"][0]["content"]["parts"][0]["text"]
     assert txt.startswith("I'm Antigravity"), (who, txt)
+# 17. Earlier turns' outputs are cut before this turn's: the conversation stays readable
+g.SIZE_LIMIT[0] = 200_000
+newest = {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": "NEWEST " * 3000}}}]}
+fit = g.shrink({"contents": big + [{"role": "user", "parts": [{"text": "now read b.py"}]}, call, newest]}, 200_000)
+assert len(g.build_prompt(fit)[0]) <= 200_000 and "cut by the connector" not in json.dumps(fit["contents"][-1])
+g.SIZE_LIMIT[0] = 10 ** 9
+# 18. Live: it asked a question, then ticked its checklist 3x; the loop-stop "Done." was then sent back as "steps
+#     unfinished", so it re-read the docs and asked the same question again. An answered turn is never sent back.
+asked = {"role": "model", "parts": [{"text": "So what should creators get from it? " * 12},
+                                    {"functionCall": {"name": "update_steps", "args": {"steps": [{"title": "Draft design", "status": "pending"}]}}}]}
+replies[:] = [UPD]
+n = len(sent)
+parts = post({"contents": [ask, asked, ok_as_model, tick, ok_as_model, tick, ok_as_model]})["candidates"][0]["content"]["parts"]
+assert len(sent) == n + 1 and parts == [{"text": "Done."}], parts
 print("reuse OK")

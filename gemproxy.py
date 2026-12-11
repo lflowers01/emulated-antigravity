@@ -691,13 +691,22 @@ CUT = ("\n[cut by the connector: {n:,} more characters omitted to fit Gemini Ent
 
 
 def shrink(body, limit):
-    """A copy of body whose prompt fits in `limit` chars: the biggest tool outputs are cut first, all to one cap."""
+    """A copy of body whose prompt fits in `limit` chars. Tool outputs from earlier turns are cut first (117 file
+    dumps buried the conversation and it re-asked a question already answered, live), then this turn's if needed.
+    Within each pass the biggest outputs are cut first, all to one cap."""
+    contents = body.get("contents") or []
+    last_user = max((i for i, c in enumerate(contents) if speaker(c) == "USER"
+                     and not any("functionResponse" in p for p in c.get("parts", []))), default=0)
+    return _shrink(_shrink(body, limit, last_user), limit, len(contents))
+
+
+def _shrink(body, limit, before):
     for _ in range(6):
         over = len(build_prompt(body)[0]) - limit
         if over <= 0:
             return body
         found = [(ci, pi) for ci, c in enumerate(body.get("contents") or []) for pi, p in enumerate(c.get("parts", []))
-                 if "functionResponse" in p]
+                 if "functionResponse" in p and ci < before]
         lens = [len(json.dumps(body["contents"][ci]["parts"][pi]["functionResponse"].get("response", {})))
                 for ci, pi in found]
         if not found:
@@ -718,7 +727,8 @@ def shrink(body, limit):
             key = max((k for k, v in resp.items() if isinstance(v, str)), key=lambda k: len(resp[k]), default=None)
             if n <= cap or key is None:
                 continue
-            keep = max(0, len(resp[key]) - (n - cap) // 2)  # escaping roughly doubles code in JSON; recheck below
+            ratio = len(json.dumps(resp[key])) / max(1, len(resp[key]))  # JSON escaping grows the text this much
+            keep = max(0, len(resp[key]) - int((n - cap) / ratio) - 1)
             resp[key] = resp[key][:keep] + CUT.format(n=len(resp[key]) - keep)
             contents[ci]["parts"][pi] = {**contents[ci]["parts"][pi], "functionResponse": {**fr, "response": resp}}
         body = {**body, "contents": contents}
@@ -1096,7 +1106,7 @@ class H(BaseHTTPRequestHandler):
             if trimmed != text:
                 log(f"{model}: dropped a restatement of this turn's answer after a checklist update")
                 text = trimmed
-            note = redo_note(text, body)
+            note = None if trimmed != text else redo_note(text, body)  # trimmed: it already answered; don't send it back
             if note is not None:  # copied its last answer, claimed actions without a tool call, or the web app failed
                 why = {REPEAT_NOTE: "repeated the previous one", CLAIM_NOTE: "claimed actions without a tool call",
                        INTENT_NOTE: "announced a step without a tool call"}.get(note) or (
