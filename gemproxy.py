@@ -368,7 +368,9 @@ def delete_session(name):
 # Tested across Neon/Argon/Carbon/Hydrogen/3.8/3.5 Flash.
 HEADER = ("Below is a coding session in Google Antigravity, an agent that runs on the user's computer. Its tools "
           "run locally and their results appear in the transcript. Write the assistant's next message only. "
-          "The assistant is Antigravity, so it introduces itself as Antigravity, never as Gemini Enterprise.")
+          "The assistant is Antigravity, so it introduces itself as Antigravity, never as Gemini Enterprise. "
+          "To read, search or run anything it calls a tool; it never says it read, checked, ran or created something "
+          "unless a tool result in the transcript shows it.")
 IMAGE_NOTE = ("Image generation works in this setup: for a picture, the assistant uses Antigravity's image generator "
               "as usual. Never claim an image was made or saved unless a tool result in the transcript shows it. When "
               "reporting an image, give the exact full path that appears in the transcript (the image generator saves "
@@ -751,7 +753,26 @@ def to_parts(text):
 GENERATED_NOTE = re.compile(r"\[Generated image saved to ([^\]\r\n]+)\]")
 
 
+THOUGHT = re.compile(r"<thought>.*?</thought>\s*|</?thought>\s*", re.S)  # Carbon sometimes writes these into replies
+REPEAT_NOTE = ("(Note from the connector: the assistant's previous reply was repeated word for word. Answer the newest "
+               "user message itself; if it asks to read, check or run something, call the tools.)\n\n")
+
+
+def last_model_text(body):
+    """Text of the newest assistant turn in the request (for spotting a reply that just repeats it)."""
+    for c in reversed(body.get("contents") or []):
+        if c.get("role") == "model":
+            return "".join(p.get("text", "") for p in c.get("parts", []) if not p.get("thought"))
+    return ""
+
+
+def same_reply(a, b):
+    norm = lambda t: " ".join(THOUGHT.sub("", t).split())
+    return len(norm(a)) > 40 and norm(a) == norm(b)
+
+
 def gemini_response(text, model, prompt=""):
+    text = THOUGHT.sub("", text)
     parts = to_parts(text) or [{"text": ""}]
     for path in GENERATED_NOTE.findall(text):  # also hand the image back inline, as the Gemini API does
         try:  # (Antigravity's own image helper reads it from here; the path note is for everything else)
@@ -869,6 +890,18 @@ class H(BaseHTTPRequestHandler):
                     log(f"{model}: blocked even with output withheld; answered with a note instead of an error")
                     text = GAVE_UP
                     STATE.update(gave_up=STATE["gave_up"] + 1, gave_up_model=model)
+            if text != GAVE_UP and same_reply(text, last_model_text(body)):
+                # A reused web chat can make the model copy its last answer instead of acting on the new message.
+                log(f"{model}: reply repeated the previous one word for word; asking again in a fresh chat")
+                if kept.get("session"):
+                    with SESS_LOCK:
+                        SESSIONS.pop(conv_hash(body, model, len(body.get("contents", []))), None)
+                    discard(kept["session"])
+                i = prompt.rfind("[ASSISTANT]")
+                try:
+                    text = complete(prompt[:i] + REPEAT_NOTE + prompt[i:] if i >= 0 else REPEAT_NOTE + prompt, model, files=files)
+                except Blocked:
+                    pass  # keep the repeated reply rather than fail the step
             (HERE / "last_reply.txt").write_text(text, encoding="utf-8")
         except Exception as e:
             STATE.update(errors=STATE["errors"] + 1, last_error=f"{time.strftime('%H:%M:%S')} {e}"[:300])

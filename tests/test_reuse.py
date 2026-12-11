@@ -78,4 +78,20 @@ assert sent[-1][0] == "S4" and "S3" in deleted and "SUMMARY of earlier work" in 
 g.save_config(reuse_sessions=False)
 post({"contents": [u2, m, r, m, r, m, r, m, r]})
 assert sent[-1][0] == "S5" and "S5" in deleted
+# 7. A reply that repeats the previous assistant message word for word is asked again in a fresh chat,
+#    with a note; stray <thought> tags never reach Antigravity.
+g.save_config(reuse_sessions=True)
+old = "<thought>\nI've updated my understanding from CLAUDE.md. Could you send the last turns that were omitted?"
+a1 = {"role": "user", "parts": [{"text": "read claude.md"}]}
+a2 = {"role": "model", "parts": [{"text": old}]}
+a3 = {"role": "user", "parts": [{"text": "use your tooling read it"}]}
+replies[:] = [old, "```call read_file\n{\"Path\": \"C:/p/CLAUDE.md\"}\n```"]
+n = len(sent)
+out = post({"contents": [a1, a2, a3]})
+assert out["candidates"][0]["content"]["parts"][0]["functionCall"]["name"] == "read_file", out
+assert len(sent) == n + 2 and g.REPEAT_NOTE in sent[-1][1] and sent[-1][0] != sent[-2][0], sent[-2:]
+assert sent[-2][0] in deleted  # the chat that repeated itself is dropped
+replies[:] = ["<thought>plan: answer briefly</thought>\nHello there, I am Antigravity and ready to help you."]
+txt = post({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]})["candidates"][0]["content"]["parts"][0]["text"]
+assert "thought" not in txt and txt.startswith("Hello"), txt
 print("reuse OK")
