@@ -5,7 +5,9 @@
 # Unofficial student project; not affiliated with Purdue University or Google.
 
 $ErrorActionPreference = 'Stop'
-$ProgressPreference = 'SilentlyContinue'
+$ProgressPreference = 'SilentlyContinue'  # also makes downloads much faster in Windows PowerShell 5.1
+# Windows PowerShell 5.1 on older Windows 10 may not offer TLS 1.2 by default; GitHub and python.org require it
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $Repo = 'lflowers01/emulated-antigravity'
 $Dir = if ($env:EMULATED_ANTIGRAVITY_DIR) { $env:EMULATED_ANTIGRAVITY_DIR } else { Join-Path $env:LOCALAPPDATA 'EmulatedAntigravity' }
 
@@ -20,6 +22,7 @@ Write-Host "Install folder: $Dir" -ForegroundColor DarkGray
 # --- 1. Python 3.10+ -----------------------------------------------------------------------
 function Find-Python {
     # returns the full path of a python.exe >= 3.10 (skips the Microsoft Store stub)
+    $ErrorActionPreference = 'Continue'  # 5.1 turns a candidate's stderr output into a terminating error under 'Stop'
     $candidates = New-Object System.Collections.Generic.List[string]
     foreach ($cmd in @('py', 'python')) {
         $c = Get-Command $cmd -ErrorAction SilentlyContinue
