@@ -39,8 +39,8 @@ class DarkColors : ProfessionalColorTable {
 }
 
 class Health {
-    public string Status = "offline", Account, LastModel, LastError;
-    public int Requests, Errors, Blocked, Busy, Uptime;
+    public string Status = "offline", Account, LastModel, LastError, GaveUpModel, GaveUpFile;
+    public int Requests, Errors, Blocked, Busy, Uptime, GaveUp;
     public double LastRequest;
 
     static string S(string json, string key) {
@@ -62,6 +62,7 @@ class Health {
                 h.LastModel = S(j, "last_model"); h.LastError = S(j, "last_error");
                 h.Requests = I(j, "requests"); h.Errors = I(j, "errors"); h.Blocked = I(j, "blocked");
                 h.Busy = I(j, "busy"); h.Uptime = I(j, "uptime");
+                h.GaveUp = I(j, "gave_up"); h.GaveUpModel = S(j, "gave_up_model"); h.GaveUpFile = S(j, "gave_up_file");
                 double lr; h.LastRequest = double.TryParse(S(j, "last_request"), out lr) ? lr : 0;
             }
         } catch { }
@@ -107,6 +108,8 @@ class TrayApp : ApplicationContext {
     readonly Bitmap logo;
     Health health = new Health();
     string lastStatus = "";
+    int lastGaveUp = -1;  // -1 until the first reading, so blocks from before the tray started don't pop up
+    ReportForm report;
     bool busyAction, stoppedByUser;
     StatusForm form;
     ToolStripMenuItem miStatus, miStartStop, miStartup;
@@ -196,6 +199,14 @@ class TrayApp : ApplicationContext {
             else if (h.Status == "offline" && lastStatus == "ready" && !stoppedByUser && !busyAction)
                 StartProxy();  // crashed: bring it back
             lastStatus = h.Status;
+        }
+        if (h.Status != "offline") {
+            if (lastGaveUp >= 0 && h.GaveUp > lastGaveUp && ConfigValue("report_blocks") != "false"
+                && (report == null || report.IsDisposed)) {
+                report = new ReportForm(this, h);
+                report.Show();
+            }
+            lastGaveUp = h.GaveUp;  // also resets when the connector restarts (counter back to 0)
         }
         if (form != null && !form.IsDisposed) form.Show(h);
     }
@@ -378,14 +389,14 @@ class StatusForm : Form {
     readonly Label status, details;
     readonly Panel dot;
     readonly Button startStop;
-    readonly CheckBox startup, reuse, browser, cleanup, images;
+    readonly CheckBox startup, reuse, browser, cleanup, images, reports;
     readonly TrackBar context;
     readonly TextBox contextBox, idleBox;
     readonly Label contextLabel;
     bool syncing;
     bool updating;
 
-    static Button Btn(string text, EventHandler click) {
+    internal static Button Btn(string text, EventHandler click) {
         var b = new Button { Text = text, FlatStyle = FlatStyle.Flat, BackColor = Theme.Panel, ForeColor = Theme.Text,
                              Height = 30, Width = 196, Margin = new Padding(4), Cursor = Cursors.Hand, Font = new Font("Segoe UI", 9f) };
         b.FlatAppearance.BorderColor = Theme.Line;
@@ -439,7 +450,7 @@ class StatusForm : Form {
         // collapsible "Debug settings" section under the buttons
         var toggle = new Label { Text = "\u25B8  Debug settings", Location = new Point(22, 542), AutoSize = true,
                                  ForeColor = Theme.Gold, Cursor = Cursors.Hand, Font = new Font("Segoe UI", 9f) };
-        var section = new Panel { Location = new Point(16, 566), Size = new Size(412, 84), BackColor = Theme.Bg, Visible = false };
+        var section = new Panel { Location = new Point(16, 566), Size = new Size(412, 110), BackColor = Theme.Bg, Visible = false };
         startup = new CheckBox { Text = "Start with Windows", Location = new Point(22, 448), AutoSize = true, ForeColor = Theme.Text };
         startup.CheckedChanged += delegate { if (!updating) app.SetStartup(startup.Checked); };
         reuse = new CheckBox { Text = "Reuse web chats (faster)", Location = new Point(220, 448), AutoSize = true, ForeColor = Theme.Text };
@@ -513,7 +524,11 @@ class StatusForm : Form {
         new ToolTip().SetToolTip(images, "Turns on Gemini Enterprise's image generator (Nano Banana) for agent requests.\n" +
             "Images are saved to Pictures\\Emulated Antigravity and handed back to Antigravity. Applies immediately.");
         images.CheckedChanged += delegate { if (!updating) app.SetConfig("generate_images", images.Checked); };
-        section.Controls.AddRange(new Control[] { browser, cleanup, images });
+        reports = new CheckBox { Text = "Offer to report blocks I can't get past", Location = new Point(10, 80), AutoSize = true, ForeColor = Theme.Text };
+        new ToolTip().SetToolTip(reports, "When a step stays blocked by the content filter after every recovery,\n" +
+            "a window offers to open a GitHub issue for Lucas. Nothing is sent unless you submit it.");
+        reports.CheckedChanged += delegate { if (!updating) app.SetConfig("report_blocks", reports.Checked); };
+        section.Controls.AddRange(new Control[] { browser, cleanup, images, reports });
         var foot = new Label { Text = "Unofficial student project. Not affiliated with Purdue University or Google.",
                                Location = new Point(22, 574), AutoSize = true, ForeColor = Color.FromArgb(90, 90, 90), Font = new Font("Segoe UI", 8f) };
         // credits: the author's flower, "Made by Lucas" linking to lucasflowers.com
@@ -549,7 +564,7 @@ class StatusForm : Form {
     }
 
     [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
-    static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+    internal static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
 
     public void Show(Health h) {
         updating = true;
@@ -572,6 +587,7 @@ class StatusForm : Form {
         cleanup.Checked = app.ConfigValue("delete_chats") != "false";
         reuse.Checked = app.ConfigValue("reuse_sessions") != "false";
         images.Checked = app.ConfigValue("generate_images") != "false";
+        reports.Checked = app.ConfigValue("report_blocks") != "false";
         if (!idleBox.Focused) {
             int m; if (!int.TryParse(app.ConfigValue("reuse_idle_minutes"), out m)) m = 15;
             syncing = true; idleBox.Text = m.ToString(); syncing = false;
@@ -585,5 +601,59 @@ class StatusForm : Form {
             syncing = false;
         }
         updating = false;
+    }
+}
+
+// Shown when a step stays blocked after retries, the fallback model and withholding the newest tool output.
+// Opens a prefilled GitHub issue; nothing leaves the machine unless the user submits it there.
+class ReportForm : Form {
+    const string Repo = "https://github.com/lflowers01/emulated-antigravity";
+
+    public ReportForm(TrayApp app, Health h) {
+        Text = "Emulated Antigravity";
+        BackColor = Theme.Bg; ForeColor = Theme.Text; Font = new Font("Segoe UI", 9.5f);
+        FormBorderStyle = FormBorderStyle.FixedSingle; MaximizeBox = false; MinimizeBox = false;
+        StartPosition = FormStartPosition.CenterScreen; TopMost = true; ShowInTaskbar = true;
+        ClientSize = new Size(420, 236);
+        try { Icon = new Icon(Path.Combine(app.Dir, @"assets\icon.ico")); } catch { }
+        HandleCreated += delegate { int on = 1; try { StatusForm.DwmSetWindowAttribute(Handle, 20, ref on, 4); } catch { } };
+
+        var head = new Label { Text = "A step couldn't get past the content filter", Location = new Point(18, 14), AutoSize = true,
+                               Font = new Font("Segoe UI Semibold", 11.5f), ForeColor = Theme.Gold };
+        var body = new Label { Location = new Point(18, 44), Size = new Size(386, 110), ForeColor = Theme.Text,
+            Text = "Gemini Enterprise blocked " + (h.GaveUpModel ?? "the model") + " every time, even after switching to " +
+                   "Gemini 4 Carbon and hiding the newest tool output.\n\nSend a report to Lucas? This opens a GitHub issue " +
+                   "you can read and edit before submitting. Your prompt isn't included; its folder opens so you can " +
+                   "attach it yourself if you want." };
+        var never = new CheckBox { Text = "Don't ask again", Location = new Point(18, 196), AutoSize = true, ForeColor = Theme.Dim };
+        var send = StatusForm.Btn("Send report", delegate {
+            OpenIssue(h);
+            if (h.GaveUpFile != null && File.Exists(h.GaveUpFile))
+                try { Process.Start("explorer.exe", "/select,\"" + h.GaveUpFile + "\""); } catch { }
+            Close();
+        });
+        send.Width = 120; send.Location = new Point(166, 160); send.ForeColor = Theme.Gold; send.FlatAppearance.BorderColor = Theme.Gold;
+        var later = StatusForm.Btn("Not now", delegate { Close(); });
+        later.Width = 110; later.Location = new Point(294, 160);
+        FormClosed += delegate { if (never.Checked) app.SetConfig("report_blocks", false); };
+        Controls.AddRange(new Control[] { head, body, send, later, never });
+        AcceptButton = send; CancelButton = later;
+    }
+
+    static void OpenIssue(Health h) {
+        string built = "unknown";
+        try { built = File.GetLastWriteTime(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "gemproxy.py")).ToString("yyyy-MM-dd"); } catch { }
+        string title = "Unrecoverable content-filter block (" + (h.GaveUpModel ?? "unknown model") + ")";
+        string body =
+            "**What happened:** a step stayed blocked after the retries, the Gemini 4 Carbon fallback, and withholding the newest tool output.\n\n" +
+            "- Model: " + (h.GaveUpModel ?? "unknown") + "\n" +
+            "- Time: " + DateTime.Now.ToString("yyyy-MM-dd HH:mm") + "\n" +
+            "- Connector version: gemproxy.py from " + built + "\n" +
+            "- Blocks since the connector started: " + h.Blocked + "\n" +
+            "- Windows: " + Environment.OSVersion.Version + "\n\n" +
+            "**What I was asking for:**\n\n\n" +
+            "<!-- Optional: drag the blocked prompt file (the folder that just opened) into this box. " +
+            "It can contain your code and files, so look through it first. -->\n";
+        try { Process.Start(Repo + "/issues/new?title=" + Uri.EscapeDataString(title) + "&body=" + Uri.EscapeDataString(body)); } catch { }
     }
 }

@@ -31,6 +31,7 @@ DEFAULTS = {
     "reuse_sessions": True,  # keep a step's web chat and send only what's new next step (much faster in long chats)
     "reuse_idle_minutes": 15,  # a kept chat unused this long is dropped (and deleted); the next step starts fresh
     "generate_images": True,  # let Gemini make images (Nano Banana); they're saved to Pictures\Emulated Antigravity
+    "report_blocks": True,  # tray offers to file a GitHub issue when a step stays blocked after every recovery
 }
 
 
@@ -64,7 +65,8 @@ KEEP = ("authorization", "x-goog-authuser", "x-server-token", "x-goog-api-client
 
 # Health snapshot served at /health (read by the tray icon).
 STATE = {"status": "starting", "account": None, "started": time.time(), "requests": 0, "errors": 0,
-         "blocked": 0, "last_request": None, "last_model": None, "last_error": None, "busy": 0}
+         "blocked": 0, "last_request": None, "last_model": None, "last_error": None, "busy": 0,
+         "gave_up": 0, "gave_up_model": None, "gave_up_file": None}  # unrecoverable blocks (tray offers a report)
 
 
 def log(msg):
@@ -519,6 +521,7 @@ def save_blocked(prompt, model, keep=20):
     d.mkdir(exist_ok=True)
     f = d / f"{time.strftime('%Y%m%d-%H%M%S')}-{threading.get_ident()}-{web_model(model or '')}.txt"
     f.write_text(prompt, encoding="utf-8")
+    STATE["gave_up_file"] = str(f)
     for old in sorted(d.glob("*.txt"))[:-keep]:
         old.unlink(missing_ok=True)
     return f
@@ -865,6 +868,7 @@ class H(BaseHTTPRequestHandler):
                 if text is None:
                     log(f"{model}: blocked even with output withheld; answered with a note instead of an error")
                     text = GAVE_UP
+                    STATE.update(gave_up=STATE["gave_up"] + 1, gave_up_model=model)
             (HERE / "last_reply.txt").write_text(text, encoding="utf-8")
         except Exception as e:
             STATE.update(errors=STATE["errors"] + 1, last_error=f"{time.strftime('%H:%M:%S')} {e}"[:300])

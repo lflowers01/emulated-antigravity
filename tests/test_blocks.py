@@ -64,7 +64,11 @@ assert out["candidates"][0]["content"]["parts"][0]["functionCall"]["name"] == "r
 
 # 5. Blocked even with output withheld (or nothing to withhold): still 200, with an explanation.
 fake(lambda p: [g.BLOCKED])
+before = g.STATE["gave_up"]
 for b in (body, {"contents": body["contents"][:1]}):
     out = post(b)
     assert g.GAVE_UP in out["candidates"][0]["content"]["parts"][0]["text"], out
+# ...and /health counts it so the tray can offer a report (model + saved prompt path).
+assert g.STATE["gave_up"] == before + 2 and g.STATE["gave_up_model"] == "gemini-4-carbon", g.STATE
+assert g.STATE["gave_up_file"] and g.STATE["gave_up_file"].endswith(".txt"), g.STATE
 print("blocks OK")

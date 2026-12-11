@@ -128,6 +128,11 @@ Everything runs on your computer. Your sign-in never leaves your PC except to ta
     interrupt running requests.
   - *Delete connector chats from web history*: on by default. Each agent step uses a temporary web chat, and
     this setting deletes it right after the step.
+  - *Let Gemini make images*: on by default. See **Images** below.
+  - *Offer to report blocks I can't get past*: on by default. If the content filter blocks a step even after the
+    connector retries, switches to Gemini 4 Carbon and hides the newest tool output, a window offers to open a
+    prefilled GitHub issue. Nothing is sent unless you submit the issue, and your prompt isn't included (its
+    folder opens so you can attach it if you choose). The window also has a *Don't ask again* box.
 
 | Tray dot | Meaning |
 |---|---|
