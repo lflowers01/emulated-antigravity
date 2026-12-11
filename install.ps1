@@ -135,7 +135,7 @@ try {
     Get-ChildItem bin\*.old-*.exe, *.old-*.exe -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
     $stamp = [DateTime]::Now.Ticks
     foreach ($exe in @('bin\agy.exe', 'EmulatedAntigravityTray.exe')) {
-        if (Test-Path $exe) { try { Remove-Item $exe -Force -ErrorAction Stop } catch { Rename-Item $exe "$exe.old-$stamp.exe" } }
+        if (Test-Path $exe) { try { Remove-Item $exe -Force -ErrorAction Stop } catch { Rename-Item $exe ((Split-Path $exe -Leaf) + ".old-$stamp.exe") } }  # new name only, no folder
     }
     & $csc /nologo /win32icon:assets\icon.ico /out:bin\agy.exe agy-gemini.cs | Out-Host
     if ($LASTEXITCODE -ne 0) { Fail "building bin\agy.exe failed" }
