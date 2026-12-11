@@ -286,6 +286,8 @@ def assist(prompt, model=None, files=(), session=None, keep=False, out=None, kno
         resp = call("widgetStreamAssist", {"configId": CID, "additionalParams": {"token": "-"},
                                            "streamAssistRequest": req}, stream=True)
         for obj in iter_json_array(resp):
+            if out is not None and "raw" in out:  # /debug/raw with "full": the unprocessed stream
+                out["raw"].append(obj)
             if "error" in obj:
                 raise RuntimeError(json.dumps(obj["error"])[:500])
             ans = obj.get("streamAssistResponse", {}).get("answer", {})
@@ -770,7 +772,9 @@ class H(BaseHTTPRequestHandler):
             AUTH.cmds.put("show" if body.get("show") else "hide")
             return self.send_json(200, {"ok": True})
         if path == "/debug/raw":  # one raw prompt, no wrapping or retries; for diagnosing policy blocks
-            return self.send_json(200, {"text": "".join(assist(body["prompt"], body.get("model")))})
+            o = {"raw": []} if body.get("full") else None  # "full": also return every streamed object
+            text = "".join(assist(body["prompt"], body.get("model"), out=o))
+            return self.send_json(200, {"text": text, **({"raw": o["raw"]} if o else {})})
         if not m:
             return self.send_json(404, {"error": {"code": 404, "message": path, "status": "NOT_FOUND"}})
         model, verb = m.groups()
