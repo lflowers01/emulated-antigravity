@@ -20,3 +20,4 @@
 !tests/acp_probe.py
 !tests/test_parser.py
 !tests/test_blocks.py
+!tests/test_reuse.py

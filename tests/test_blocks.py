@@ -6,12 +6,16 @@ import gemproxy as g
 from http.server import ThreadingHTTPServer
 
 g.HERE = pathlib.Path(tempfile.mkdtemp())
+g.CONFIG = g.HERE / "config.json"
+g.discard = lambda name: None
 g.time.sleep = lambda s: None  # no real backoff in tests
 calls = []
 
 
 def fake(behaviour):
-    def assist(prompt, model=None, files=()):
+    def assist(prompt, model=None, files=(), **kw):
+        if kw.get("out") is not None:
+            kw["out"]["session"] = "S"
         calls.append(model)
         return behaviour(prompt)
     g.assist = assist

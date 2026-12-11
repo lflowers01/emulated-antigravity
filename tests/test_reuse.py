@@ -1,0 +1,61 @@
+"""Offline check of web-chat reuse (no sign-in needed): python tests/test_reuse.py"""
+import json, sys, pathlib, tempfile, threading, urllib.request, itertools
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+sys.stdout.reconfigure(encoding="utf-8")
+import gemproxy as g
+from http.server import ThreadingHTTPServer
+
+g.HERE = pathlib.Path(tempfile.mkdtemp())
+g.CONFIG = g.HERE / "config.json"
+g.time.sleep = lambda s: None
+ids = itertools.count(1)
+sent, deleted, replies = [], [], []
+g.delete_session = deleted.append
+g.discard = lambda name: deleted.append(name)
+
+
+def fake_assist(prompt, model=None, files=(), session=None, keep=False, out=None):
+    name = session or f"S{next(ids)}"
+    if out is not None:
+        out["session"] = name
+    sent.append((name, prompt))
+    if not keep:
+        deleted.append(name)
+    return [replies.pop(0) if replies else "```call read_file\n{\"Path\": \"C:/a.txt\"}\n```"]
+g.assist = fake_assist
+
+srv = ThreadingHTTPServer(("127.0.0.1", 0), g.H)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+url = f"http://127.0.0.1:{srv.server_address[1]}/v1beta/models/gemini-4-carbon:generateContent"
+post = lambda b: json.load(urllib.request.urlopen(urllib.request.Request(url, json.dumps(b).encode(), {"content-type": "application/json"})))
+
+u = {"role": "user", "parts": [{"text": "read a.txt please"}]}
+m = {"role": "model", "parts": [{"functionCall": {"name": "read_file", "args": {"Path": "C:/a.txt"}}}]}
+r = {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": "NEW RESULT"}}}]}
+
+# 1. first step: full prompt, fresh chat, kept
+post({"contents": [u]})
+assert sent[-1][0] == "S1" and "read a.txt please" in sent[-1][1] and "S1" not in deleted
+
+# 2. next step: same chat, only the new tool result is sent; token count still reflects the whole chat
+out = post({"contents": [u, m, r]})
+assert sent[-1][0] == "S1", sent[-1]
+assert "NEW RESULT" in sent[-1][1] and "read a.txt please" not in sent[-1][1], sent[-1][1]
+assert out["usageMetadata"]["promptTokenCount"] > len(sent[-1][1]) // 4
+
+# 3. earlier history changed (e.g. compaction): fresh chat with the full prompt
+u2 = {"role": "user", "parts": [{"text": "SUMMARY of earlier work"}]}
+post({"contents": [u2, m, r]})
+assert sent[-1][0] == "S2" and "SUMMARY of earlier work" in sent[-1][1]
+
+# 4. blocked in a reused chat: that chat is dropped, the full prompt goes to a fresh one
+replies[:] = [g.BLOCKED]
+post({"contents": [u2, m, r, m, r]})
+assert sent[-2][0] == "S2" and sent[-1][0] == "S3" and "SUMMARY of earlier work" in sent[-1][1], sent[-2:]
+assert "S2" in deleted
+
+# 5. reuse off: every step is a fresh, deleted chat
+g.save_config(reuse_sessions=False)
+post({"contents": [u2, m, r, m, r, m, r]})
+assert sent[-1][0] == "S4" and "S4" in deleted
+print("reuse OK")

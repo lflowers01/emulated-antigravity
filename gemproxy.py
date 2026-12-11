@@ -12,7 +12,7 @@ as ```call code blocks, because the web backend has no function calling.
   python gemproxy.py setup-t3         # add "Emulated Antigravity" to T3 Code
   python gemproxy.py shim <agy> ...   # internal: ACP model-list translator used by the launcher
 """
-import base64, codecs, mimetypes, json, os, re, shutil, sys, threading, time, queue, urllib.request, urllib.error
+import base64, codecs, hashlib, mimetypes, json, os, re, shutil, sys, threading, time, queue, urllib.request, urllib.error
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -27,7 +27,8 @@ DEFAULTS = {
     "project": "399990213106",  # Purdue's Google Cloud project number; file uploads go to it
     "show_browser": False,  # debug: run the connector's Firefox visibly (tray checkbox)
     "delete_chats": True,  # delete each agent step's temporary web chat afterwards (tray checkbox)
-    "context_tokens": 1000000,  # window reported to Antigravity; it compacts (summarizes) as a chat nears it (tray slider)
+    "context_tokens": 1000000,
+    "reuse_sessions": True,  # keep a step's web chat and send only what's new next step (much faster in long chats)  # window reported to Antigravity; it compacts (summarizes) as a chat nears it (tray slider)
 }
 
 
@@ -230,12 +231,14 @@ def upload(session, name, data, mime):
     return json.loads(urllib.request.urlopen(put, timeout=600).read())["fileId"]
 
 
-def assist(prompt, model=None, files=()):
-    """Send one prompt (plus (name, bytes, mime) files) in a fresh session; yield text deltas.
-    The session is deleted afterwards."""
-    sess = call("widgetCreateSession", {"configId": CID, "additionalParams": {"token": "-"},
-                                        "createSessionRequest": {"session": {"name": "-", "displayName": ""}}})
-    name = sess["session"]["name"]
+def assist(prompt, model=None, files=(), session=None, keep=False, out=None):
+    """Send one prompt (plus (name, bytes, mime) files) in `session`, or a fresh one; yield text deltas.
+    The session is deleted afterwards unless keep=True; out["session"] receives its name."""
+    name = session or call("widgetCreateSession", {"configId": CID, "additionalParams": {"token": "-"},
+                                                   "createSessionRequest": {"session": {"name": "-", "displayName": ""}}}
+                           )["session"]["name"]
+    if out is not None:
+        out["session"] = name
     ids = []
     if files:
         from concurrent.futures import ThreadPoolExecutor
@@ -258,9 +261,14 @@ def assist(prompt, model=None, files=()):
                 c = r.get("groundedContent", {}).get("content", {})
                 if c.get("text") and not c.get("thought"):
                     yield c["text"]
-    finally:  # every agent step is a throwaway web chat; don't litter the user's Recent list
-        if load_config()["delete_chats"]:  # read per call so the tray toggle applies immediately
-            threading.Thread(target=delete_session, args=(req["session"],), daemon=True).start()  # off the reply path
+    finally:  # don't litter the user's Recent list with agent steps
+        if not keep:
+            discard(name)
+
+
+def discard(name):
+    if load_config()["delete_chats"]:  # read per call so the tray toggle applies immediately
+        threading.Thread(target=delete_session, args=(name,), daemon=True).start()  # off the reply path
 
 
 SECTION = re.compile(r"\[\[section:[^\]]*\]\]")  # headings the web app's file agent adds when files are attached
@@ -376,11 +384,92 @@ def save_blocked(prompt, model, keep=20):
     return f
 
 
+# ---------------------------------------------------------- web session reuse
+# Every agent step resends the whole chat. Instead, keep the step's web chat and next time send only the new
+# turns (tool results, user message). Measured: Carbon at ~700k chars, step 2 took 18.6s reused vs 69.1s fresh;
+# tool-call format and recall of early context held. Any change to earlier history (compaction, edits, model or
+# tool changes) misses the cache and falls back to a fresh full prompt, as does a block or error in a reused chat.
+SESSIONS = {}  # prefix hash -> {"session", "n": turns covered, "used": time}
+SESS_LOCK = threading.Lock()
+REUSE_IDLE = 900  # seconds before an unused kept chat is deleted
+
+
+def conv_hash(body, model, n):
+    h = hashlib.sha256(json.dumps([web_model(model or ""), body.get("systemInstruction"), body.get("tools")],
+                                  sort_keys=True).encode())
+    h.update(json.dumps(body.get("contents", [])[:n], sort_keys=True).encode())
+    return h.hexdigest()
+
+
+def claim_session(body, model):
+    """The kept chat whose history is exactly this request's earlier turns, followed by the model's reply."""
+    if not load_config()["reuse_sessions"]:
+        return None
+    contents = body.get("contents", [])
+    with SESS_LOCK:
+        for n in sorted({e["n"] for e in SESSIONS.values()}, reverse=True):
+            if len(contents) > n + 1 and contents[n].get("role") == "model":
+                e = SESSIONS.pop(conv_hash(body, model, n), None)
+                if e:
+                    return e
+    return None
+
+
+def remember(body, model, session):
+    with SESS_LOCK:
+        SESSIONS[conv_hash(body, model, len(body.get("contents", [])))] = {
+            "session": session, "n": len(body.get("contents", [])), "used": time.time()}
+        while len(SESSIONS) > 30:  # ponytail: oldest-first cap; plenty for a few parallel agents
+            oldest = min(SESSIONS, key=lambda k: SESSIONS[k]["used"])
+            discard(SESSIONS.pop(oldest)["session"])
+
+
+def reap_sessions():
+    while True:
+        time.sleep(60)
+        with SESS_LOCK:
+            for k in [k for k, e in SESSIONS.items() if time.time() - e["used"] > REUSE_IDLE]:
+                discard(SESSIONS.pop(k)["session"])
+
+
+def build_delta(body, n):
+    """Only the turns after the kept chat's own reply (contents[n]), in the transcript format."""
+    files, out = [], []
+    for c in body.get("contents", [])[n + 1:]:
+        role = "ASSISTANT" if c.get("role") == "model" else "USER"
+        out.append(f"[{role}] " + "\n".join(part_text(p, files) for p in c.get("parts", [])))
+    out.append("[ASSISTANT] ")
+    delta = "\n\n".join(out)
+    for rx, rep in SANITIZE:
+        delta = rx.sub(rep, delta)
+    return delta, files[-MAX_FILES:]
+
+
+def reuse(body, model):
+    """Answer in a kept chat; returns (text, session, chars sent) or None to fall back to a fresh prompt."""
+    e = claim_session(body, model)
+    if not e:
+        return None
+    delta, files = build_delta(body, e["n"])
+    try:
+        text = SECTION.sub("", "".join(assist(delta, model, files, session=e["session"], keep=True)))
+    except Exception as ex:  # network, auth, expired chat: the fresh path has its own retries
+        log(f"{model}: reused chat failed ({ex}); sending the full prompt")
+        discard(e["session"])
+        return None
+    if BLOCKED in text:
+        STATE["blocked"] += 1
+        log(f"{model}: reply blocked in reused chat; retrying with the full prompt in a fresh chat")
+        discard(e["session"])
+        return None
+    return text, e["session"], len(delta)
+
+
 class Blocked(RuntimeError):
     """Every retry (and the fallback model) was blocked by the org content filter."""
 
 
-def complete(prompt, model, tries=3, files=()):
+def complete(prompt, model, tries=3, files=(), out=None):
     """assist() with retry: the org policy block is stochastic, so a re-roll usually passes.
     If the chosen model keeps getting blocked, answer with FALLBACK and say so in the reply.
     Network drops (Wi-Fi blips, sleep) are retried with backoff for about a minute, separately from blocks."""
@@ -388,8 +477,11 @@ def complete(prompt, model, tries=3, files=()):
     saved = None
     while blocked < tries:
         try:
-            text = SECTION.sub("", "".join(assist(prompt, model, files)))
+            o = {}
+            text = SECTION.sub("", "".join(assist(prompt, model, files, keep=out is not None, out=o)))
         except (OSError, http.client.HTTPException) as e:  # resets/timeouts/DNS; HTTP errors aren't OSError here
+            if out is not None and o.get("session"):
+                discard(o["session"])
             net += 1
             if net > 6:
                 raise RuntimeError(f"Can't reach Gemini Enterprise (network): {e}")
@@ -397,7 +489,11 @@ def complete(prompt, model, tries=3, files=()):
             time.sleep(min(2 ** net, 20))
             continue
         if BLOCKED not in text:
+            if out is not None:
+                out["session"] = o["session"]
             return text
+        if out is not None:
+            discard(o["session"])
         STATE["blocked"] += 1
         blocked += 1
         saved = saved or save_blocked(prompt, model)
@@ -586,8 +682,15 @@ class H(BaseHTTPRequestHandler):
             prompt, files = build_prompt(body)
             (HERE / "last_prompt.txt").write_text(prompt, encoding="utf-8")  # debugging aid; overwritten each call
             t0 = time.time()
+            kept, sent = {}, None
             try:
-                text = complete(prompt, model, files=files)
+                r = reuse(body, model)
+                if r:
+                    text, kept["session"], sent = r
+                else:
+                    text = complete(prompt, model, files=files, out=kept if load_config()["reuse_sessions"] else None)
+                if kept.get("session"):
+                    remember(body, model, kept["session"])
             except Blocked:  # never end the user's session on a block: withhold the newest output, else explain
                 alt = without_last_results(body)
                 text = None
@@ -610,7 +713,8 @@ class H(BaseHTTPRequestHandler):
             STATE["busy"] -= 1
         out = gemini_response(text, model, prompt)
         parts = out["candidates"][0]["content"]["parts"]
-        log(f"{model}: {len(prompt):,} chars in" + (f" + {len(files)} files" if files else "") + f", {len(text):,} out, "
+        log(f"{model}: {len(prompt):,} chars in" + (f" (reused chat, sent {sent:,})" if sent else "")
+            + (f" + {len(files)} files" if files and not sent else "") + f", {len(text):,} out, "
             f"{sum('functionCall' in p for p in parts)} tool calls, {time.time() - t0:.1f}s")
         if verb == "generateContent":
             return self.send_json(200, out)
@@ -752,6 +856,7 @@ def main():
         return log(f"port {PORT} is already in use (connector already running?); exiting")
     AUTH = Auth(headless=not CFG["show_browser"])
     log(f"gemproxy listening on http://127.0.0.1:{PORT}")
+    threading.Thread(target=reap_sessions, daemon=True).start()
     server.serve_forever()
 
 
