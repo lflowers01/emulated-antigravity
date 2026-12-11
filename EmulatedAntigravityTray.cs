@@ -457,9 +457,8 @@ class StatusForm : Form {
             }
             credit.Controls.Add(new PictureBox { Location = new Point(2, 5), Size = new Size(12, 16), Image = small });
         }
-        var made = new Label { Text = "Made by", Location = new Point(18, 4), AutoSize = true, ForeColor = Theme.Dim, Font = new Font("Segoe UI", 9f) };
-        credit.Controls.Add(made);
-        var who = new LinkLabel { Text = "Lucas", Location = new Point(18 + made.PreferredWidth - 4, 4), AutoSize = true, Font = new Font("Segoe UI", 9f),
+        var who = new LinkLabel { Text = "Made by Lucas", LinkArea = new LinkArea(8, 5), Location = new Point(18, 4), AutoSize = true,
+                                  Font = new Font("Segoe UI", 9f), ForeColor = Theme.Dim,  // one control: "Made by" plain, "Lucas" the link
                                   LinkColor = Theme.Gold, ActiveLinkColor = Theme.Text, VisitedLinkColor = Theme.Gold, LinkBehavior = LinkBehavior.HoverUnderline };
         who.LinkClicked += delegate { try { Process.Start("https://www.lucasflowers.com"); } catch { } };
         credit.Controls.Add(who);
