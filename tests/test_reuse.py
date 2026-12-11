@@ -297,4 +297,12 @@ replies[:] = [UPD]
 n = len(sent)
 parts = post({"contents": [ask, asked, ok_as_model, tick, ok_as_model, tick, ok_as_model]})["candidates"][0]["content"]["parts"]
 assert len(sent) == n + 1 and parts == [{"text": "Done."}], parts
+# 19. Live: it wrote a long message, asked via ask_question, the user answered "1", it ticked its checklist, then its
+#     real reply to the answer was dropped as a "restatement" and the user got "Done.". A tool result is new input.
+long_q = {"role": "model", "parts": [{"text": "Packaging this is hard. " * 20},
+                                     {"functionCall": {"name": "ask_question", "args": {"questions": []}}}]}
+answer = {"role": "user", "parts": [{"functionResponse": {"name": "ask_question", "response": {"output": "A1: 1"}}}]}
+replies[:] = ["A native desktop app it is. First question: what should the installer set up?"]
+txt = post({"contents": [ask, long_q, answer, tick, ok_as_model]})["candidates"][0]["content"]["parts"][0]["text"]
+assert txt.startswith("A native desktop app"), txt
 print("reuse OK")

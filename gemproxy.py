@@ -867,9 +867,10 @@ def trim_restatement(text, body):
     if not names or names - BOOKKEEPING:
         return text
     said = 0
-    for c in reversed(contents):  # assistant prose since the user's last real message
-        if speaker(c) == "USER" and not any("functionResponse" in p for p in c.get("parts", [])):
-            break
+    for c in reversed(contents):  # assistant prose since the last new input: a user message or a real tool result
+        res = {p["functionResponse"].get("name") for p in c.get("parts", []) if "functionResponse" in p}
+        if speaker(c) == "USER" and (not res or res - BOOKKEEPING):  # e.g. the user's ask_question answer (live:
+            break  # its reply to the answer was dropped as a "restatement" of the text before the question)
         if speaker(c) == "ASSISTANT":
             said += len(CALL_BLOCK.sub("", "".join(p.get("text", "") for p in c.get("parts", []))).strip())
     if said < 300:
