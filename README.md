@@ -39,7 +39,8 @@ This connector uses that web access, so Antigravity works with your Purdue model
 
 ## Quick start
 
-**Humans:** open **PowerShell** and paste:
+**Humans:** open **PowerShell** (Start menu → type *PowerShell* → Enter; the built-in Windows PowerShell 5.1
+and PowerShell 7 both work, no admin needed) and paste:
 
 ```powershell
 irm https://raw.githubusercontent.com/lflowers01/emulated-antigravity/main/install.ps1 | iex

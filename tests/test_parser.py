@@ -91,3 +91,17 @@ finally:
 assert out == "ok" and sent["fileIds"] == ["id-good.png"]
 assert "bad.mp4 (video/mp4) could not be attached" in sent["query"]["parts"][0]["text"]
 print("refused upload OK")
+
+# deletion is limited to chats this process created
+calls = []
+real_call = g.call
+g.call = lambda method, body, stream=False: calls.append(body["deleteSessionRequest"]["name"]) or {}
+try:
+    g.delete_session("projects/p/locations/us/collections/c/engines/e/sessions/USERS_OWN_CHAT")
+    assert calls == []
+    g.CREATED.add("sessions/MINE")
+    g.delete_session("sessions/MINE")
+    assert calls == ["sessions/MINE"] and "sessions/MINE" not in g.CREATED
+finally:
+    g.call = real_call
+print("delete guard OK")

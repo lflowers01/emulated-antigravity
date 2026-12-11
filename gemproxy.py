@@ -248,6 +248,7 @@ def assist(prompt, model=None, files=(), session=None, keep=False, out=None, kno
     name = session or call("widgetCreateSession", {"configId": CID, "additionalParams": {"token": "-"},
                                                    "createSessionRequest": {"session": {"name": "-", "displayName": ""}}}
                            )["session"]["name"]
+    CREATED.add(name)
     if out is not None:
         out["session"] = name
     ids = []
@@ -305,10 +306,18 @@ def discard(name):
 SECTION = re.compile(r"\[\[section:[^\]]*\]\]")  # headings the web app's file agent adds when files are attached
 
 
+CREATED = set()  # chats this process created; the only ones it may ever delete
+
+
 def delete_session(name):
+    if name not in CREATED:  # never touch the user's own chats, whatever a bug passes in
+        log(f"refused to delete a chat the connector didn't create: {name}")
+        return
     try:
         call("widgetDeleteSession", {"configId": CID, "additionalParams": {"token": "-"},
                                      "deleteSessionRequest": {"name": name}})
+        CREATED.discard(name)
+        log(f"deleted connector chat {name.rsplit('/', 1)[-1]}")
     except Exception as e:
         log(f"session cleanup failed: {e}")
 
