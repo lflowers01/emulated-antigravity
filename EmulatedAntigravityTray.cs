@@ -101,6 +101,7 @@ class Health {
 class TrayApp : ApplicationContext {
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run", RunName = "EmulatedAntigravity";
     readonly string dir = AppDomain.CurrentDomain.BaseDirectory;
+    public string Dir { get { return dir; } }
     readonly NotifyIcon icon = new NotifyIcon();
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
     readonly Bitmap logo;
@@ -388,11 +389,12 @@ class StatusForm : Form {
         BackColor = Theme.Bg; ForeColor = Theme.Text;
         FormBorderStyle = FormBorderStyle.FixedSingle; MaximizeBox = false;
         StartPosition = FormStartPosition.Manual;
-        ClientSize = new Size(440, 542);
+        ClientSize = new Size(440, 572);
         var wa = Screen.PrimaryScreen.WorkingArea;
         Location = new Point(wa.Right - Width - 12, wa.Bottom - Height - 12);
         Font = new Font("Segoe UI", 9.5f);
-        try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }  // icon.ico baked into the exe
+        try { Icon = new Icon(Path.Combine(app.Dir, @"assets\icon.ico")); }  // every size, so the taskbar gets a crisp big icon
+        catch { try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { } }
 
         var logo = new PictureBox { Location = new Point(20, 18), Size = new Size(44, 44), SizeMode = PictureBoxSizeMode.Zoom, Image = logoImage };
         var title = new Label { Text = "Emulated Antigravity", Location = new Point(70, 16), AutoSize = true,
@@ -439,14 +441,31 @@ class StatusForm : Form {
         section.Controls.AddRange(new Control[] { browser, cleanup });
         var foot = new Label { Text = "Unofficial student project. Not affiliated with Purdue University or Google.",
                                Location = new Point(22, 510), AutoSize = true, ForeColor = Color.FromArgb(90, 90, 90), Font = new Font("Segoe UI", 8f) };
+        // credits: the author's flower, "Made by Lucas" linking to lucasflowers.com
+        var credit = new Panel { Location = new Point(20, 534), Size = new Size(400, 26), BackColor = Theme.Bg };
+        var flowerPath = Path.Combine(app.Dir, @"assets\flower.png");
+        if (File.Exists(flowerPath)) {
+            var src = new Bitmap(new MemoryStream(File.ReadAllBytes(flowerPath)));
+            var small = new Bitmap(12, 16);  // nearest-neighbour keeps the pixel art crisp
+            using (var g = Graphics.FromImage(small)) {
+                g.InterpolationMode = InterpolationMode.NearestNeighbor; g.PixelOffsetMode = PixelOffsetMode.Half;
+                g.DrawImage(src, new Rectangle(0, 0, 12, 16));
+            }
+            credit.Controls.Add(new PictureBox { Location = new Point(2, 5), Size = new Size(12, 16), Image = small });
+        }
+        credit.Controls.Add(new Label { Text = "Made by", Location = new Point(18, 4), AutoSize = true, ForeColor = Theme.Dim, Font = new Font("Segoe UI", 9f) });
+        var who = new LinkLabel { Text = "Lucas", Location = new Point(72, 4), AutoSize = true, Font = new Font("Segoe UI", 9f),
+                                  LinkColor = Theme.Gold, ActiveLinkColor = Theme.Text, VisitedLinkColor = Theme.Gold, LinkBehavior = LinkBehavior.HoverUnderline };
+        who.LinkClicked += delegate { try { Process.Start("https://www.lucasflowers.com"); } catch { } };
+        credit.Controls.Add(who);
         toggle.Click += delegate {  // grow or shrink upward so the window stays anchored above the taskbar
             int d = section.Visible ? -section.Height : section.Height;
             section.Visible = !section.Visible;
             toggle.Text = (section.Visible ? "\u25BE" : "\u25B8") + "  Debug settings";
-            foot.Top += d; Top -= d; ClientSize = new Size(ClientSize.Width, ClientSize.Height + d);
+            foot.Top += d; credit.Top += d; Top -= d; ClientSize = new Size(ClientSize.Width, ClientSize.Height + d);
         };
 
-        Controls.AddRange(new Control[] { logo, title, sub, rule, dot, status, details, flow, startup, toggle, section, foot });
+        Controls.AddRange(new Control[] { logo, title, sub, rule, dot, status, details, flow, startup, toggle, section, foot, credit });
         FormClosing += (s, e) => { if (e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); } };
         HandleCreated += delegate {  // dark title bar (Windows 10 2004+ / 11)
             int on = 1;

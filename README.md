@@ -13,7 +13,7 @@ Gemini 4 Neon, Carbon, Hydrogen and Argon read your code, edit files and run com
 
 [Quick start](#quick-start) · [How it works](#how-it-works) · [Using it](#using-it) · [Troubleshooting](#troubleshooting) · [For AI agents](#for-ai-agents-installing-or-debugging-this)
 
-<sub>Unofficial student project, in beta. Not affiliated with, endorsed by, or supported by Purdue University or Google.</sub>
+<sub>Made by <img src="assets/flower.png" height="14" alt=""> <a href="https://www.lucasflowers.com">Lucas</a> · Unofficial student project, in beta. Not affiliated with, endorsed by, or supported by Purdue University or Google.</sub>
 
 </div>
 
@@ -195,5 +195,10 @@ Follow these steps exactly. Never handle the user's credentials.
 ## License
 
 MIT (see `LICENSE`). The logo adapts the Antigravity arch from the MIT-licensed
-[LobeHub icon set](https://github.com/lobehub/lobe-icons). "Purdue", "Gemini" and "Antigravity" are trademarks of their owners and are used only to
-describe compatibility.
+[LobeHub icon set](https://github.com/lobehub/lobe-icons). The flower in the tray's credits (`assets/flower.png`)
+belongs to the author and isn't covered by the MIT license. "Purdue", "Gemini" and "Antigravity" are
+trademarks of their owners and are used only to describe compatibility.
+
+## Credits
+
+Made by <img src="assets/flower.png" height="16" alt=""> [Lucas](https://www.lucasflowers.com).
