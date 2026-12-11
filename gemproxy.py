@@ -91,7 +91,15 @@ class Auth:
         from playwright.sync_api import sync_playwright
         with sync_playwright() as p:
             while True:  # relaunch on show/hide, or if someone closes the visible window
-                ctx = p.firefox.launch_persistent_context(str(PROFILE), headless=self.headless)
+                for attempt in range(6):  # right after a restart the old Firefox may still hold the profile
+                    try:
+                        ctx = p.firefox.launch_persistent_context(str(PROFILE), headless=self.headless)
+                        break
+                    except Exception as e:
+                        if attempt == 5:
+                            raise
+                        log(f"browser didn't start (profile busy?), retrying in 5 s: {str(e).splitlines()[0]}")
+                        time.sleep(5)
                 try:
                     self._watch(ctx)
                 except Exception as e:  # window closed by the user, page crashed, ...
@@ -232,9 +240,11 @@ def upload(session, name, data, mime):
     return json.loads(urllib.request.urlopen(put, timeout=600).read())["fileId"]
 
 
-def assist(prompt, model=None, files=(), session=None, keep=False, out=None):
+def assist(prompt, model=None, files=(), session=None, keep=False, out=None, known_ids=()):
     """Send one prompt (plus (name, bytes, mime) files) in `session`, or a fresh one; yield text deltas.
-    The session is deleted afterwards unless keep=True; out["session"] receives its name."""
+    known_ids: files already uploaded to this session, attached again (Gemini only sees files attached to the
+    current message). The session is deleted afterwards unless keep=True; out["session"] receives its name
+    and out["file_ids"] the files attached this time."""
     name = session or call("widgetCreateSession", {"configId": CID, "additionalParams": {"token": "-"},
                                                    "createSessionRequest": {"session": {"name": "-", "displayName": ""}}}
                            )["session"]["name"]
@@ -243,12 +253,15 @@ def assist(prompt, model=None, files=(), session=None, keep=False, out=None):
     ids = []
     if files:
         from concurrent.futures import ThreadPoolExecutor
-        def up(f):
+        def up(f, again=True):
             try:
                 return upload(name, *f)
             except urllib.error.HTTPError as e:  # refused (type/size): skip this file, don't fail the step
                 if e.code in (401, 403):
                     raise
+                if e.code >= 500 and again:  # transient server error: one more try
+                    time.sleep(1)
+                    return up(f, False)
                 log(f"upload refused for {f[0]} ({f[2]}, {len(f[1]):,} bytes): HTTP {e.code}")
                 return None
         with ThreadPoolExecutor(4) as ex:
@@ -258,6 +271,10 @@ def assist(prompt, model=None, files=(), session=None, keep=False, out=None):
                    for f, i in zip(files, got) if not i]
         if refused:
             prompt = "\n".join(refused) + "\n\n" + prompt
+    ids = [i for i in known_ids if i not in ids] + ids
+    ids = ids[-MAX_FILES:]
+    if out is not None:
+        out["file_ids"] = ids
     req = {"session": name, "query": {"parts": [{"text": prompt}]},
            "filter": "", "fileIds": ids, "answerGenerationMode": "NORMAL", "agentsSpec": {},
            "toolsSpec": {}, "languageCode": "en-US", "assistSkippingMode": "REQUEST_ASSIST"}
@@ -456,7 +473,7 @@ def save_blocked(prompt, model, keep=20):
 # turns (tool results, user message). Measured: Carbon at ~700k chars, step 2 took 18.6s reused vs 69.1s fresh;
 # tool-call format and recall of early context held. Any change to earlier history (compaction, edits, model or
 # tool changes) misses the cache and falls back to a fresh full prompt, as does a block or error in a reused chat.
-SESSIONS = {}  # prefix hash -> {"session", "n": turns covered, "used": time}
+SESSIONS = {}  # prefix hash -> {"session", "n": turns covered, "used": time, "files": ids attached last step}
 SESS_LOCK = threading.Lock()
 
 
@@ -483,10 +500,10 @@ def claim_session(body, model):
     return None
 
 
-def remember(body, model, session):
+def remember(body, model, session, file_ids=()):
     with SESS_LOCK:
         SESSIONS[conv_hash(body, model, len(body.get("contents", [])))] = {
-            "session": session, "n": len(body.get("contents", [])), "used": time.time()}
+            "session": session, "n": len(body.get("contents", [])), "used": time.time(), "files": list(file_ids)}
         while len(SESSIONS) > 30:  # ponytail: oldest-first cap; plenty for a few parallel agents
             oldest = min(SESSIONS, key=lambda k: SESSIONS[k]["used"])
             discard(SESSIONS.pop(oldest)["session"])
@@ -524,8 +541,10 @@ def reuse(body, model):
     if not e:
         return None
     delta, files = build_delta(body, e["n"])
+    o = {}
     try:
-        text = SECTION.sub("", "".join(assist(delta, model, files, session=e["session"], keep=True)))
+        text = SECTION.sub("", "".join(assist(delta, model, files, session=e["session"], keep=True, out=o,
+                                              known_ids=e.get("files", []))))
     except Exception as ex:  # network, auth, expired chat: the fresh path has its own retries
         log(f"{model}: reused chat failed ({ex}); sending the full prompt")
         discard(e["session"])
@@ -535,7 +554,7 @@ def reuse(body, model):
         log(f"{model}: reply blocked in reused chat; retrying with the full prompt in a fresh chat")
         discard(e["session"])
         return None
-    return text, e["session"], len(delta), len(files)
+    return text, e["session"], len(delta), len(files), o.get("file_ids", [])
 
 
 class Blocked(RuntimeError):
@@ -563,7 +582,7 @@ def complete(prompt, model, tries=3, files=(), out=None):
             continue
         if BLOCKED not in text:
             if out is not None:
-                out["session"] = o["session"]
+                out.update(session=o["session"], file_ids=o.get("file_ids", []))
             return text
         if out is not None:
             discard(o["session"])
@@ -759,11 +778,11 @@ class H(BaseHTTPRequestHandler):
             try:
                 r = reuse(body, model)
                 if r:
-                    text, kept["session"], sent, sent_files = r
+                    text, kept["session"], sent, sent_files, kept["file_ids"] = r
                 else:
                     text = complete(prompt, model, files=files, out=kept if load_config()["reuse_sessions"] else None)
                 if kept.get("session"):
-                    remember(body, model, kept["session"])
+                    remember(body, model, kept["session"], kept.get("file_ids", []))
             except Blocked:  # never end the user's session on a block: withhold the newest output, else explain
                 alt = without_last_results(body)
                 text = None

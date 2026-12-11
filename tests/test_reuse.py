@@ -14,10 +14,13 @@ g.delete_session = deleted.append
 g.discard = lambda name: deleted.append(name)
 
 
-def fake_assist(prompt, model=None, files=(), session=None, keep=False, out=None):
+known = []
+def fake_assist(prompt, model=None, files=(), session=None, keep=False, out=None, known_ids=()):
     name = session or f"S{next(ids)}"
+    attached = (list(known_ids) + [f[0] for f in files])[-g.MAX_FILES:]
     if out is not None:
-        out["session"] = name
+        out.update(session=name, file_ids=attached)
+    known.append(list(known_ids))
     sent.append((name, prompt))
     if not keep:
         deleted.append(name)
@@ -42,6 +45,16 @@ out = post({"contents": [u, m, r]})
 assert sent[-1][0] == "S1", sent[-1]
 assert "NEW RESULT" in sent[-1][1] and "read a.txt please" not in sent[-1][1], sent[-1][1]
 assert out["usageMetadata"]["promptTokenCount"] > len(sent[-1][1]) // 4
+
+# 2b. a file read in one step is attached again on later steps (Gemini only sees the current message's files)
+import base64
+pic = {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": "binary"},
+       "parts": [{"inlineData": {"mimeType": "image/png", "data": base64.b64encode(b"IMG").decode()}}]}}]}
+post({"contents": [u, m, r, m, pic]})
+assert sent[-1][0] == "S1" and known[-1] == []
+post({"contents": [u, m, r, m, pic, m, r]})
+img = "file-" + g.hashlib.sha1(b"IMG").hexdigest()[:8] + ".png"
+assert sent[-1][0] == "S1" and known[-1] == [img], known[-1]
 
 # 3. earlier history changed (e.g. compaction): fresh chat with the full prompt
 u2 = {"role": "user", "parts": [{"text": "SUMMARY of earlier work"}]}
