@@ -776,6 +776,11 @@ CLAIM_NOTE = ("(Note from the connector: the assistant's draft reply said it rea
               "call(s) needed now, e.g. read_file.)\n\n")
 
 
+# "I'll read CLAUDE.md ... first." with no tool call ends the turn with nothing done (seen live on a fresh thread).
+INTENT = re.compile(r"\b(?:I'll|I will|let me|I'm going to|I am going to)\s+(?:\w+\s+){0,3}?(?:read|re-read|check|look|"
+                    r"open|run|execute|load|search|explore|review|inspect|examine|fetch|scan|list|start by)\b", re.I)
+INTENT_NOTE = ("(Note from the connector: the assistant's draft reply said what it would do next (read, check or run "
+               "something) but made no tool call, which ends its turn with nothing done. Reply with the tool call(s) now.)\n\n")
 WEB_FAILURE = re.compile(r"^\s*I couldn't complete this request\.", re.I)  # the web app's own canned error reply
 BOOKKEEPING = {"update_steps", "manage_task", "send_message"}  # calls that don't read or run anything
 
@@ -828,6 +833,9 @@ def redo_note(text, body):
     last = (body.get("contents") or [{}])[-1]
     if not any("functionResponse" in p for p in last.get("parts", [])) and CLAIM.search(THOUGHT.sub("", text)):
         return CLAIM_NOTE  # claims an action, yet no tool ran since the user's message
+    prose = THOUGHT.sub("", CALL_BLOCK.sub("", text)).strip()
+    if INTENT.search(prose) and not prose.endswith("?"):  # a question means it's waiting for the user
+        return INTENT_NOTE  # announced its next step but didn't take it
     return None
 
 
@@ -969,7 +977,8 @@ class H(BaseHTTPRequestHandler):
                 text = trimmed
             note = redo_note(text, body)
             if note is not None:  # copied its last answer, claimed actions without a tool call, or the web app failed
-                why = {REPEAT_NOTE: "repeated the previous one", CLAIM_NOTE: "claimed actions without a tool call"}.get(note, "was the web app's error")
+                why = {REPEAT_NOTE: "repeated the previous one", CLAIM_NOTE: "claimed actions without a tool call",
+                       INTENT_NOTE: "announced a step without a tool call"}.get(note, "was the web app's error")
                 log(f"{model}: reply {why}; asking again in a fresh chat")
                 if kept.get("session"):
                     with SESS_LOCK:

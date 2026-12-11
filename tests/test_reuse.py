@@ -165,4 +165,20 @@ replies[:] = ["I've read CLAUDE.md, AGENTS.md and README.md and updated my under
               "```call read_file\n{\"Path\": \"C:/x/CLAUDE.md\"}\n```"]
 parts = post({"contents": [ask]})["candidates"][0]["content"]["parts"]
 assert parts[0]["functionCall"]["name"] == "read_file", parts
+# 10. Announced the next step but made no tool call (live, fresh thread): asked again; the retry's calls go through.
+live = ("Hello! I'm Antigravity. I'll read [CLAUDE.md](file:///C:/x/CLAUDE.md), [AGENTS.md](file:///C:/x/AGENTS.md), and "
+        "[README.md](file:///C:/x/README.md) to understand the project first. Since we're about to do some creative "
+        "planning, I'll also load our brainstorming skill to guide the session.")
+for said_only in (live, "Let me check the tests first.", "I'm going to start by listing the files."):
+    replies[:] = [said_only, "```call read_file\n{\"Path\": \"C:/x/CLAUDE.md\"}\n```"]
+    n = len(sent)
+    parts = post({"contents": [ask]})["candidates"][0]["content"]["parts"]
+    assert parts[0]["functionCall"]["name"] == "read_file" and g.INTENT_NOTE in sent[-1][1], (said_only, parts)
+# not re-asked: asking the user before acting, or announcing with the call attached
+for fine_reply in ("I'll read the logs once you tell me which day. Which one?",
+                   "I'll read CLAUDE.md first.\n```call read_file\n{\"Path\": \"C:/x/CLAUDE.md\"}\n```"):
+    replies[:] = [fine_reply]
+    n = len(sent)
+    post({"contents": [ask]})
+    assert len(sent) == n + 1, fine_reply
 print("reuse OK")
