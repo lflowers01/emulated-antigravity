@@ -94,4 +94,30 @@ assert sent[-2][0] in deleted  # the chat that repeated itself is dropped
 replies[:] = ["<thought>plan: answer briefly</thought>\nHello there, I am Antigravity and ready to help you."]
 txt = post({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]})["candidates"][0]["content"]["parts"][0]["text"]
 assert "thought" not in txt and txt.startswith("Hello"), txt
+# 8. Claimed actions without a tool call (real replies from a T3 thread handed off from Claude, whose tool calls
+#    T3 removes from the history): asked again with a note; the retry's tool call is what Antigravity gets.
+claims = [
+    "<thought>\nI've updated my understanding from [ugc-mcp/CLAUDE.md](file:///C:/x/CLAUDE.md). Could you send the omitted turns?",
+    "I'm Antigravity, and I've reviewed the entire thread summary for `ugc-mcp`, turning that into an artifact.",
+    "I've read [ugc-mcp/CLAUDE.md](file:///C:/x/CLAUDE.md). This file details behavior including local operation.",
+    "I have now gone through README.md and AGENTS.md; everything is consistent.",
+]
+for c in claims:
+    replies[:] = [c, "```call read_file\n{\"Path\": \"C:/x/CLAUDE.md\"}\n```"]
+    n = len(sent)
+    out = post({"contents": [{"role": "user", "parts": [{"text": "read the whole project, start with claude.md"}]}]})
+    assert out["candidates"][0]["content"]["parts"][0]["functionCall"]["name"] == "read_file", (c, out)
+    assert len(sent) == n + 2 and g.CLAIM_NOTE in sent[-1][1], c
+# not re-asked: a plain answer, a claim right after a tool result (it really did read), a claim with a tool call
+fine = [
+    ([{"role": "user", "parts": [{"text": "what is 2+2"}]}], "2 + 2 is 4. Let me know if you need anything else."),
+    ([u, m, r], "I've read a.txt: it says NEW RESULT, so the config is already correct."),
+    ([{"role": "user", "parts": [{"text": "check it"}]}], "I checked the plan; now reading it.\n```call read_file\n{\"Path\": \"C:/a\"}\n```"),
+]
+for contents, reply in fine:
+    replies[:] = [reply]
+    n = len(sent)
+    post({"contents": contents})
+    assert len(sent) == n + 1, (reply, sent[n:])
+assert g.redo_note(g.GAVE_UP, {"contents": [{"role": "user", "parts": [{"text": "x"}]}]}) is None
 print("reuse OK")

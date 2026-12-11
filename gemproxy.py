@@ -756,6 +756,27 @@ GENERATED_NOTE = re.compile(r"\[Generated image saved to ([^\]\r\n]+)\]")
 THOUGHT = re.compile(r"<thought>.*?</thought>\s*|</?thought>\s*", re.S)  # Carbon sometimes writes these into replies
 REPEAT_NOTE = ("(Note from the connector: the assistant's previous reply was repeated word for word. Answer the newest "
                "user message itself; if it asks to read, check or run something, call the tools.)\n\n")
+# "I've read CLAUDE.md" with no tool call. T3 Code's provider handoff drops the previous assistant's tool calls, so
+# the history shows actions claimed without calls and Carbon copied that (3/3 tries); this note fixed it (3/3).
+CLAIM = re.compile(r"\bI(?:'ve| have)?\s+(?:now\s+|just\s+|already\s+|carefully\s+)?(?:read|re-read|reviewed|looked (?:at|through|over)|"
+                   r"checked|opened|ran|executed|scanned|inspected|examined|went through|gone through|"
+                   r"updated my understanding|searched|explored|verified)\b", re.I)
+CLAIM_NOTE = ("(Note from the connector: the assistant's draft reply said it read or checked things, but it called no "
+              "tool, so nothing was read. Earlier messages in this transcript may come from another assistant whose "
+              "tool calls were removed by a handoff; actions only happen through tool calls. Reply with the tool "
+              "call(s) needed now, e.g. read_file.)\n\n")
+
+
+def redo_note(text, body):
+    """Why this reply must be asked again (a note to add to the prompt), or None if it's fine."""
+    if "```call" in text or text == GAVE_UP:
+        return None
+    if same_reply(text, last_model_text(body)):
+        return REPEAT_NOTE
+    last = (body.get("contents") or [{}])[-1]
+    if not any("functionResponse" in p for p in last.get("parts", [])) and CLAIM.search(THOUGHT.sub("", text)):
+        return CLAIM_NOTE  # claims an action, yet no tool ran since the user's message
+    return None
 
 
 def last_model_text(body):
@@ -890,16 +911,17 @@ class H(BaseHTTPRequestHandler):
                     log(f"{model}: blocked even with output withheld; answered with a note instead of an error")
                     text = GAVE_UP
                     STATE.update(gave_up=STATE["gave_up"] + 1, gave_up_model=model)
-            if text != GAVE_UP and same_reply(text, last_model_text(body)):
-                # A reused web chat can make the model copy its last answer instead of acting on the new message.
-                log(f"{model}: reply repeated the previous one word for word; asking again in a fresh chat")
+            note = redo_note(text, body)
+            if note:  # copied its last answer, or claimed to read/run something without a tool call
+                log(f"{model}: reply {'repeated the previous one' if note is REPEAT_NOTE else 'claimed actions without a tool call'}; "
+                    "asking again in a fresh chat")
                 if kept.get("session"):
                     with SESS_LOCK:
                         SESSIONS.pop(conv_hash(body, model, len(body.get("contents", []))), None)
                     discard(kept["session"])
                 i = prompt.rfind("[ASSISTANT]")
                 try:
-                    text = complete(prompt[:i] + REPEAT_NOTE + prompt[i:] if i >= 0 else REPEAT_NOTE + prompt, model, files=files)
+                    text = complete(prompt[:i] + note + prompt[i:] if i >= 0 else note + prompt, model, files=files)
                 except Blocked:
                     pass  # keep the repeated reply rather than fail the step
             (HERE / "last_reply.txt").write_text(text, encoding="utf-8")
