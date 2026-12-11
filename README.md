@@ -116,7 +116,9 @@ Everything runs on your computer. Your sign-in never leaves your PC except to ta
 - **Status window** (click the tray icon) shows the account, uptime, requests, errors and the last model.
   Its buttons can: start or stop the connector, open the terminal, sign in or switch account, sign out, open the
   log, open the last prompt, open Gemini Enterprise on the web, and add the provider to T3 Code.
-  Below the buttons: *Start with Windows* (on by default), and *Compact chats near*: a slider or number box
+  Below the buttons: *Start with Windows* (on by default), *Reuse web chats (faster)* (on by default: each
+  step continues the previous step's web chat and sends only what's new; off resends the whole chat every step),
+  and *Compact chats near*: a slider or number box
   (10k to 1000k tokens, default 1000k = 1M). Antigravity summarizes a long chat as it gets close to this size, so a lower
   value keeps long chats faster but summarizes older detail. It applies to new chats.
   **Debug settings** (collapsed by default):
@@ -136,10 +138,11 @@ Everything runs on your computer. Your sign-in never leaves your PC except to ta
 ## Good to know
 
 - **Speed:** each agent step takes about 10–40 s, and writing a big file can take 2–3 minutes. Replies arrive
-  whole, not streamed. The web backend has no prompt caching, so every step resends the conversation.
+  whole, not streamed. With *Reuse web chats* on, each step sends only what's new (in a test, 15k–47k chars
+  per step instead of 145k–337k).
   Several sessions can run at once without waiting on each other.
-- **Context:** up to 1M tokens (see *Compact chats near*). Prompts of about 750k tokens were tested. Every step
-  resends the whole chat, so long chats get slower; lower the compaction size or start a new chat if steps drag.
+- **Context:** up to 1M tokens (see *Compact chats near*). Prompts of about 750k tokens were tested. If steps
+  drag in a very long chat, lower the compaction size or start a new chat.
 - **Tool calls:** Gemini Enterprise's web chat can only reply with text. When the model wants to read a file or
   run a command, it writes the request as a short code block in its reply. The connector finds these blocks and
   turns them into tool calls that the Antigravity CLI runs on your computer. It then sends the results back to
@@ -147,9 +150,12 @@ Everything runs on your computer. Your sign-in never leaves your PC except to ta
   Gemini 4 Carbon and says so in the reply.
 - **`/agents` is empty in the terminal.** It lists Google's cloud agents, and those need a Google sign-in rather
   than API mode. Subagents still work.
-- **Files:** images, video, PDFs and other files Antigravity attaches (screenshots, `read_file` on media) are
-  uploaded to the web chat the same way the web app's attach button does. Each step sends the newest 10;
-  older ones are noted in the transcript but not re-sent. The effort setting has no effect.
+- **Files:** images, video, audio, PDFs and other files Antigravity attaches (screenshots, `read_file` on media)
+  are uploaded to the web chat the same way the web app's attach button does. Gemini Enterprise accepts png,
+  jpeg, mp4, mp3, pdf, docx, xlsx, pptx, csv and text/code files; other images (gif, webp, bmp…), audio (wav, flac,
+  ogg, m4a…) and video (mov, webm…) are converted to png, mp3 or mp4 first (with the bundled ffmpeg), and svg is
+  sent as text. A file Gemini refuses (for example over its size limit) is skipped with a note instead of failing
+  the step. Each step sends the newest 10; older ones are noted in the transcript but not re-sent. The effort setting has no effect.
 - **Your account, your responsibility:** this automates your own web session. Use it the way you'd use the
   website, and follow Purdue's acceptable use policies.
 - **Privacy:** everything runs on your PC. Your session is stored in the install folder's `profile\`. Never share that folder.

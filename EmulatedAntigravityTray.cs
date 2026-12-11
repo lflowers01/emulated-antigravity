@@ -378,7 +378,7 @@ class StatusForm : Form {
     readonly Label status, details;
     readonly Panel dot;
     readonly Button startStop;
-    readonly CheckBox startup, browser, cleanup;
+    readonly CheckBox startup, reuse, browser, cleanup;
     readonly TrackBar context;
     readonly TextBox contextBox;
     readonly Label contextLabel;
@@ -442,6 +442,10 @@ class StatusForm : Form {
         var section = new Panel { Location = new Point(16, 534), Size = new Size(412, 58), BackColor = Theme.Bg, Visible = false };
         startup = new CheckBox { Text = "Start with Windows", Location = new Point(22, 448), AutoSize = true, ForeColor = Theme.Text };
         startup.CheckedChanged += delegate { if (!updating) app.SetStartup(startup.Checked); };
+        reuse = new CheckBox { Text = "Reuse web chats (faster)", Location = new Point(220, 448), AutoSize = true, ForeColor = Theme.Text };
+        new ToolTip().SetToolTip(reuse, "On: each agent step continues the previous step's Gemini Enterprise chat and sends only\n" +
+            "what's new, so long chats stay fast. Off: every step resends the whole conversation. Applies immediately.");
+        reuse.CheckedChanged += delegate { if (!updating) app.SetConfig("reuse_sessions", reuse.Checked); };
         // compaction: the context window the connector reports. Antigravity summarizes a chat as it nears it.
         contextLabel = new Label { Text = "Compact chats near", Location = new Point(22, 480), AutoSize = true, ForeColor = Theme.Text };
         context = new TrackBar { Location = new Point(160, 474), Size = new Size(176, 30), AutoSize = false, Minimum = 1, Maximum = 10,
@@ -509,7 +513,7 @@ class StatusForm : Form {
             foot.Top += d; credit.Top += d; Top -= d; ClientSize = new Size(ClientSize.Width, ClientSize.Height + d);
         };
 
-        Controls.AddRange(new Control[] { logo, title, sub, rule, dot, status, details, flow, startup, contextLabel, context, contextBox, toggle, section, foot, credit });
+        Controls.AddRange(new Control[] { logo, title, sub, rule, dot, status, details, flow, startup, reuse, contextLabel, context, contextBox, toggle, section, foot, credit });
         FormClosing += (s, e) => { if (e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); } };
         HandleCreated += delegate {  // dark title bar (Windows 10 2004+ / 11)
             int on = 1;
@@ -539,6 +543,7 @@ class StatusForm : Form {
         startup.Checked = app.StartupEnabled();
         browser.Checked = app.ShowBrowser;
         cleanup.Checked = app.ConfigValue("delete_chats") != "false";
+        reuse.Checked = app.ConfigValue("reuse_sessions") != "false";
         if (!context.Focused && !contextBox.Focused) {  // don't fight the user's drag or typing
             int tokens; if (!int.TryParse(app.ConfigValue("context_tokens"), out tokens)) tokens = 1000000;
             syncing = true;

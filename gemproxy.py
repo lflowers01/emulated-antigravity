@@ -12,7 +12,7 @@ as ```call code blocks, because the web backend has no function calling.
   python gemproxy.py setup-t3         # add "Emulated Antigravity" to T3 Code
   python gemproxy.py shim <agy> ...   # internal: ACP model-list translator used by the launcher
 """
-import base64, codecs, hashlib, mimetypes, json, os, re, shutil, sys, threading, time, queue, urllib.request, urllib.error
+import base64, codecs, functools, hashlib, json, os, re, shutil, sys, threading, time, queue, urllib.request, urllib.error
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -242,8 +242,21 @@ def assist(prompt, model=None, files=(), session=None, keep=False, out=None):
     ids = []
     if files:
         from concurrent.futures import ThreadPoolExecutor
+        def up(f):
+            try:
+                return upload(name, *f)
+            except urllib.error.HTTPError as e:  # refused (type/size): skip this file, don't fail the step
+                if e.code in (401, 403):
+                    raise
+                log(f"upload refused for {f[0]} ({f[2]}, {len(f[1]):,} bytes): HTTP {e.code}")
+                return None
         with ThreadPoolExecutor(4) as ex:
-            ids = list(ex.map(lambda f: upload(name, *f), files))
+            got = list(ex.map(up, files))
+        ids = [i for i in got if i]
+        refused = [f"[file {f[0]} ({f[2]}) could not be attached: Gemini Enterprise refused it (unsupported or too large)]"
+                   for f, i in zip(files, got) if not i]
+        if refused:
+            prompt = "\n".join(refused) + "\n\n" + prompt
     req = {"session": name, "query": {"parts": [{"text": prompt}]},
            "filter": "", "fileIds": ids, "answerGenerationMode": "NORMAL", "agentsSpec": {},
            "toolsSpec": {}, "languageCode": "en-US", "assistSkippingMode": "REQUEST_ASSIST"}
@@ -318,11 +331,63 @@ AVAILABLE TOOLS
 """
 
 
+# What the Gemini Enterprise web app accepts as uploads (docs: gemini/enterprise/docs/assistant-chat, "File formats").
+UPLOADABLE = {"image/png": ".png", "image/jpeg": ".jpeg", "video/mp4": ".mp4", "audio/mpeg": ".mp3",
+              "application/pdf": ".pdf", "text/csv": ".csv", "text/plain": ".txt", "text/markdown": ".md",
+              "application/json": ".json", "text/javascript": ".js", "text/html": ".html", "text/css": ".css",
+              "text/x-java": ".java", "text/x-python": ".py",
+              "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+              "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+              "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx"}
+CONVERT = {"image": ("image/png", ["-frames:v", "1", "-f", "image2", "-c:v", "png"]),  # first frame of a gif etc.
+           "audio": ("audio/mpeg", ["-vn", "-f", "mp3"]),
+           "video": ("video/mp4", ["-f", "mp4", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                                   "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-movflags", "+faststart"])}
+
+
+def ffmpeg():
+    try:
+        import imageio_ffmpeg  # installed by install.ps1; ships its own ffmpeg binary
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return shutil.which("ffmpeg")
+
+
+@functools.lru_cache(maxsize=16)  # every step rebuilds the transcript; convert each file once
+def convert(data, kind):
+    """Re-encode an image/audio/video type the web app won't take into png/mp3/mp4. Returns bytes or None."""
+    exe = ffmpeg()
+    if not exe:
+        return None
+    import subprocess, tempfile
+    with tempfile.TemporaryDirectory() as d:  # files, not pipes: mov input and mp4 output need to seek
+        src = os.path.join(d, "in")
+        open(src, "wb").write(data)
+        dst = os.path.join(d, "out")
+        r = subprocess.run([exe, "-loglevel", "error", "-i", src, *CONVERT[kind][1], dst], capture_output=True,
+                           timeout=300, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return open(dst, "rb").read() if r.returncode == 0 and os.path.exists(dst) else None
+
+
 def attach(d, files):
-    """Queue an inlineData attachment for upload; the transcript names it where it appeared."""
-    mime = d.get("mimeType") or "application/octet-stream"
-    name = f"file{len(files) + 1}{mimetypes.guess_extension(mime) or '.bin'}"
-    files.append((name, base64.b64decode(d.get("data", "")), mime))
+    """Queue an inlineData attachment for upload; the transcript names it where it appeared.
+    Types the web app doesn't accept are converted (images to png, audio to mp3, video to mp4) or sent as text."""
+    mime = (d.get("mimeType") or "application/octet-stream").split(";")[0].strip().lower()
+    mime = {"image/jpg": "image/jpeg", "audio/mp3": "audio/mpeg", "application/x-javascript": "text/javascript",
+            "text/x-markdown": "text/markdown"}.get(mime, mime)
+    data = base64.b64decode(d.get("data", ""))
+    kind = mime.split("/")[0]
+    if mime not in UPLOADABLE and (kind == "text" or mime in ("image/svg+xml", "application/xml")):
+        return f"[file ({mime})]\n{data.decode('utf-8', 'replace')[:500000]}"  # text-like: just inline it
+    if mime not in UPLOADABLE and kind in CONVERT:
+        out = convert(data, kind)
+        if not out:
+            return f"[a {mime} file was not attached: couldn't convert it to a type Gemini Enterprise accepts]"
+        mime, data = CONVERT[kind][0], out
+    if mime not in UPLOADABLE:
+        return f"[a {mime} file was not attached: Gemini Enterprise doesn't accept that type]"
+    name = f"file{len(files) + 1}{UPLOADABLE[mime]}"
+    files.append((name, data, mime))
     return f"[attached file {name} ({mime})]"
 
 

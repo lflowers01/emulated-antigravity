@@ -84,8 +84,8 @@ Done "Files in $Dir"
 
 # --- 4. Python packages + headless Firefox -------------------------------------------------
 Step "Installing Playwright + Firefox (headless browser that holds your sign-in)"
-& $Python -m pip install --user --disable-pip-version-check -q "playwright>=1.45" | Out-Host
-if ($LASTEXITCODE -ne 0) { Fail "pip install playwright failed" }
+& $Python -m pip install --user --disable-pip-version-check -q "playwright>=1.45" imageio-ffmpeg | Out-Host
+if ($LASTEXITCODE -ne 0) { Fail "pip install playwright imageio-ffmpeg failed" }
 & $Python -m playwright install firefox | Out-Host
 if ($LASTEXITCODE -ne 0) { Fail "playwright install firefox failed" }
 
