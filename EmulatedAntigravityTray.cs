@@ -378,7 +378,7 @@ class StatusForm : Form {
     readonly Label status, details;
     readonly Panel dot;
     readonly Button startStop;
-    readonly CheckBox startup, reuse, browser, cleanup;
+    readonly CheckBox startup, reuse, browser, cleanup, images;
     readonly TrackBar context;
     readonly TextBox contextBox, idleBox;
     readonly Label contextLabel;
@@ -439,7 +439,7 @@ class StatusForm : Form {
         // collapsible "Debug settings" section under the buttons
         var toggle = new Label { Text = "\u25B8  Debug settings", Location = new Point(22, 542), AutoSize = true,
                                  ForeColor = Theme.Gold, Cursor = Cursors.Hand, Font = new Font("Segoe UI", 9f) };
-        var section = new Panel { Location = new Point(16, 566), Size = new Size(412, 58), BackColor = Theme.Bg, Visible = false };
+        var section = new Panel { Location = new Point(16, 566), Size = new Size(412, 84), BackColor = Theme.Bg, Visible = false };
         startup = new CheckBox { Text = "Start with Windows", Location = new Point(22, 448), AutoSize = true, ForeColor = Theme.Text };
         startup.CheckedChanged += delegate { if (!updating) app.SetStartup(startup.Checked); };
         reuse = new CheckBox { Text = "Reuse web chats (faster)", Location = new Point(220, 448), AutoSize = true, ForeColor = Theme.Text };
@@ -509,7 +509,11 @@ class StatusForm : Form {
         new ToolTip().SetToolTip(cleanup, "Each agent step uses a temporary Gemini Enterprise chat.\n" +
             "On: they're deleted right away so your web Recent list stays clean. Applies immediately.");
         cleanup.CheckedChanged += delegate { if (!updating) app.SetConfig("delete_chats", cleanup.Checked); };
-        section.Controls.AddRange(new Control[] { browser, cleanup });
+        images = new CheckBox { Text = "Let Gemini make images", Location = new Point(10, 54), AutoSize = true, ForeColor = Theme.Text };
+        new ToolTip().SetToolTip(images, "Turns on Gemini Enterprise's image generator (Nano Banana) for agent requests.\n" +
+            "Images are saved to Pictures\\Emulated Antigravity and handed back to Antigravity. Applies immediately.");
+        images.CheckedChanged += delegate { if (!updating) app.SetConfig("generate_images", images.Checked); };
+        section.Controls.AddRange(new Control[] { browser, cleanup, images });
         var foot = new Label { Text = "Unofficial student project. Not affiliated with Purdue University or Google.",
                                Location = new Point(22, 574), AutoSize = true, ForeColor = Color.FromArgb(90, 90, 90), Font = new Font("Segoe UI", 8f) };
         // credits: the author's flower, "Made by Lucas" linking to lucasflowers.com
@@ -567,6 +571,7 @@ class StatusForm : Form {
         browser.Checked = app.ShowBrowser;
         cleanup.Checked = app.ConfigValue("delete_chats") != "false";
         reuse.Checked = app.ConfigValue("reuse_sessions") != "false";
+        images.Checked = app.ConfigValue("generate_images") != "false";
         if (!idleBox.Focused) {
             int m; if (!int.TryParse(app.ConfigValue("reuse_idle_minutes"), out m)) m = 15;
             syncing = true; idleBox.Text = m.ToString(); syncing = false;

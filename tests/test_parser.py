@@ -105,3 +105,13 @@ try:
 finally:
     g.call = real_call
 print("delete guard OK")
+
+# a generated image is returned inline as well as by path
+import tempfile, os
+fd, png = tempfile.mkstemp(suffix=".png"); os.write(fd, b"\x89PNGfake"); os.close(fd)
+r = g.gemini_response(f"Here you go.\n\n[Generated image saved to {png}]", "gemini-3.1-flash-image")
+parts = r["candidates"][0]["content"]["parts"]
+assert parts[-1]["inlineData"]["mimeType"] == "image/png" and base64.b64decode(parts[-1]["inlineData"]["data"]) == b"\x89PNGfake"
+assert "Generated image saved to" in parts[0]["text"]
+os.remove(png)
+print("generated image inline OK")

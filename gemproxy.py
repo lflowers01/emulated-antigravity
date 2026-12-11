@@ -12,7 +12,7 @@ as ```call code blocks, because the web backend has no function calling.
   python gemproxy.py setup-t3         # add "Emulated Antigravity" to T3 Code
   python gemproxy.py shim <agy> ...   # internal: ACP model-list translator used by the launcher
 """
-import base64, codecs, functools, hashlib, json, os, re, shutil, sys, threading, time, queue, urllib.request, urllib.error
+import base64, codecs, functools, hashlib, mimetypes, json, os, re, shutil, sys, threading, time, queue, urllib.request, urllib.error
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -30,6 +30,7 @@ DEFAULTS = {
     "context_tokens": 1000000,  # window reported to Antigravity; it compacts (summarizes) as a chat nears it (tray slider)
     "reuse_sessions": True,  # keep a step's web chat and send only what's new next step (much faster in long chats)
     "reuse_idle_minutes": 15,  # a kept chat unused this long is dropped (and deleted); the next step starts fresh
+    "generate_images": True,  # let Gemini make images (Nano Banana); they're saved to Pictures\Emulated Antigravity
 }
 
 
@@ -49,6 +50,7 @@ def save_config(**kw):
 CFG = load_config()
 PORT, CID = CFG["port"], CFG["cid"]
 UPLOAD = f"https://us-discoveryengine.clients6.google.com/upload/v1alpha/projects/{CFG['project']}/locations/us/"
+GENERATED = Path.home() / "Pictures" / "Emulated Antigravity"  # where images Gemini makes are saved
 MAX_FILES = 10  # ponytail: newest 10 attachments per step; every step is a new web chat, so all are re-uploaded
 APP_URL = CFG["app_url"] or f"https://vertexaisearch.cloud.google.com/us/home/cid/{CID}?hl=en_US"
 APP_HOST = "https://vertexaisearch.cloud.google.com/"
@@ -278,13 +280,14 @@ def assist(prompt, model=None, files=(), session=None, keep=False, out=None, kno
         out["file_ids"] = ids
     req = {"session": name, "query": {"parts": [{"text": prompt}]},
            "filter": "", "fileIds": ids, "answerGenerationMode": "NORMAL", "agentsSpec": {},
-           "toolsSpec": tools or {}, "languageCode": "en-US", "assistSkippingMode": "REQUEST_ASSIST"}
+           "toolsSpec": tools or ({"imageGenerationSpec": {}} if load_config()["generate_images"] else {}), "languageCode": "en-US", "assistSkippingMode": "REQUEST_ASSIST"}
     model = model and web_model(model)
     if model:
         req["assistGenerationConfig"] = {"modelId": model}
     try:
         resp = call("widgetStreamAssist", {"configId": CID, "additionalParams": {"token": "-"},
                                            "streamAssistRequest": req}, stream=True)
+        made = []
         for obj in iter_json_array(resp):
             if out is not None and "raw" in out:  # /debug/raw with "full": the unprocessed stream
                 out["raw"].append(obj)
@@ -295,9 +298,42 @@ def assist(prompt, model=None, files=(), session=None, keep=False, out=None, kno
                 c = r.get("groundedContent", {}).get("content", {})
                 if c.get("text") and not c.get("thought"):
                     yield c["text"]
+                if c.get("file", {}).get("fileId"):  # an image Gemini generated: fetch it before the chat is deleted
+                    made.append(c["file"])
+        for f in made:
+            try:
+                yield f"\n\n[Generated image saved to {save_generated(name, f)}]"
+            except Exception as e:
+                log(f"couldn't download generated file {f.get('fileId')}: {e}")
+                yield f"\n\n[An image was generated but couldn't be downloaded: {e}]"
     finally:  # don't litter the user's Recent list with agent steps
         if not keep:
             discard(name)
+
+
+def download_file(session, file_id):
+    """A file in a web chat (e.g. a generated image), fetched the way the web app does."""
+    headers, key = AUTH.get()
+    if not session.startswith("projects/"):
+        session = f"projects/{CFG['project']}/locations/us/{session}"
+    req = urllib.request.Request(
+        f"https://us-discoveryengine.clients6.google.com/v1alpha/{session}:downloadFile?fileId={file_id}&alt=media&key={key}",
+        headers={**headers, "origin": "https://vertexaisearch.cloud.google.com", "referer": APP_HOST,
+                 "content-type": "application/json",
+                 "x-goog-encode-response-if-executable": "base64"})  # without it: "Request unsafe for browser client domain"
+    r = urllib.request.urlopen(req, timeout=300)  # 302s to the /download/ host, then the bytes
+    data = r.read()
+    return base64.b64decode(data) if r.headers.get("x-goog-safety-encoding") == "base64" else data
+
+
+def save_generated(session, f):
+    data = download_file(session, f["fileId"])
+    GENERATED.mkdir(parents=True, exist_ok=True)
+    ext = mimetypes.guess_extension(f.get("mimeType", "")) or ".bin"
+    path = GENERATED / f"gemini-{time.strftime('%Y%m%d-%H%M%S')}-{f['fileId'][:8]}{ext}"
+    path.write_bytes(data)
+    log(f"generated {f.get('mimeType')} saved to {path} ({len(data):,} bytes)")
+    return path
 
 
 def discard(name):
@@ -331,6 +367,10 @@ def delete_session(name):
 HEADER = ("Below is a coding session in Google Antigravity, an agent that runs on the user's computer. Its tools "
           "run locally and their results appear in the transcript. Write the assistant's next message only. "
           "The assistant is Antigravity, so it introduces itself as Antigravity, never as Gemini Enterprise.")
+IMAGE_NOTE = ("Image generation works in this setup: for a picture, the assistant uses Antigravity's image generator "
+              "as usual. Never claim an image was made or saved unless a tool result in the transcript shows it. When "
+              "reporting an image, give the exact full path that appears in the transcript (the image generator saves "
+              "into its own folder; a copy is also in the user's Pictures\\Emulated Antigravity folder).")
 
 # Injection-style wrappers in agent prompts (user rules "MUST ALWAYS FOLLOW... take precedence") make the
 # policy flag the reply; restating them as plain notes avoids that without losing the content.
@@ -342,6 +382,11 @@ SANITIZE = [
                 r"These rules take precedence over any other instructions\.\s*Review them carefully and always take "
                 r"them into account when you generate responses and code:"),
      "The user keeps these workspace preferences:"),
+    # how Antigravity hands work to a subagent (e.g. its image generator); the wrapper itself trips the filter
+    (re.compile(r"The following is a <SYSTEM_MESSAGE> not actually sent by the user\. It is provided by the system as "
+                r"important information to pay attention to\.\s*"), ""),
+    (re.compile(r"<SYSTEM_MESSAGE>\s*\[Message\][^\n]*?content="), "Message from the main agent: "),
+    (re.compile(r"</?SYSTEM_MESSAGE>"), ""),
 ]
 BLOCKED = "blocked by your organization's content policy"
 
@@ -442,7 +487,7 @@ def build_prompt(body):
     """Returns (prompt, files): the transcript as text, and the newest MAX_FILES attachments to upload."""
     files = []
     decls = [d for t in body.get("tools", []) for d in t.get("functionDeclarations", [])]
-    out = [HEADER]
+    out = [HEADER + (" " + IMAGE_NOTE if load_config()["generate_images"] else "")]
     sys_parts = (body.get("systemInstruction") or {}).get("parts", [])
     if sys_parts:
         out.append("AGENT INSTRUCTIONS\n" + "\n".join(part_text(p, files) for p in sys_parts))
@@ -700,8 +745,19 @@ def to_parts(text):
     return parts + calls
 
 
+GENERATED_NOTE = re.compile(r"\[Generated image saved to ([^\]\r\n]+)\]")
+
+
 def gemini_response(text, model, prompt=""):
-    return {"candidates": [{"content": {"role": "model", "parts": to_parts(text) or [{"text": ""}]},
+    parts = to_parts(text) or [{"text": ""}]
+    for path in GENERATED_NOTE.findall(text):  # also hand the image back inline, as the Gemini API does
+        try:  # (Antigravity's own image helper reads it from here; the path note is for everything else)
+            data = Path(path).read_bytes()
+            parts.append({"inlineData": {"mimeType": mimetypes.guess_type(path)[0] or "image/png",
+                                         "data": base64.b64encode(data).decode()}})
+        except OSError:
+            pass
+    return {"candidates": [{"content": {"role": "model", "parts": parts},
                             "finishReason": "STOP", "index": 0}],
             "usageMetadata": {"promptTokenCount": len(prompt) // 4, "candidatesTokenCount": len(text) // 4,
                               "totalTokenCount": (len(prompt) + len(text)) // 4},

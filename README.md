@@ -158,6 +158,10 @@ Everything runs on your computer. Your sign-in never leaves your PC except to ta
   ogg, m4a…) and video (mov, webm…) are converted to png, mp3 or mp4 first (with the bundled ffmpeg), and svg is
   sent as text. A file Gemini refuses (for example over its size limit) is skipped with a note instead of failing
   the step. Each step sends the newest 10; older ones are noted in the transcript but not re-sent. The effort setting has no effect.
+- **Images:** Gemini Enterprise's image generator (Nano Banana) is switched on. Ask Antigravity for a picture
+  and it uses its image generator as usual; each image is saved to `Pictures\Emulated Antigravity` and handed back
+  to the agent. Purdue's content filter still applies, and a blocked request stays blocked for the rest of that
+  chat, so start a new chat after one. Turn it off under **Debug settings → Let Gemini make images**.
 - **Your account, your responsibility:** this automates your own web session. Use it the way you'd use the
   website, and follow Purdue's acceptable use policies.
 - **Privacy:** everything runs on your PC. Your session is stored in the install folder's `profile\`. Never share that folder.
