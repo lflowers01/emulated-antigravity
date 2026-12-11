@@ -200,7 +200,7 @@ class TrayApp : ApplicationContext {
             var info = LatestVersion();
             if (info == null) {
                 if (manual) form_invoke(delegate { icon.ShowBalloonTip(4000, "Emulated Antigravity",
-                    "Couldn't check GitHub for updates. If the repo is private, sign in once with: gh auth login", ToolTipIcon.Warning); });
+                    "Couldn't reach GitHub to check for updates. Check your internet connection and try again later.", ToolTipIcon.Warning); });
                 return;
             }
             string latest = info[0], news = info[1];
@@ -480,6 +480,8 @@ class TrayApp : ApplicationContext {
     [STAThread]
     static void Main(string[] args) {
         try { SetCurrentProcessExplicitAppUserModelID("EmulatedAntigravity.Tray.2"); } catch { }  // own taskbar identity, so Windows uses the window's icon, not a stale cached one
+        // .NET 4 apps built with csc default to SSL3/TLS 1.0, which GitHub refuses: without this the update check fails
+        ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
         bool created;
         using (new Mutex(true, "EmulatedAntigravityTray", out created)) {
             if (!created) return;  // already running
