@@ -161,8 +161,8 @@ New-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Na
 $menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'Emulated Antigravity'
 New-Item -ItemType Directory -Force $menu | Out-Null
 $sh = New-Object -ComObject WScript.Shell
-$l = $sh.CreateShortcut((Join-Path $menu 'Emulated Antigravity.lnk')); $l.TargetPath = $tray; $l.Arguments = '--show'; $l.WorkingDirectory = $Dir; $l.Save()
-$l = $sh.CreateShortcut((Join-Path $menu 'Emulated Antigravity (terminal).lnk')); $l.TargetPath = (Join-Path $Dir 'bin\agy.exe'); $l.WorkingDirectory = $env:USERPROFILE; $l.Save()
+$l = $sh.CreateShortcut((Join-Path $menu 'Emulated Antigravity.lnk')); $l.TargetPath = $tray; $l.Arguments = '--show'; $l.WorkingDirectory = $Dir; $l.IconLocation = (Join-Path $Dir 'assets\icon.ico'); $l.Save()
+$l = $sh.CreateShortcut((Join-Path $menu 'Emulated Antigravity (terminal).lnk')); $l.TargetPath = (Join-Path $Dir 'bin\agy.exe'); $l.WorkingDirectory = $env:USERPROFILE; $l.IconLocation = (Join-Path $Dir 'assets\icon.ico'); $l.Save()
 
 Start-Process $tray -ArgumentList '--show'
 
