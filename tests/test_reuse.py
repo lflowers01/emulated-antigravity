@@ -270,4 +270,6 @@ replies[:] = ["Next."]
 post({"contents": big + [{"role": "model", "parts": [{"text": "Summary."}]}, {"role": "user", "parts": [{"text": "thanks"}]}]})
 assert len(seen) == n + 1 and seen[-1] <= 300_000, seen[n:]
 g.assist, g.SIZE_LIMIT[0] = real_assist, 10 ** 9
+# 15. Every reply opened "Hello! I'm Antigravity." because the header said it "introduces itself" (live, 2/2)
+assert "introduces itself" not in g.HEADER and "never Gemini Enterprise" in g.HEADER
 print("reuse OK")

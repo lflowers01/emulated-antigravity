@@ -368,7 +368,8 @@ def delete_session(name):
 # Tested across Neon/Argon/Carbon/Hydrogen/3.8/3.5 Flash.
 HEADER = ("Below is a coding session in Google Antigravity, an agent that runs on the user's computer. Its tools "
           "run locally and their results appear in the transcript. Write the assistant's next message only. "
-          "The assistant is Antigravity, so it introduces itself as Antigravity, never as Gemini Enterprise. "
+          "The assistant is Antigravity: asked who it is, it says Antigravity, never Gemini Enterprise. "
+          "It doesn't greet or introduce itself otherwise. "  # "introduces itself" made every reply open "Hello! I'm Antigravity." (2/2)
           "To read, search or run anything it calls a tool; it never says it read, checked, ran or created something "
           "unless a tool result in the transcript shows it.")
 IMAGE_NOTE = ("Image generation works in this setup: for a picture, the assistant uses Antigravity's image generator "
