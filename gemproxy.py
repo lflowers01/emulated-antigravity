@@ -964,8 +964,18 @@ def same_reply(a, b):
     return len(norm(a)) > 40 and norm(a) == norm(b)
 
 
+# Mermaid reads "(" inside an unquoted [label] as a shape, so User[User (Browser)] failed to render (live). Quote
+# such labels; real shapes like [(db)] and ([pill]) start with "(" and are left alone.
+MERMAID = re.compile(r"```mermaid\n.*?```", re.S)
+BARE_LABEL = re.compile(r'(\b\w+)\[(?!["(])([^\]\n"]*[()][^\]\n"]*)\]')
+
+
+def fix_mermaid(text):
+    return MERMAID.sub(lambda m: BARE_LABEL.sub(r'\1["\2"]', m.group(0)), text)
+
+
 def gemini_response(text, model, prompt=""):
-    text = THOUGHT.sub("", text)
+    text = fix_mermaid(THOUGHT.sub("", text))
     if not re.search(r"\b(?:who|what) are you\b|\byour name\b", prompt[prompt.rfind("[USER]"):], re.I):
         text = GREETING.sub(r"\1", text, count=1) or text  # kept when it's asked who it is
     parts = to_parts(text) or [{"text": ""}]

@@ -304,4 +304,11 @@ answer = {"role": "user", "parts": [{"functionResponse": {"name": "ask_question"
 replies[:] = ["A native desktop app it is. First question: what should the installer set up?"]
 txt = post({"contents": [ask, long_q, answer, tick, ok_as_model]})["candidates"][0]["content"]["parts"][0]["text"]
 assert txt.startswith("A native desktop app"), txt
+# 20. Mermaid labels with parentheses broke rendering (live): quoted; shapes and non-mermaid text untouched
+src = ("```mermaid\ngraph TD\n    User[User (Browser)] -->|HTTPS| WebApp[Next.js App (Hosted)]\n"
+       "    API --> DB[(SQLite)]\n    A --> B([pill (x)])\n    C[\"Already (quoted)\"] --> D[Plain]\n```\nSee arr[i (x)] here.")
+out = g.fix_mermaid(src)
+assert 'User["User (Browser)"]' in out and 'WebApp["Next.js App (Hosted)"]' in out, out
+assert "DB[(SQLite)]" in out and "B([pill (x)])" in out and 'C["Already (quoted)"]' in out and "D[Plain]" in out, out
+assert out.endswith("See arr[i (x)] here."), out
 print("reuse OK")
