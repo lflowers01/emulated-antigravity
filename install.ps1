@@ -138,8 +138,13 @@ c.update(python=sys.argv[2], agy=sys.argv[3])
 c.setdefault("full_access", True)  # terminal agent runs tools without approval prompts; set false to be asked
 f.write_text(json.dumps(c, indent=2), encoding="utf-8")
 '@
-& $Python -c $cfgScript (Join-Path $Dir 'config.json') $Python $Agy
-if ($LASTEXITCODE -ne 0) { Fail "writing config.json failed" }
+# run from a file: Windows PowerShell 5.1 strips the double quotes from a script passed with -c
+$cfgFile = Join-Path $env:TEMP 'emulated-antigravity-config.py'
+Set-Content -Path $cfgFile -Value $cfgScript -Encoding ASCII
+& $Python $cfgFile (Join-Path $Dir 'config.json') $Python $Agy
+$cfgExit = $LASTEXITCODE
+Remove-Item $cfgFile -ErrorAction SilentlyContinue
+if ($cfgExit -ne 0) { Fail "writing config.json failed" }
 
 # --- 8. Sign in ----------------------------------------------------------------------------
 if (-not (Test-Path (Join-Path $Dir 'profile'))) {
