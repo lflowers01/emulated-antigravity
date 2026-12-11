@@ -146,6 +146,7 @@ Everything runs on your computer. Your sign-in never leaves your PC except to ta
 | T3 Code says the custom Antigravity executable is missing | Tray → *Add to T3 Code*, then refresh providers in T3 |
 | T3 Code says "Connect with Gemini API key to load models" | T3 → *Open provider setup* → **Connect** (needed once) |
 | A reply says a security policy blocked it | The proxy retries automatically. If it keeps happening, open an issue with `last_prompt.txt` (remove anything private first) |
+| A Google sign-in page keeps opening in your browser | A script or tool is running the original `agy`, which can't sign in with Purdue anymore. Point it at `%LOCALAPPDATA%\EmulatedAntigravity\bin\agy.exe`, or put that `bin` folder first on your user PATH so `agy` means the connector everywhere |
 | Anything else | Tray → *Open log* (`proxy.log` has one line per request, with timing and tool-call count) |
 
 **Uninstall:**
@@ -153,6 +154,7 @@ Everything runs on your computer. Your sign-in never leaves your PC except to ta
 2. Delete `%LOCALAPPDATA%\EmulatedAntigravity` and the Start menu folder *Emulated Antigravity*.
 3. Delete the `EmulatedAntigravity` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
 4. In T3 Code, remove the provider.
+5. If you added the connector's `bin` folder to your PATH, remove it.
 
 ---
 
