@@ -320,6 +320,17 @@ def build_prompt(body):
 FALLBACK = "gemini-4-carbon"  # passed 3/3 on the prompt that Neon got blocked on
 
 
+def save_blocked(prompt, model, keep=20):
+    """Keep the prompt that got blocked, for diagnosing the filter. Only the newest `keep` are kept."""
+    d = HERE / "blocked"
+    d.mkdir(exist_ok=True)
+    f = d / f"{time.strftime('%Y%m%d-%H%M%S')}-{threading.get_ident()}-{web_model(model or '')}.txt"
+    f.write_text(prompt, encoding="utf-8")
+    for old in sorted(d.glob("*.txt"))[:-keep]:
+        old.unlink(missing_ok=True)
+    return f
+
+
 def complete(prompt, model, tries=3):
     """assist() with retry: the org policy block is stochastic, so a re-roll usually passes.
     If the chosen model keeps getting blocked, answer with FALLBACK and say so in the reply."""
@@ -333,7 +344,8 @@ def complete(prompt, model, tries=3):
         if BLOCKED not in text:
             return text
         STATE["blocked"] += 1
-        log(f"{model}: reply blocked by org policy (try {i + 1}/{tries})")
+        saved = saved if i else save_blocked(prompt, model)
+        log(f"{model}: reply blocked by org policy (try {i + 1}/{tries}); prompt saved to {saved}")
     if web_model(model or "") != FALLBACK:
         text = "".join(assist(prompt, FALLBACK))
         if BLOCKED not in text:
