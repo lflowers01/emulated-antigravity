@@ -30,7 +30,6 @@ DEFAULTS = {
     "context_tokens": 1000000,  # window reported to Antigravity; it compacts (summarizes) as a chat nears it (tray slider)
     "reuse_sessions": True,  # keep a step's web chat and send only what's new next step (much faster in long chats)
     "reuse_idle_minutes": 15,  # a kept chat unused this long is dropped (and deleted); the next step starts fresh
-    "generate_images": True,  # let Gemini make images (Nano Banana); they're saved to Pictures\Emulated Antigravity
     "report_blocks": True,  # tray offers to file a GitHub issue when a step stays blocked after every recovery
 }
 
@@ -51,7 +50,6 @@ def save_config(**kw):
 CFG = load_config()
 PORT, CID = CFG["port"], CFG["cid"]
 UPLOAD = f"https://us-discoveryengine.clients6.google.com/upload/v1alpha/projects/{CFG['project']}/locations/us/"
-GENERATED = Path.home() / "Pictures" / "Emulated Antigravity"  # where images Gemini makes are saved
 MAX_FILES = 10  # ponytail: newest 10 attachments per step; every step is a new web chat, so all are re-uploaded
 APP_URL = CFG["app_url"] or f"https://vertexaisearch.cloud.google.com/us/home/cid/{CID}?hl=en_US"
 APP_HOST = "https://vertexaisearch.cloud.google.com/"
@@ -282,14 +280,15 @@ def assist(prompt, model=None, files=(), session=None, keep=False, out=None, kno
         out["file_ids"] = ids
     req = {"session": name, "query": {"parts": [{"text": prompt}]},
            "filter": "", "fileIds": ids, "answerGenerationMode": "NORMAL", "agentsSpec": {},
-           "toolsSpec": tools or ({"imageGenerationSpec": {}} if load_config()["generate_images"] else {}), "languageCode": "en-US", "assistSkippingMode": "REQUEST_ASSIST"}
+           "toolsSpec": tools or {}, "languageCode": "en-US", "assistSkippingMode": "REQUEST_ASSIST"}
+    # toolsSpec never has imageGenerationSpec: it routed every request to gemini-3.1-flash-image, whatever model was
+    # picked (live: Carbon/Argon/Flash all answered identically, all weaker), so image generation was removed.
     model = model and web_model(model)
     if model:
         req["assistGenerationConfig"] = {"modelId": model}
     try:
         resp = call("widgetStreamAssist", {"configId": CID, "additionalParams": {"token": "-"},
                                            "streamAssistRequest": req}, stream=True)
-        made = []
         for obj in iter_json_array(resp):
             if out is not None and "raw" in out:  # /debug/raw with "full": the unprocessed stream
                 out["raw"].append(obj)
@@ -300,42 +299,9 @@ def assist(prompt, model=None, files=(), session=None, keep=False, out=None, kno
                 c = r.get("groundedContent", {}).get("content", {})
                 if c.get("text") and not c.get("thought"):
                     yield c["text"]
-                if c.get("file", {}).get("fileId"):  # an image Gemini generated: fetch it before the chat is deleted
-                    made.append(c["file"])
-        for f in made:
-            try:
-                yield f"\n\n[Generated image saved to {save_generated(name, f)}]"
-            except Exception as e:
-                log(f"couldn't download generated file {f.get('fileId')}: {e}")
-                yield f"\n\n[An image was generated but couldn't be downloaded: {e}]"
     finally:  # don't litter the user's Recent list with agent steps
         if not keep:
             discard(name)
-
-
-def download_file(session, file_id):
-    """A file in a web chat (e.g. a generated image), fetched the way the web app does."""
-    headers, key = AUTH.get()
-    if not session.startswith("projects/"):
-        session = f"projects/{CFG['project']}/locations/us/{session}"
-    req = urllib.request.Request(
-        f"https://us-discoveryengine.clients6.google.com/v1alpha/{session}:downloadFile?fileId={file_id}&alt=media&key={key}",
-        headers={**headers, "origin": "https://vertexaisearch.cloud.google.com", "referer": APP_HOST,
-                 "content-type": "application/json",
-                 "x-goog-encode-response-if-executable": "base64"})  # without it: "Request unsafe for browser client domain"
-    r = urllib.request.urlopen(req, timeout=300)  # 302s to the /download/ host, then the bytes
-    data = r.read()
-    return base64.b64decode(data) if r.headers.get("x-goog-safety-encoding") == "base64" else data
-
-
-def save_generated(session, f):
-    data = download_file(session, f["fileId"])
-    GENERATED.mkdir(parents=True, exist_ok=True)
-    ext = mimetypes.guess_extension(f.get("mimeType", "")) or ".bin"
-    path = GENERATED / f"gemini-{time.strftime('%Y%m%d-%H%M%S')}-{f['fileId'][:8]}{ext}"
-    path.write_bytes(data)
-    log(f"generated {f.get('mimeType')} saved to {path} ({len(data):,} bytes)")
-    return path
 
 
 def discard(name):
@@ -372,10 +338,6 @@ HEADER = ("Below is a coding session in Google Antigravity, an agent that runs o
           "It doesn't greet or introduce itself otherwise. "  # "introduces itself" made every reply open "Hello! I'm Antigravity." (2/2)
           "To read, search or run anything it calls a tool; it never says it read, checked, ran or created something "
           "unless a tool result in the transcript shows it.")
-IMAGE_NOTE = ("Image generation works in this setup: for a picture, the assistant uses Antigravity's image generator "
-              "as usual. Never claim an image was made or saved unless a tool result in the transcript shows it. When "
-              "reporting an image, give the exact full path that appears in the transcript (the image generator saves "
-              "into its own folder; a copy is also in the user's Pictures\\Emulated Antigravity folder).")
 
 # Injection-style wrappers in agent prompts (user rules "MUST ALWAYS FOLLOW... take precedence") make the
 # policy flag the reply; restating them as plain notes avoids that without losing the content.
@@ -505,7 +467,7 @@ def build_prompt(body):
     """Returns (prompt, files): the transcript as text, and the newest MAX_FILES attachments to upload."""
     files = []
     decls = [d for t in body.get("tools", []) for d in t.get("functionDeclarations", [])]
-    out = [HEADER + (" " + IMAGE_NOTE if load_config()["generate_images"] else "")]
+    out = [HEADER]
     sys_parts = (body.get("systemInstruction") or {}).get("parts", [])
     if sys_parts:
         out.append("AGENT INSTRUCTIONS\n" + "\n".join(part_text(p, files) for p in sys_parts))
@@ -678,6 +640,9 @@ WITHHELD = ("[withheld by the connector: this step was blocked by Gemini Enterpr
 GAVE_UP = ("Gemini Enterprise's content filter blocked this step every time, even with the newest tool output "
            "withheld, so I stopped here instead of failing. Tell me how to continue, for example skip that file, "
            "page or command, or rephrase the request.")
+WEB_GAVE_UP = ("Gemini Enterprise's web app failed on this step every time (\"I couldn't complete this request\"), "
+               "even in a fresh chat with the newest tool output withheld. This is the web app's error, not the "
+               "task. Say \"continue\" to try again.")
 
 
 # Gemini Enterprise rejects prompts over its size limit ("exceeded the size limit"): ~380k chars of code-heavy
@@ -819,7 +784,6 @@ def to_parts(text):
     return parts + calls
 
 
-GENERATED_NOTE = re.compile(r"\[Generated image saved to ([^\]\r\n]+)\]")
 
 
 THOUGHT = re.compile(r"<thought>.*?</thought>\s*|</?thought>\s*", re.S)  # Carbon sometimes writes these into replies
@@ -1041,13 +1005,6 @@ def gemini_response(text, model, prompt=""):
     if not re.search(r"\b(?:who|what) are you\b|\byour name\b", prompt[prompt.rfind("[USER]"):], re.I):
         text = GREETING.sub(r"\1", text, count=1) or text  # kept when it's asked who it is
     parts = to_parts(text) or [{"text": ""}]
-    for path in GENERATED_NOTE.findall(text):  # also hand the image back inline, as the Gemini API does
-        try:  # (Antigravity's own image helper reads it from here; the path note is for everything else)
-            data = Path(path).read_bytes()
-            parts.append({"inlineData": {"mimeType": mimetypes.guess_type(path)[0] or "image/png",
-                                         "data": base64.b64encode(data).decode()}})
-        except OSError:
-            pass
     return {"candidates": [{"content": {"role": "model", "parts": parts},
                             "finishReason": "STOP", "index": 0}],
             "usageMetadata": {"promptTokenCount": len(prompt) // 4, "candidatesTokenCount": len(text) // 4,
@@ -1198,6 +1155,18 @@ class H(BaseHTTPRequestHandler):
                     text = complete(prompt[:i] + note + prompt[i:] if i >= 0 else note + prompt, model, files=files)
                 except Blocked:
                     pass  # keep the repeated reply rather than fail the step
+            if WEB_FAILURE.match(text):  # live: failed twice in fresh chats; the canned text ended the agent's turn
+                alt = without_last_results(body)
+                if alt is not None:
+                    log(f"{model}: web app's error again; retrying with the newest tool output withheld")
+                    p, f = build_prompt(alt)
+                    try:
+                        text = complete(p, model, files=f)
+                    except Blocked:
+                        pass
+                if WEB_FAILURE.match(text):
+                    log(f"{model}: web app's error every time; answered with a note instead")
+                    text = WEB_GAVE_UP
             (HERE / "last_reply.txt").write_text(text, encoding="utf-8")
         except Exception as e:
             STATE.update(errors=STATE["errors"] + 1, last_error=f"{time.strftime('%H:%M:%S')} {e}"[:300])

@@ -405,4 +405,17 @@ honest = [
 ]
 for reply, contents, why in honest:
     check(reply, contents, False, why)
+# 23. Live (thread b613e1fe): the web app's canned "I couldn't complete this request" came back in the fresh-chat
+#     retry too, went to agy as the answer and ended the turn. Now: a third try with the newest output withheld,
+#     and if that also fails, a plain note saying it was the web app's error, never the canned text.
+FAIL = "I couldn't complete this request. If it needs a file, please attach it in the chat."
+step = [user("build it"), *did("run_command", {"CommandLine": "git push"}, "pushed")]
+replies[:] = [FAIL, FAIL, "Pushed. Next I'll build the auth tools."]
+n = len(sent)
+txt = post({"contents": step})["candidates"][0]["content"]["parts"][0]["text"]
+assert txt.startswith("Pushed.") and len(sent) == n + 3, txt
+assert g.WITHHELD in sent[-1][1] and g.WITHHELD not in sent[-2][1], "newest output withheld on the third try only"
+replies[:] = [FAIL, FAIL, FAIL]
+txt = post({"contents": step})["candidates"][0]["content"]["parts"][0]["text"]
+assert txt == g.WEB_GAVE_UP and not g.WEB_FAILURE.match(txt), txt
 print("reuse OK")

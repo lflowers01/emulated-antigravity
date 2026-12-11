@@ -106,12 +106,16 @@ finally:
     g.call = real_call
 print("delete guard OK")
 
-# a generated image is returned inline as well as by path
-import tempfile, os
-fd, png = tempfile.mkstemp(suffix=".png"); os.write(fd, b"\x89PNGfake"); os.close(fd)
-r = g.gemini_response(f"Here you go.\n\n[Generated image saved to {png}]", "gemini-3.1-flash-image")
-parts = r["candidates"][0]["content"]["parts"]
-assert parts[-1]["inlineData"]["mimeType"] == "image/png" and base64.b64decode(parts[-1]["inlineData"]["data"]) == b"\x89PNGfake"
-assert "Generated image saved to" in parts[0]["text"]
-os.remove(png)
-print("generated image inline OK")
+# image generation is gone: its toolsSpec routed every request to gemini-3.1-flash-image instead of the chosen model
+sent_req = {}
+real_call = g.call
+g.call = lambda method, payload, stream=False: sent_req.update(payload) or iter(())
+g.iter_json_array = lambda r: iter(())
+real_discard, g.discard = g.discard, lambda name: None
+list(g.assist("hi", "gemini-4-carbon", session="S1", keep=True))
+g.discard = real_discard
+g.call = real_call
+req = sent_req["streamAssistRequest"]
+assert req["toolsSpec"] == {} and req["assistGenerationConfig"] == {"modelId": "gemini-4-carbon"}, req
+assert "generate_images" not in g.DEFAULTS and "Image generation" not in g.build_prompt({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]})[0]
+print("chosen model honored OK")
