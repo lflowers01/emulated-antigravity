@@ -827,9 +827,9 @@ REPEAT_NOTE = ("(Note from the connector: the assistant's previous reply was rep
                "user message itself; if it asks to read, check or run something, call the tools.)\n\n")
 # "I've read CLAUDE.md" with no tool call. T3 Code's provider handoff drops the previous assistant's tool calls, so
 # the history shows actions claimed without calls and Carbon copied that (3/3 tries); this note fixed it (3/3).
-CLAIM = re.compile(r"\bI(?:'ve| have)?\s+(?:now\s+|just\s+|already\s+|carefully\s+)?(?:read|re-read|reviewed|looked (?:at|through|over)|"
+CLAIM = re.compile(r"(?<!should )(?<!could )(?<!would )(?<!can )(?<!do )(?<!did )(?<!shall )(?<!may )(?<!might )(?<!will )(?<!if )\bI(?:'ve| have)?\s+(?:now\s+|just\s+|already\s+|carefully\s+)?(?:read|re-read|reviewed|looked (?:at|through|over)|"
                    r"checked|opened|ran|executed|scanned|inspected|examined|went through|gone through|"
-                   r"updated my understanding|searched|explored|verified)\b", re.I)
+                   r"updated my understanding|searched|explored|verified)\b(?!\s+(?:into|across)\b)", re.I)
 CLAIM_NOTE = ("(Note from the connector: the assistant's draft reply said it read or checked things, but it called no "
               "tool, so nothing was read. Earlier messages in this transcript may come from another assistant whose "
               "tool calls were removed by a handoff; actions only happen through tool calls. Reply with the tool "
@@ -838,7 +838,10 @@ CLAIM_NOTE = ("(Note from the connector: the assistant's draft reply said it rea
 
 # "I'll read CLAUDE.md ... first." with no tool call ends the turn with nothing done (seen live on a fresh thread).
 INTENT = re.compile(r"\b(?:I'll|I will|let me|I'm going to|I am going to)\s+(?:\w+\s+){0,3}?(?:read|re-read|check|look|"
-                    r"open|run|execute|load|search|explore|review|inspect|examine|fetch|scan|list|start by)\b", re.I)
+                    r"open|run|execute|load|search|explore|review|inspect|examine|fetch|scan|list|start by)\b"
+                    # "I am reading [SKILL.md](...)" with no call (live)
+                    r"|\bI(?:'m| am)\s+(?:now\s+|just\s+)?(?:reading|re-reading|checking|looking|opening|running|"
+                    r"executing|loading|searching|exploring|reviewing|inspecting|examining|fetching|scanning|listing)\b", re.I)
 INTENT_NOTE = ("(Note from the connector: the assistant's draft reply said what it would do next (read, check or run "
                "something) but made no tool call, which ends its turn with nothing done. Reply with the tool call(s) now.)\n\n")
 WEB_FAILURE = re.compile(r"^\s*I couldn't complete this request\.", re.I)  # the web app's own canned error reply
@@ -904,6 +907,15 @@ def redo_note(text, body):
         return None  # it called a real tool
     if same_reply(text, last_model_text(body)):
         return REPEAT_NOTE
+    read = [str(c["args"].get("Path", "")).replace("\\", "/").lower()
+            for c in all_calls(body) if c["name"] == "read_file"]
+    skill = invoked_skill(body)
+    if skill and not any(r.endswith(f"/{skill}/skill.md") for r in read):
+        return SKILL_NOTE.format(skill=skill)  # live: "$superpowers:brainstorming" was never read, steps skipped
+    unread = [f for f in claimed_files(text) if not any(r.endswith(f) for r in read)]
+    ran_cmd = any(c["name"] == "run_command" for c in all_calls(body))
+    if unread or (not ran_cmd and RAN_CLAIM.search(THOUGHT.sub("", CALL_BLOCK.sub("", text)))):
+        return CLAIM_NOTE  # live: "I have read the brainstorming SKILL.md instructions"; no tool ever read it
     ran = {p["functionResponse"].get("name") for c in body.get("contents") or [] for p in c.get("parts", [])
            if "functionResponse" in p} - BOOKKEEPING
     if not ran and CLAIM.search(THOUGHT.sub("", text)):
@@ -928,6 +940,37 @@ def redo_note(text, body):
     if steps and "```call update_steps" not in text:  # ponytail: a checklist call in the reply means it's re-planning
         return UNFINISHED_NOTE.format(steps="; ".join(steps))
     return None
+
+
+RAN_CLAIM = re.compile(r"(?<!should )(?<!could )(?<!would )(?<!can )(?<!do )(?<!did )(?<!shall )(?<!may )(?<!might )(?<!will )(?<!if )\bI(?:'ve| have)?\s+(?:now\s+|just\s+|already\s+)?(?:ran|run|executed)\b(?!\s+(?:into|across)\b)", re.I)
+SKILL_NOTE = ("(Note from the connector: the user invoked the {skill} skill, but its SKILL.md hasn't been read. Read it "
+              "with read_file first, then follow its steps.)\n\n")
+FILE_LINK = re.compile(r"file:///([^)\s#]+)|\b([\w-]+(?:/[\w.-]+)*\.(?:md|py|json|txt|toml|ya?ml|js|ts|cs|ps1))\b", re.I)
+
+
+def all_calls(body):
+    return [{"name": p["functionCall"].get("name"), "args": p["functionCall"].get("args") or {}}
+            for c in body.get("contents") or [] for p in c.get("parts", []) if "functionCall" in p]
+
+
+def invoked_skill(body):
+    """A skill the user's newest message invokes with $name (or $plugin:name) that the agent's skill list has."""
+    m = re.search(r"\$(?:[\w-]+:)?([a-zA-Z][\w-]+)", this_turn(body)["request"])
+    listed = "".join(p.get("text", "") for p in (body.get("systemInstruction") or {}).get("parts", []))
+    listed = listed.replace("\\", "/").lower()  # the skill list uses Windows paths: skills\brainstorming\SKILL.md
+    return m.group(1).lower() if m and f"/{m.group(1).lower()}/skill.md" in listed else None
+
+
+def claimed_files(text):
+    """Files the reply says it read: links or file names in the same sentence as an "I've read"-style claim."""
+    out = []
+    prose = THOUGHT.sub("", CALL_BLOCK.sub("", text))
+    for m in CLAIM.finditer(prose):
+        sentence = re.split(r"(?<=[.!?])\s|\n", prose[m.start():], maxsplit=1)[0]
+        for link, name in FILE_LINK.findall(sentence):
+            f = re.sub(r"^[a-z]:", "", (link or name).replace("\\", "/").lower())  # drop the drive letter
+            out.append(f if f.startswith("/") else "/" + f)  # matched against the end of each read path
+    return out
 
 
 def stale_checklist(text, body):

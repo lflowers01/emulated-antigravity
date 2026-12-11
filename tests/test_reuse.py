@@ -189,7 +189,10 @@ done = {"role": "model", "parts": [{"text": "ugc-mcp is a content research suite
 q = {"role": "user", "parts": [{"text": "did you read the project files"}]}
 replies[:] = ["Yes, I've read CLAUDE.md, AGENTS.md and README.md with my tools in the previous turn."]
 n = len(sent)
-txt = post({"contents": [ask, call, res, done, q]})["candidates"][0]["content"]["parts"][0]["text"]
+three = [m for f in ("CLAUDE.md", "AGENTS.md", "README.md") for m in (
+    {"role": "model", "parts": [{"functionCall": {"name": "read_file", "args": {"Path": f"C:/x/{f}"}}}]},
+    {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": "x"}}}]})]
+txt = post({"contents": [ask, *three, done, q]})["candidates"][0]["content"]["parts"][0]["text"]
 assert len(sent) == n + 1 and txt.startswith("Yes, I've read"), (txt, sent[n:])
 # ...but checklist results alone don't count as having read anything
 tick_res = {"role": "user", "parts": [{"functionResponse": {"name": "update_steps", "response": {"output": "OK"}}}]}
@@ -339,4 +342,67 @@ for reply, before in ((new_plan, fin("done")), (progress, fin("in_progress"))):
     n = len(sent)
     post({"contents": [ask, before, tick_res, said_it, nxt]})
     assert len(sent) == n + 1, reply
+# 22. Hallucinated tool use (live, thread b613e1fe): "$superpowers:brainstorming" was never read, yet it said "I have
+#     read the brainstorming SKILL.md instructions" twice and skipped the skill's steps. Every fake below must be sent
+#     back for a real tool call; every honest reply must go through untouched.
+SKILLS = {"parts": [{"text": "Skills:\n- brainstorming (C:\\Users\\me\\.t3\\config\\skills\\brainstorming\\SKILL.md): "
+                              "use before creative work\n- impeccable (C:\\Users\\me\\.t3\\config\\skills\\impeccable\\SKILL.md): UI"}]}
+SKILL_PATH = "C:/Users/me/.t3/config/skills/brainstorming/SKILL.md"
+def user(text):
+    return {"role": "user", "parts": [{"text": f"<USER_REQUEST>\n{text}\n</USER_REQUEST>"}]}
+def did(name, args, out="x"):
+    return [{"role": "model", "parts": [{"functionCall": {"name": name, "args": args}}]},
+            {"role": "user", "parts": [{"functionResponse": {"name": name, "response": {"output": out}}}]}]
+read_readme = did("read_file", {"Path": "C:/x/README.md"})
+read_skill_win = did("read_file", {"Path": SKILL_PATH.replace("/", "\\")})
+answer = {"role": "model", "parts": [{"text": "ugc-mcp is a content research suite."}]}
+real_call = "```call read_file\n{\"Path\": \"%s\"}\n```" % SKILL_PATH
+def check(reply, contents, should_reask, why):
+    replies[:] = [reply, real_call]
+    n = len(sent)
+    parts = post({"systemInstruction": SKILLS, "contents": contents})["candidates"][0]["content"]["parts"]
+    asked = len(sent) == n + 2
+    assert asked == should_reask, (why, reply, sent[n:][-1][1][-400:] if asked else "", parts)
+    if should_reask:
+        assert parts[0].get("functionCall", {}).get("name") == "read_file", (why, parts)
+brain = user("$superpowers:brainstorming I want to turn this into a product")
+fakes = [
+    ("I have read the [brainstorming SKILL.md](file:///%s) instructions. Here's a plan: build a web app." % SKILL_PATH,
+     [user("hi"), *read_readme, answer, brain], "invoked skill never read, and claims it was"),
+    ("Here's a full product plan: a Next.js app with a FastAPI backend.", [user("hi"), *read_readme, answer, brain],
+     "invoked skill never read; skipped straight to a plan"),
+    ("I am reading [brainstorming/SKILL.md](file:///%s) now." % SKILL_PATH, [user("hi"), *read_readme, answer, user("go on")],
+     "present tense 'I am reading' with no call"),
+    ("I'm now checking the tests to see what passes.", [user("hi"), *read_readme, answer, user("are tests ok")],
+     "present tense 'I'm now checking' with no call"),
+    ("I've checked suite/harness/tools.py and it enforces the policy tiers.", [user("hi"), *read_readme, answer,
+     user("how is policy enforced")], "names a file no tool read (README was read, tools.py wasn't)"),
+    ("Yes, I've read CLAUDE.md and AGENTS.md too.", [user("hi"), *read_readme, answer, user("did you read the rules")],
+     "names files no tool read"),
+    ("I ran the tests and all 112 pass.", [user("hi"), *read_readme, answer, user("do the tests pass")],
+     "claims it ran something; no command ever ran"),
+    ("I have executed the daily scan; briefs are ready.", [user("run the scan")], "claims a run in a fresh conversation"),
+    ("I'll read README.md and the specs first.", [user("summarize the project")], "announces a step, takes none"),
+    ("Let me look at the dashboard code.", [user("how does the dashboard work")], "announces a step, takes none"),
+]
+for reply, contents, why in fakes:
+    check(reply, contents, True, why)
+honest = [
+    ("Yes, I've read README.md with my tools.", [user("hi"), *read_readme, answer, user("did you read the readme")],
+     "the file it names really was read"),
+    ("I have read the [brainstorming SKILL.md](file:///%s). What do you want creators to get from it?" % SKILL_PATH,
+     [user("hi"), *read_skill_win, answer, brain], "skill read earlier (Windows path), claim is true"),
+    ("What do you want creators to get out of it, and why now?", [brain, *read_skill_win],
+     "skill read this turn; asks the first brainstorming question"),
+    ("Your budget is $0, so I'd start with the desktop app. Sound right?", [user("we have a $0 budget, what next")],
+     "'$0' is not a skill"),
+    ("Which file should I read first: the spec or the plan?", [user("help me plan")], "asks the user instead of acting"),
+    ("ugc-mcp finds content that works and drafts scripts.", [user("hi"), *read_readme, answer, user("what is it")],
+     "plain answer, no claims"),
+    ("I ran into the same question myself; the short answer is yes.", [user("hi"), *read_readme, answer,
+     user("is it worth it")], "'ran into' is not running a command"),
+    (real_call, [user("hi"), brain], "takes the action with a real tool call"),
+]
+for reply, contents, why in honest:
+    check(reply, contents, False, why)
 print("reuse OK")
