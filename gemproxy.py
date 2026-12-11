@@ -1119,7 +1119,7 @@ class H(BaseHTTPRequestHandler):
             if trimmed != text:
                 log(f"{model}: dropped a restatement of this turn's answer after a checklist update")
                 text = trimmed
-            note = None if trimmed != text else redo_note(text, body)  # trimmed: it already answered; don't send it back
+            note = None if text == END_TURN else redo_note(text, body)  # trimmed: it already answered; don't send it back
             if note is not None:  # copied its last answer, claimed actions without a tool call, or the web app failed
                 why = {REPEAT_NOTE: "repeated the previous one", CLAIM_NOTE: "claimed actions without a tool call",
                        INTENT_NOTE: "announced a step without a tool call"}.get(note) or (

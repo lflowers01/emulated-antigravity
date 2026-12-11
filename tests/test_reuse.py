@@ -292,10 +292,12 @@ g.SIZE_LIMIT[0] = 10 ** 9
 #     unfinished", so it re-read the docs and asked the same question again. An answered turn is never sent back.
 asked = {"role": "model", "parts": [{"text": "So what should creators get from it? " * 12},
                                     {"functionCall": {"name": "update_steps", "args": {"steps": [{"title": "Draft design", "status": "pending"}]}}}]}
+open_tick = {"role": "model", "parts": [{"functionCall": {"name": "update_steps", "args": {"steps": [
+    {"title": "Draft design", "status": "pending"}]}}}]}  # the checklist still has an open step
 replies[:] = [UPD]
 n = len(sent)
-parts = post({"contents": [ask, asked, ok_as_model, tick, ok_as_model, tick, ok_as_model]})["candidates"][0]["content"]["parts"]
-assert len(sent) == n + 1 and parts == [{"text": g.END_TURN}], parts
+parts = post({"contents": [ask, asked, ok_as_model, open_tick, ok_as_model, open_tick, ok_as_model]})["candidates"][0]["content"]["parts"]
+assert len(sent) == n + 1 and parts == [{"text": g.END_TURN}], (parts, sent[n:])
 # 19. Live: it wrote a long message, asked via ask_question, the user answered "1", it ticked its checklist, then its
 #     real reply to the answer was dropped as a "restatement" and the user got "Done.". A tool result is new input.
 long_q = {"role": "model", "parts": [{"text": "Packaging this is hard. " * 20},
@@ -311,4 +313,7 @@ out = g.fix_mermaid(src)
 assert 'User["User (Browser)"]' in out and 'WebApp["Next.js App (Hosted)"]' in out, out
 assert "DB[(SQLite)]" in out and "B([pill (x)])" in out and 'C["Already (quoted)"]' in out and "D[Plain]" in out, out
 assert out.endswith("See arr[i (x)] here."), out
+replies[:] = [src]  # and the connector applies it to real replies
+txt = post({"contents": [ask]})["candidates"][0]["content"]["parts"][0]["text"]
+assert 'User["User (Browser)"]' in txt, txt
 print("reuse OK")
