@@ -376,28 +376,56 @@ def save_blocked(prompt, model, keep=20):
     return f
 
 
+class Blocked(RuntimeError):
+    """Every retry (and the fallback model) was blocked by the org content filter."""
+
+
 def complete(prompt, model, tries=3, files=()):
     """assist() with retry: the org policy block is stochastic, so a re-roll usually passes.
-    If the chosen model keeps getting blocked, answer with FALLBACK and say so in the reply."""
-    for i in range(tries):
+    If the chosen model keeps getting blocked, answer with FALLBACK and say so in the reply.
+    Network drops (Wi-Fi blips, sleep) are retried with backoff for about a minute, separately from blocks."""
+    blocked = net = 0
+    saved = None
+    while blocked < tries:
         try:
             text = SECTION.sub("", "".join(assist(prompt, model, files)))
-        except (OSError, http.client.HTTPException) as e:  # resets/timeouts are transient; HTTP errors aren't OSError here
-            log(f"{model}: network error, retrying ({i + 1}/{tries}): {e}")
-            time.sleep(2)
+        except (OSError, http.client.HTTPException) as e:  # resets/timeouts/DNS; HTTP errors aren't OSError here
+            net += 1
+            if net > 6:
+                raise RuntimeError(f"Can't reach Gemini Enterprise (network): {e}")
+            log(f"{model}: network error, retrying ({net}/6): {e}")
+            time.sleep(min(2 ** net, 20))
             continue
         if BLOCKED not in text:
             return text
         STATE["blocked"] += 1
-        saved = saved if i else save_blocked(prompt, model)
-        log(f"{model}: reply blocked by org policy (try {i + 1}/{tries}); prompt saved to {saved}")
+        blocked += 1
+        saved = saved or save_blocked(prompt, model)
+        log(f"{model}: reply blocked by org policy (try {blocked}/{tries}); prompt saved to {saved}")
     if web_model(model or "") != FALLBACK:
         text = SECTION.sub("", "".join(assist(prompt, FALLBACK, files)))
         if BLOCKED not in text:
             log(f"answered with fallback {FALLBACK}")
             return f"(Your organization's security policy blocked {model}'s reply {tries}x; this step used {FALLBACK}.)\n\n{text}"
-    raise RuntimeError("Gemini Enterprise blocked the reply (org security policy) on every retry. "
-                       "Try another model or rephrase.")
+    raise Blocked("Gemini Enterprise blocked the reply (org security policy) on every retry.")
+
+
+WITHHELD = ("[withheld by the connector: this step was blocked by Gemini Enterprise's content filter every time this "
+            "output was included. Don't fetch it again the same way; try another approach or ask the user.]")
+GAVE_UP = ("Gemini Enterprise's content filter blocked this step every time, even with the newest tool output "
+           "withheld, so I stopped here instead of failing. Tell me how to continue, for example skip that file, "
+           "page or command, or rephrase the request.")
+
+
+def without_last_results(body):
+    """The newest tool results are the likeliest trigger for a block (they're what changed since the last step
+    that passed). Returns a copy of body with them replaced by a note, or None if the last turn has none."""
+    last = (body.get("contents") or [{}])[-1]
+    if not any("functionResponse" in p for p in last.get("parts", [])):
+        return None
+    parts = [{"functionResponse": {"name": p["functionResponse"]["name"], "response": {"output": WITHHELD}}}
+             if "functionResponse" in p else p for p in last["parts"] if "inlineData" not in p]
+    return {**body, "contents": body["contents"][:-1] + [{**last, "parts": parts}]}
 
 
 CALL_HEAD = re.compile(r"```call[ \t]+([\w.-]+)[ \t]*\n")
@@ -558,7 +586,21 @@ class H(BaseHTTPRequestHandler):
             prompt, files = build_prompt(body)
             (HERE / "last_prompt.txt").write_text(prompt, encoding="utf-8")  # debugging aid; overwritten each call
             t0 = time.time()
-            text = complete(prompt, model, files=files)
+            try:
+                text = complete(prompt, model, files=files)
+            except Blocked:  # never end the user's session on a block: withhold the newest output, else explain
+                alt = without_last_results(body)
+                text = None
+                if alt is not None:
+                    log(f"{model}: still blocked; retrying with the newest tool output withheld")
+                    prompt, files = build_prompt(alt)
+                    try:
+                        text = complete(prompt, model, files=files)
+                    except Blocked:
+                        pass
+                if text is None:
+                    log(f"{model}: blocked even with output withheld; answered with a note instead of an error")
+                    text = GAVE_UP
             (HERE / "last_reply.txt").write_text(text, encoding="utf-8")
         except Exception as e:
             STATE.update(errors=STATE["errors"] + 1, last_error=f"{time.strftime('%H:%M:%S')} {e}"[:300])

@@ -1,0 +1,66 @@
+"""Offline check of block / network handling (no sign-in needed): python tests/test_blocks.py"""
+import json, sys, pathlib, tempfile, threading, urllib.request
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+sys.stdout.reconfigure(encoding="utf-8")
+import gemproxy as g
+from http.server import ThreadingHTTPServer
+
+g.HERE = pathlib.Path(tempfile.mkdtemp())
+g.time.sleep = lambda s: None  # no real backoff in tests
+calls = []
+
+
+def fake(behaviour):
+    def assist(prompt, model=None, files=()):
+        calls.append(model)
+        return behaviour(prompt)
+    g.assist = assist
+
+
+# 1. Wi-Fi blip: a few network errors, then success. Not reported as a block.
+n = iter(range(100))
+def blip(p):
+    if next(n) < 3:
+        raise OSError("getaddrinfo failed")
+    return ["ok"]
+fake(blip)
+assert g.complete("p", "gemini-4-carbon") == "ok"
+
+# 2. Long outage: a network error, never "blocked by policy".
+def down(p):
+    raise OSError("getaddrinfo failed")
+fake(down)
+try:
+    g.complete("p", "gemini-4-carbon")
+    raise AssertionError("should fail")
+except g.Blocked:
+    raise AssertionError("a network outage was reported as a policy block")
+except RuntimeError as e:
+    assert "network" in str(e), e
+
+# 3. Always blocked: Blocked is raised (the HTTP layer turns it into a note, not an error).
+fake(lambda p: [g.BLOCKED])
+try:
+    g.complete("p", "gemini-4-carbon")
+    raise AssertionError("should raise Blocked")
+except g.Blocked:
+    pass
+
+# 4. Through HTTP: blocked until the newest tool output is withheld -> 200 with a normal reply.
+fake(lambda p: ["```call read_file\n{\"Path\": \"C:/b.txt\"}\n```"] if g.WITHHELD in p else [g.BLOCKED])
+srv = ThreadingHTTPServer(("127.0.0.1", 0), g.H)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+url = f"http://127.0.0.1:{srv.server_address[1]}/v1beta/models/gemini-4-carbon:generateContent"
+body = {"contents": [{"role": "user", "parts": [{"text": "read a.txt"}]},
+                     {"role": "model", "parts": [{"functionCall": {"name": "read_file", "args": {"Path": "C:/a.txt"}}}]},
+                     {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": "BAD"}}}]}]}
+post = lambda b: json.load(urllib.request.urlopen(urllib.request.Request(url, json.dumps(b).encode(), {"content-type": "application/json"})))
+out = post(body)
+assert out["candidates"][0]["content"]["parts"][0]["functionCall"]["name"] == "read_file", out
+
+# 5. Blocked even with output withheld (or nothing to withhold): still 200, with an explanation.
+fake(lambda p: [g.BLOCKED])
+for b in (body, {"contents": body["contents"][:1]}):
+    out = post(b)
+    assert g.GAVE_UP in out["candidates"][0]["content"]["parts"][0]["text"], out
+print("blocks OK")
