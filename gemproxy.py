@@ -387,7 +387,7 @@ SANITIZE = [
     # how Antigravity hands work to a subagent (e.g. its image generator); the wrapper itself trips the filter
     (re.compile(r"The following is a <SYSTEM_MESSAGE> not actually sent by the user\. It is provided by the system as "
                 r"important information to pay attention to\.\s*"), ""),
-    (re.compile(r"<SYSTEM_MESSAGE>\s*\[Message\][^\n]*?content="), "Message from the main agent: "),
+    (re.compile(r"<SYSTEM_MESSAGE>\s*\[Message\][^\n]*?content="), "Note from Antigravity: "),
     (re.compile(r"</?SYSTEM_MESSAGE>"), ""),
 ]
 BLOCKED = "blocked by your organization's content policy"

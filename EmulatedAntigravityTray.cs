@@ -211,17 +211,38 @@ class TrayApp : ApplicationContext {
                 try { File.WriteAllText(vf, latest); } catch { }
                 return;
             }
+            UpdateChecked = true;
+            Available = latest == mine ? null : new[] { latest, news };  // the status window shows "Update available" even if skipped
             if (latest == mine || (!manual && latest == ConfigValue("update_skipped"))) {
                 if (manual) form_invoke(delegate { icon.ShowBalloonTip(3000, "Emulated Antigravity", "You're on the newest version.", ToolTipIcon.Info); });
                 return;
             }
             form_invoke(delegate {
-                if (update != null && !update.IsDisposed) { update.Activate(); return; }
                 if (!manual && health.Busy > 0) return;  // don't pop up over a running agent step; the next check asks again
-                update = new UpdateForm(this, latest, news);
-                update.Show();
+                ShowUpdate();
             });
         });
+    }
+
+    public string[] Available;  // {sha, title} of a newer version on GitHub, or null
+    public bool UpdateChecked;  // GitHub answered at least once since the tray started
+
+    // installed version: short commit id + install date, from version.txt (written by the installer)
+    public string InstalledVersion {
+        get {
+            try {
+                var vf = Path.Combine(dir, "version.txt");
+                var sha = File.ReadAllText(vf).Trim();
+                return sha.Substring(0, Math.Min(7, sha.Length)) + "  (" + File.GetLastWriteTime(vf).ToString("MMM d") + ")";
+            } catch { return "unknown"; }
+        }
+    }
+
+    public void ShowUpdate() {
+        if (Available == null) { CheckForUpdate(true); return; }
+        if (update != null && !update.IsDisposed) { update.Activate(); return; }
+        update = new UpdateForm(this, Available[0], Available[1]);
+        update.Show();
     }
 
     public void Snooze(string version) { SetConfigRaw("update_skipped", version); }  // "Not now": skip this version
@@ -468,6 +489,8 @@ class StatusForm : Form {
     readonly TrackBar context;
     readonly TextBox contextBox, idleBox;
     readonly Label contextLabel;
+    readonly LinkLabel history;
+    readonly Label version;
     bool syncing;
     bool updating;
 
@@ -525,7 +548,7 @@ class StatusForm : Form {
         // collapsible "Debug settings" section under the buttons
         var toggle = new Label { Text = "\u25B8  Debug settings", Location = new Point(22, 542), AutoSize = true,
                                  ForeColor = Theme.Gold, Cursor = Cursors.Hand, Font = new Font("Segoe UI", 9f) };
-        var section = new Panel { Location = new Point(16, 566), Size = new Size(412, 110), BackColor = Theme.Bg, Visible = false };
+        var section = new Panel { Location = new Point(16, 566), Size = new Size(412, 132), BackColor = Theme.Bg, Visible = false };
         startup = new CheckBox { Text = "Start with Windows", Location = new Point(22, 448), AutoSize = true, ForeColor = Theme.Text };
         startup.CheckedChanged += delegate { if (!updating) app.SetStartup(startup.Checked); };
         reuse = new CheckBox { Text = "Reuse web chats (faster)", Location = new Point(220, 448), AutoSize = true, ForeColor = Theme.Text };
@@ -603,7 +626,8 @@ class StatusForm : Form {
         new ToolTip().SetToolTip(reports, "When a step stays blocked by the content filter after every recovery,\n" +
             "a window offers to open a GitHub issue for Lucas. Nothing is sent unless you submit it.");
         reports.CheckedChanged += delegate { if (!updating) app.SetConfig("report_blocks", reports.Checked); };
-        section.Controls.AddRange(new Control[] { browser, cleanup, images, reports });
+        version = new Label { Location = new Point(13, 108), AutoSize = true, ForeColor = Theme.Dim };
+        section.Controls.AddRange(new Control[] { browser, cleanup, images, reports, version });
         var foot = new Label { Text = "Unofficial student project. Not affiliated with Purdue University or Google.",
                                Location = new Point(22, 574), AutoSize = true, ForeColor = Color.FromArgb(90, 90, 90), Font = new Font("Segoe UI", 8f) };
         // credits: the author's flower, "Made by Lucas" linking to lucasflowers.com
@@ -623,9 +647,10 @@ class StatusForm : Form {
                                   LinkColor = Theme.Gold, ActiveLinkColor = Theme.Text, VisitedLinkColor = Theme.Gold, LinkBehavior = LinkBehavior.HoverUnderline };
         who.LinkClicked += delegate { try { Process.Start("https://www.lucasflowers.com"); } catch { } };
         credit.Controls.Add(who);
-        var history = new LinkLabel { Text = "Version history", Location = new Point(300, 4), AutoSize = true, Font = new Font("Segoe UI", 9f),
-                                      LinkColor = Theme.Dim, ActiveLinkColor = Theme.Text, VisitedLinkColor = Theme.Dim, LinkBehavior = LinkBehavior.HoverUnderline };
-        history.LinkClicked += delegate { TrayApp.OpenHistory(); };
+        // bottom right: "Version history", or a gold "Update available" that opens the update window
+        history = new LinkLabel { Text = "Version history", AutoSize = true, Font = new Font("Segoe UI", 9f),
+                                  ActiveLinkColor = Theme.Text, LinkBehavior = LinkBehavior.HoverUnderline };
+        history.LinkClicked += delegate { if (app.Available != null) app.ShowUpdate(); else TrayApp.OpenHistory(); };
         credit.Controls.Add(history);
         toggle.Click += delegate {  // grow or shrink upward so the window stays anchored above the taskbar
             int d = section.Visible ? -section.Height : section.Height;
@@ -661,6 +686,10 @@ class StatusForm : Form {
               (h.LastError != null ? "Last error    " + (h.LastError.Length > 44 ? h.LastError.Substring(0, 44) + "..." : h.LastError) : "") +
               (h.Status == "signed_out" ? "\n\nSession expired: click 'Sign in / switch account'." : "");
         startStop.Text = h.Status == "offline" ? "Start connector" : "Stop connector";
+        version.Text = "Version " + app.InstalledVersion + (app.Available != null ? "  \u2022  update available" : app.UpdateChecked ? "  \u2022  up to date" : "");
+        history.Text = app.Available != null ? "\u2191 Update available" : "Version history";
+        history.LinkColor = history.VisitedLinkColor = app.Available != null ? Theme.Gold : Theme.Dim;
+        history.Left = 398 - history.PreferredWidth;  // keep it right-aligned as the text changes
         startup.Checked = app.StartupEnabled();
         browser.Checked = app.ShowBrowser;
         cleanup.Checked = app.ConfigValue("delete_chats") != "false";
