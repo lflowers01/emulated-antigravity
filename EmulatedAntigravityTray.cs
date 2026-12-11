@@ -317,7 +317,10 @@ class TrayApp : ApplicationContext {
         if (form != null && !form.IsDisposed) form.Show(h);
     }
 
+    readonly System.Collections.Generic.Dictionary<Color, Icon> icons = new System.Collections.Generic.Dictionary<Color, Icon>();  // Apply runs every poll: build each dot's icon once, or GDI handles run out after hours
     Icon MakeIcon(Color dot) {
+        Icon cached;
+        if (icons.TryGetValue(dot, out cached)) return cached;
         using (var bmp = new Bitmap(32, 32)) {
             using (var g = Graphics.FromImage(bmp)) {
                 g.Clear(Color.Transparent);
@@ -328,7 +331,7 @@ class TrayApp : ApplicationContext {
                 using (var p = new Pen(Color.Black, 2)) g.DrawEllipse(p, 19, 19, 12, 12);
             }
             var hIcon = bmp.GetHicon();
-            return Icon.FromHandle(hIcon);  // ponytail: leaks one small GDI handle per status change; fine for a tray app
+            return icons[dot] = Icon.FromHandle(hIcon);
         }
     }
 
