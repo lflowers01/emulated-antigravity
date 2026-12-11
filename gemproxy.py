@@ -27,8 +27,9 @@ DEFAULTS = {
     "project": "399990213106",  # Purdue's Google Cloud project number; file uploads go to it
     "show_browser": False,  # debug: run the connector's Firefox visibly (tray checkbox)
     "delete_chats": True,  # delete each agent step's temporary web chat afterwards (tray checkbox)
-    "context_tokens": 1000000,
-    "reuse_sessions": True,  # keep a step's web chat and send only what's new next step (much faster in long chats)  # window reported to Antigravity; it compacts (summarizes) as a chat nears it (tray slider)
+    "context_tokens": 1000000,  # window reported to Antigravity; it compacts (summarizes) as a chat nears it (tray slider)
+    "reuse_sessions": True,  # keep a step's web chat and send only what's new next step (much faster in long chats)
+    "reuse_idle_minutes": 15,  # a kept chat unused this long is dropped (and deleted); the next step starts fresh
 }
 
 
@@ -457,7 +458,6 @@ def save_blocked(prompt, model, keep=20):
 # tool changes) misses the cache and falls back to a fresh full prompt, as does a block or error in a reused chat.
 SESSIONS = {}  # prefix hash -> {"session", "n": turns covered, "used": time}
 SESS_LOCK = threading.Lock()
-REUSE_IDLE = 900  # seconds before an unused kept chat is deleted
 
 
 def conv_hash(body, model, n):
@@ -476,7 +476,9 @@ def claim_session(body, model):
         for n in sorted({e["n"] for e in SESSIONS.values()}, reverse=True):
             if len(contents) > n + 1 and contents[n].get("role") == "model":
                 e = SESSIONS.pop(conv_hash(body, model, n), None)
-                if e:
+                if e and time.time() - e["used"] > idle_seconds():  # past the idle limit: never reuse it
+                    discard(e["session"])
+                elif e:
                     return e
     return None
 
@@ -490,11 +492,16 @@ def remember(body, model, session):
             discard(SESSIONS.pop(oldest)["session"])
 
 
+def idle_seconds():
+    return float(load_config()["reuse_idle_minutes"]) * 60  # read per call so the tray setting applies immediately
+
+
 def reap_sessions():
     while True:
-        time.sleep(60)
+        time.sleep(30)
+        idle = idle_seconds()
         with SESS_LOCK:
-            for k in [k for k, e in SESSIONS.items() if time.time() - e["used"] > REUSE_IDLE]:
+            for k in [k for k, e in SESSIONS.items() if time.time() - e["used"] > idle]:
                 discard(SESSIONS.pop(k)["session"])
 
 

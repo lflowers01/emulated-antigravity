@@ -380,7 +380,7 @@ class StatusForm : Form {
     readonly Button startStop;
     readonly CheckBox startup, reuse, browser, cleanup;
     readonly TrackBar context;
-    readonly TextBox contextBox;
+    readonly TextBox contextBox, idleBox;
     readonly Label contextLabel;
     bool syncing;
     bool updating;
@@ -401,7 +401,7 @@ class StatusForm : Form {
         BackColor = Theme.Bg; ForeColor = Theme.Text;
         FormBorderStyle = FormBorderStyle.FixedSingle; MaximizeBox = false;
         StartPosition = FormStartPosition.Manual;
-        ClientSize = new Size(440, 604);
+        ClientSize = new Size(440, 636);
         var wa = Screen.PrimaryScreen.WorkingArea;
         Location = new Point(wa.Right - Width - 12, wa.Bottom - Height - 12);
         Font = new Font("Segoe UI", 9.5f);
@@ -437,9 +437,9 @@ class StatusForm : Form {
             Btn("Add to T3 Code", delegate { app.RunPy("setup-t3", true); }),
         });
         // collapsible "Debug settings" section under the buttons
-        var toggle = new Label { Text = "\u25B8  Debug settings", Location = new Point(22, 510), AutoSize = true,
+        var toggle = new Label { Text = "\u25B8  Debug settings", Location = new Point(22, 542), AutoSize = true,
                                  ForeColor = Theme.Gold, Cursor = Cursors.Hand, Font = new Font("Segoe UI", 9f) };
-        var section = new Panel { Location = new Point(16, 534), Size = new Size(412, 58), BackColor = Theme.Bg, Visible = false };
+        var section = new Panel { Location = new Point(16, 566), Size = new Size(412, 58), BackColor = Theme.Bg, Visible = false };
         startup = new CheckBox { Text = "Start with Windows", Location = new Point(22, 448), AutoSize = true, ForeColor = Theme.Text };
         startup.CheckedChanged += delegate { if (!updating) app.SetStartup(startup.Checked); };
         reuse = new CheckBox { Text = "Reuse web chats (faster)", Location = new Point(220, 448), AutoSize = true, ForeColor = Theme.Text };
@@ -477,6 +477,29 @@ class StatusForm : Form {
             if (!updating) { save.Stop(); save.Start(); }
         };
         contextBox.KeyPress += (o, e) => { if (!char.IsDigit(e.KeyChar) && !char.IsControl(e.KeyChar)) e.Handled = true; };
+        // how long a reused web chat may sit unused before it's dropped (the next step then starts a fresh chat)
+        var idleLabel = new Label { Text = "Drop idle chats after", Location = new Point(22, 512), AutoSize = true, ForeColor = Theme.Text };
+        idleBox = new TextBox { Location = new Point(160, 509), Size = new Size(44, 22), MaxLength = 4, TextAlign = HorizontalAlignment.Right,
+                                BackColor = Theme.Panel, ForeColor = Theme.Text, BorderStyle = BorderStyle.FixedSingle };
+        var minLabel = new Label { Text = "min", Location = new Point(208, 512), AutoSize = true, ForeColor = Theme.Dim };
+        var idleTip = "With 'Reuse web chats' on, a chat unused for this many minutes (1 to 1440) is dropped and deleted.\n" +
+                      "The next step then resends the whole conversation in a fresh chat, which is slower.\n" +
+                      "Longer = fewer slow restarts after breaks; the kept chat stays in your web history until dropped.";
+        foreach (Control c in new Control[] { idleLabel, idleBox, minLabel }) new ToolTip().SetToolTip(c, idleTip);
+        var saveIdle = new System.Windows.Forms.Timer { Interval = 600 };
+        saveIdle.Tick += delegate {
+            saveIdle.Stop();
+            int m;
+            if (int.TryParse(idleBox.Text, out m) && m >= 1 && m <= 1440) app.SetConfigRaw("reuse_idle_minutes", m.ToString());
+        };
+        idleBox.TextChanged += delegate {
+            int m;
+            bool ok = int.TryParse(idleBox.Text, out m) && m >= 1 && m <= 1440;
+            idleBox.ForeColor = ok ? Theme.Text : Theme.Bad;
+            if (ok && !updating && !syncing) { saveIdle.Stop(); saveIdle.Start(); }
+        };
+        idleBox.KeyPress += (o, e) => { if (!char.IsDigit(e.KeyChar) && !char.IsControl(e.KeyChar)) e.Handled = true; };
+        Controls.AddRange(new Control[] { idleLabel, idleBox, minLabel });
         Controls.Add(kLabel);
         browser = new CheckBox { Text = "Expose browser window", Location = new Point(10, 2), AutoSize = true, ForeColor = Theme.Text };
         new ToolTip().SetToolTip(browser, "Shows the Firefox window the connector uses to stay signed in.\n" +
@@ -488,9 +511,9 @@ class StatusForm : Form {
         cleanup.CheckedChanged += delegate { if (!updating) app.SetConfig("delete_chats", cleanup.Checked); };
         section.Controls.AddRange(new Control[] { browser, cleanup });
         var foot = new Label { Text = "Unofficial student project. Not affiliated with Purdue University or Google.",
-                               Location = new Point(22, 542), AutoSize = true, ForeColor = Color.FromArgb(90, 90, 90), Font = new Font("Segoe UI", 8f) };
+                               Location = new Point(22, 574), AutoSize = true, ForeColor = Color.FromArgb(90, 90, 90), Font = new Font("Segoe UI", 8f) };
         // credits: the author's flower, "Made by Lucas" linking to lucasflowers.com
-        var credit = new Panel { Location = new Point(20, 566), Size = new Size(400, 26), BackColor = Theme.Bg };
+        var credit = new Panel { Location = new Point(20, 598), Size = new Size(400, 26), BackColor = Theme.Bg };
         var flowerPath = Path.Combine(app.Dir, @"assets\flower.png");
         if (File.Exists(flowerPath)) {
             var src = new Bitmap(new MemoryStream(File.ReadAllBytes(flowerPath)));
@@ -544,6 +567,10 @@ class StatusForm : Form {
         browser.Checked = app.ShowBrowser;
         cleanup.Checked = app.ConfigValue("delete_chats") != "false";
         reuse.Checked = app.ConfigValue("reuse_sessions") != "false";
+        if (!idleBox.Focused) {
+            int m; if (!int.TryParse(app.ConfigValue("reuse_idle_minutes"), out m)) m = 15;
+            syncing = true; idleBox.Text = m.ToString(); syncing = false;
+        }
         if (!context.Focused && !contextBox.Focused) {  // don't fight the user's drag or typing
             int tokens; if (!int.TryParse(app.ConfigValue("context_tokens"), out tokens)) tokens = 1000000;
             syncing = true;

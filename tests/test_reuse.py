@@ -54,8 +54,15 @@ post({"contents": [u2, m, r, m, r]})
 assert sent[-2][0] == "S2" and sent[-1][0] == "S3" and "SUMMARY of earlier work" in sent[-1][1], sent[-2:]
 assert "S2" in deleted
 
-# 5. reuse off: every step is a fresh, deleted chat
-g.save_config(reuse_sessions=False)
+# 5. idle past reuse_idle_minutes: the kept chat is dropped, not reused
+g.save_config(reuse_idle_minutes=1)
+for e in g.SESSIONS.values():
+    e["used"] -= 61
 post({"contents": [u2, m, r, m, r, m, r]})
-assert sent[-1][0] == "S4" and "S4" in deleted
+assert sent[-1][0] == "S4" and "S3" in deleted and "SUMMARY of earlier work" in sent[-1][1], sent[-1]
+
+# 6. reuse off: every step is a fresh, deleted chat
+g.save_config(reuse_sessions=False)
+post({"contents": [u2, m, r, m, r, m, r, m, r]})
+assert sent[-1][0] == "S5" and "S5" in deleted
 print("reuse OK")

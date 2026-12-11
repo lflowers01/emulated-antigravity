@@ -118,7 +118,8 @@ Everything runs on your computer. Your sign-in never leaves your PC except to ta
   log, open the last prompt, open Gemini Enterprise on the web, and add the provider to T3 Code.
   Below the buttons: *Start with Windows* (on by default), *Reuse web chats (faster)* (on by default: each
   step continues the previous step's web chat and sends only what's new; off resends the whole chat every step),
-  and *Compact chats near*: a slider or number box
+  *Drop idle chats after* (default 15 min: a kept chat unused that long is deleted, and the next step starts a fresh
+  one, which is slower), and *Compact chats near*: a slider or number box
   (10k to 1000k tokens, default 1000k = 1M). Antigravity summarizes a long chat as it gets close to this size, so a lower
   value keeps long chats faster but summarizes older detail. It applies to new chats.
   **Debug settings** (collapsed by default):
