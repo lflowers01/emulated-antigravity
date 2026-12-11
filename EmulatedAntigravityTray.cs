@@ -433,7 +433,7 @@ class TrayApp : ApplicationContext {
     }
 
     public void OpenTerminal() {
-        string agy = Path.Combine(dir, @"bin\agy.exe");
+        string agy = Path.Combine(dir, @"bin\agy.cmd");
         string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         try { Process.Start(new ProcessStartInfo("wt.exe", "-d " + Q(home) + " " + Q(agy)) { UseShellExecute = true }); }
         catch { Process.Start(new ProcessStartInfo("cmd.exe", "/k " + Q(agy)) { WorkingDirectory = home, UseShellExecute = true }); }

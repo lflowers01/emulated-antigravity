@@ -10,6 +10,7 @@ as ```call code blocks, because the web backend has no function calling.
   python gemproxy.py serve            # run the proxy (the tray and launcher do this for you)
   python gemproxy.py ask "hi" [model] # one-off prompt, for testing
   python gemproxy.py setup-t3         # add "Emulated Antigravity" to T3 Code
+  python gemproxy.py agy [args]       # run the real agy against the proxy (what bin\agy.cmd does)
   python gemproxy.py shim <agy> ...   # internal: ACP model-list translator used by the launcher
 """
 import base64, codecs, functools, hashlib, mimetypes, json, os, re, shutil, sys, threading, time, queue, urllib.request, urllib.error
@@ -1360,6 +1361,49 @@ def shim(argv):
     sys.exit(p.wait())
 
 
+def agy(args):
+    """bin\\agy.cmd: run the real Antigravity CLI against this proxy (T3 Code's binary, or a terminal).
+
+    A .cmd + signed python.exe, not a compiled exe: Smart App Control blocks unsigned exes built on the machine."""
+    import socket, subprocess
+    os.environ["GOOGLE_GEMINI_BASE_URL"] = f"http://127.0.0.1:{PORT}"
+    os.environ.setdefault("GEMINI_API_KEY", "local-proxy")
+    real = CFG.get("agy") if CFG.get("agy") and Path(CFG["agy"]).exists() else \
+        str(Path(os.environ.get("LOCALAPPDATA", "")) / "agy" / "bin" / "agy.exe")
+    probe = any(a in ("--version", "--help", "-h") for a in args)
+    acp = bool(args) and args[0] == "acp"
+
+    def up():
+        try:
+            socket.create_connection(("127.0.0.1", PORT), 0.5).close()
+            return True
+        except OSError:
+            return False
+
+    if not probe and not up():
+        pyw = Path(sys.executable).with_name("pythonw.exe")
+        subprocess.Popen([str(pyw if pyw.exists() else sys.executable), str(HERE / "gemproxy.py"), "serve"], cwd=HERE,
+                         creationflags=0x08000008)  # DETACHED_PROCESS | CREATE_NO_WINDOW: outlives this launcher
+        for _ in range(60):
+            if up():
+                break
+            time.sleep(0.5)
+    if acp and not probe:
+        return shim([real, *args])  # T3 sessions go through the model-list translator
+    argv = list(args)
+    if not probe and not acp and "--settings" not in argv:
+        argv[:0] = ["--settings", str(HERE / "agy-settings.json")]  # Gemini API backend instead of Google sign-in
+    chat = not args or args[0].startswith("-")  # not subcommands like "agy mcp list"
+    if not probe and chat and CFG.get("full_access", True) and "--dangerously-skip-permissions" not in argv:
+        argv.insert(0, "--dangerously-skip-permissions")
+    p = subprocess.Popen([real, *argv])
+    while True:
+        try:
+            sys.exit(p.wait())
+        except KeyboardInterrupt:  # Ctrl+C reaches agy too; let it decide
+            pass
+
+
 # ------------------------------------------------------------------- commands
 def login():
     """Visible browser; finishes by itself once the app has loaded with a signed-in session."""
@@ -1397,10 +1441,10 @@ def setup_t3():
     for k in [k for k, v in inst.items() if v.get("displayName") == "Emulated Antigravity"
               or str(v.get("config", {}).get("binaryPath", "")).endswith("agy-gemini.exe")]:
         del inst[k]  # replace older/duplicate entries (e.g. a previous install location)
-    # T3 only accepts a custom Antigravity binary literally named agy.exe
+    # T3 only accepts a custom Antigravity binary named agy(.exe|.cmd|.bat)
     inst["emulated_antigravity"] = {
         "driver": "antigravity", "displayName": "Emulated Antigravity", "enabled": True,
-        "config": {"authMethod": "gemini-api-key", "apiKey": "local-proxy", "binaryPath": str(HERE / "bin" / "agy.exe")}}
+        "config": {"authMethod": "gemini-api-key", "apiKey": "local-proxy", "binaryPath": str(HERE / "bin" / "agy.cmd")}}
     f.write_text(json.dumps(s, indent=2), encoding="utf-8")
     print(f"Added 'Emulated Antigravity' to T3 Code ({f}). Backup: settings.json.bak-emulated-antigravity")
 
@@ -1410,6 +1454,8 @@ def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "serve"
     if cmd == "shim":
         return shim(sys.argv[2:])
+    if cmd == "agy":
+        return agy(sys.argv[2:])
     if sys.stderr is None:  # started windowless (pythonw) by the tray or launcher
         sys.stdout = sys.stderr = open(HERE / "proxy.log", "a", buffering=1, encoding="utf-8")
     if cmd == "login":

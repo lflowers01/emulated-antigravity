@@ -50,7 +50,7 @@ A Firefox window opens. Sign in with your Purdue account, and the window closes 
 That's it. Now:
 
 - **Terminal:** Start menu → **Emulated Antigravity (terminal)**, or run
-  `%LOCALAPPDATA%\EmulatedAntigravity\bin\agy.exe` inside a project folder.
+  `%LOCALAPPDATA%\EmulatedAntigravity\bin\agy.cmd` inside a project folder.
 - **T3 Code:** pick the **Emulated Antigravity** provider.
 - **Tray:** a gold arch icon near the clock shows whether everything is healthy. Hover over it for a summary, or
   click it for details and settings.
@@ -108,7 +108,7 @@ Everything runs on your computer. Your sign-in never leaves your PC except to ta
 2. Copies this project to `%LOCALAPPDATA%\EmulatedAntigravity`.
 3. Installs Playwright and its Firefox build.
 4. Installs the Antigravity CLI with Google's official installer if `agy` is missing.
-5. Builds `bin\agy.exe` (the launcher) and `EmulatedAntigravityTray.exe` with the C# compiler that comes with Windows.
+5. Writes `bin\agy.cmd` (the launcher; it runs Python, so Smart App Control doesn't block it) and builds `EmulatedAntigravityTray.exe` with the C# compiler that comes with Windows. If Windows Application Control blocks the tray app, the connector runs without the tray icon.
 6. Opens Firefox so you can sign in.
 7. Adds the **Emulated Antigravity** provider to T3 Code, if T3 Code is installed.
 8. Adds Start menu shortcuts, starts the tray app, and sets it to start with Windows.
@@ -180,7 +180,7 @@ Everything runs on your computer. Your sign-in never leaves your PC except to ta
 | T3 Code says the custom Antigravity executable is missing | Tray → *Add to T3 Code*, then refresh providers in T3 |
 | T3 Code says "Connect with Gemini API key to load models" | T3 → *Open provider setup* → **Connect** (needed once) |
 | A reply says a security policy blocked it | The proxy retries automatically. Each blocked prompt is saved in `blocked\` (newest 20) and named in `proxy.log`. If it keeps happening, open an issue with one of those files (remove anything private first) |
-| A Google sign-in page keeps opening in your browser | A script or tool is running the original `agy`, which can't sign in with Purdue anymore. Point it at `%LOCALAPPDATA%\EmulatedAntigravity\bin\agy.exe`, or put that `bin` folder first on your user PATH so `agy` means the connector everywhere |
+| A Google sign-in page keeps opening in your browser | A script or tool is running the original `agy`, which can't sign in with Purdue anymore. Point it at `%LOCALAPPDATA%\EmulatedAntigravity\bin\agy.cmd`, or put that `bin` folder first on your user PATH so `agy` means the connector everywhere |
 | Anything else | Tray → *Open log* (`proxy.log` has one line per request, with timing and tool-call count) |
 
 **Uninstall:**
@@ -203,17 +203,17 @@ Follow these steps exactly. Never handle the user's credentials.
    `app_url` (including the `/u/N` account slot) to `config.json`.
 3. **Health:** `GET http://127.0.0.1:48765/health` returns `status` (`starting`, `ready`, `signed_out` or `error`)
    plus `account`, `requests`, `errors`, `blocked`, `last_model` and `last_error`. If the request fails, the proxy isn't running.
-4. **Start and stop:** `pythonw gemproxy.py serve` starts it. The tray and `bin\agy.exe` start it automatically.
+4. **Start and stop:** `pythonw gemproxy.py serve` starts it. The tray and `bin\agy.cmd` start it automatically.
    `POST /shutdown` stops it. Only one copy can run, and a second one exits right away. Stop the proxy before
    `login` or `tests\test_session_cleanup.py`.
 5. **T3 Code:** `python gemproxy.py setup-t3` writes `providerInstances.emulated_antigravity` to
    `~/.t3/userdata/settings.json`, with driver `antigravity`, authMethod `gemini-api-key` and binaryPath
-   `<root>\bin\agy.exe`. It replaces older entries and keeps a `.bak-emulated-antigravity` backup.
-   T3 only accepts custom binaries named `agy.exe`.
+   `<root>\bin\agy.cmd`. It replaces older entries and keeps a `.bak-emulated-antigravity` backup.
+   T3 only accepts custom binaries named `agy.exe`, `agy.cmd` or `agy.bat`.
 6. **Verify:**
    - `python tests\test_parser.py`: offline tool-call parsing check.
    - `python tests\test_proxy.py`: proxy running. Checks a plain reply, a tool call, a tool result and a 150k-character prompt.
-   - `python tests\acp_probe.py --prompt`: drives `bin\agy.exe` over ACP the way T3 does, and prints the model list.
+   - `python tests\acp_probe.py --prompt`: drives `bin\agy.cmd` over ACP the way T3 does, and prints the model list.
    - `python tests\test_session_cleanup.py`: proxy stopped. Checks that no web chats are left behind.
 7. **Config** (`config.json`; edit with `python gemproxy.py set <key> <json-value>`):
 
@@ -235,7 +235,7 @@ Follow these steps exactly. Never handle the user's credentials.
 | File | Purpose |
 |---|---|
 | `gemproxy.py` | proxy, login/logout, settings, T3 setup, and the ACP model-list translator (`shim`) |
-| `agy-gemini.cs` → `bin\agy.exe` | launcher: points the real `agy` at the proxy and starts the proxy if needed |
+| `bin\agy.cmd` → `gemproxy.py agy` | launcher (written by the installer): points the real `agy` at the proxy and starts the proxy if needed |
 | `EmulatedAntigravityTray.cs` → `EmulatedAntigravityTray.exe` | tray app |
 | `agy-settings.json` | `{"modelProvider": "gemini"}` for terminal use |
 | `install.ps1` | one-command installer and updater |

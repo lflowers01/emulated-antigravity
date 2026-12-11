@@ -1,6 +1,6 @@
-"""End-to-end check through T3 Code's exact path: talk ACP to bin\\agy.exe the way T3 does.
+"""End-to-end check through T3 Code's exact path: talk ACP to bin\\agy.cmd the way T3 does.
 
-  python tests\\acp_probe.py [path\\to\\bin\\agy.exe] --prompt
+  python tests\\acp_probe.py [path\\to\\bin\\agy.cmd] --prompt
   env: PROBE_MODEL=gemini-3.5-flash  PROBE_PROMPT="Say only the word OK"
 Prints the model list T3 will show, then the streamed reply."""
 import sys; sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -12,7 +12,7 @@ os.makedirs(os.path.join(home, "antigravity-acp"), exist_ok=True)
 os.makedirs(os.path.join(HERE, "tests", "agytest"), exist_ok=True)
 open(os.path.join(home, "antigravity-acp", "settings.json"), "w").write(
     os.environ.get("PROBE_SETTINGS", '{"auth":{"type":"gemini-api-key"}}') + "\n")
-exe = sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("--") else os.path.join(HERE, "bin", "agy.exe")
+exe = sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("--") else os.path.join(HERE, "bin", "agy.cmd")
 env = {**os.environ, "GEMINI_API_KEY": "local-proxy", "GEMINI_HOME": home, "AGY_ACP_FORCE_FILE_STORAGE": "1",
        "AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
 p = subprocess.Popen([exe, "acp", "--gemini-dir", home, "--app-data-dir", "antigravity-acp"], stdin=subprocess.PIPE,
