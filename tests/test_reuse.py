@@ -272,4 +272,15 @@ assert len(seen) == n + 1 and seen[-1] <= 300_000, seen[n:]
 g.assist, g.SIZE_LIMIT[0] = real_assist, 10 ** 9
 # 15. Every reply opened "Hello! I'm Antigravity." because the header said it "introduces itself" (live, 2/2)
 assert "introduces itself" not in g.HEADER and "never Gemini Enterprise" in g.HEADER
+# 16. ...and it still greeted in a kept chat (old header + copies in history, live): cut from replies and history
+for greet in ("Hello! I am Antigravity.\n\n", "Hello! I'm Antigravity. ", "Hi, I'm Antigravity, your coding agent. "):
+    replies[:] = [greet + "I understand. What should a creator do first?"]
+    txt = post({"contents": [ask]})["candidates"][0]["content"]["parts"][0]["text"]
+    assert txt == "I understand. What should a creator do first?", txt
+hello = {"role": "model", "parts": [{"text": "Hello! I'm Antigravity. I'll read README.md."}]}
+assert "I'm Antigravity" not in g.build_prompt({"contents": [ask, hello, q]})[0]
+for who in ("who are you?", "what's your name"):  # asked directly: the answer stays
+    replies[:] = ["I'm Antigravity, an agentic coding assistant."]
+    txt = post({"contents": [{"role": "user", "parts": [{"text": who}]}]})["candidates"][0]["content"]["parts"][0]["text"]
+    assert txt.startswith("I'm Antigravity"), (who, txt)
 print("reuse OK")

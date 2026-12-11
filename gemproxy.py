@@ -379,7 +379,11 @@ IMAGE_NOTE = ("Image generation works in this setup: for a picture, the assistan
 
 # Injection-style wrappers in agent prompts (user rules "MUST ALWAYS FOLLOW... take precedence") make the
 # policy flag the reply; restating them as plain notes avoids that without losing the content.
+# "Hello! I'm Antigravity." opened most replies; kept web chats still hold the old header and copies of it, so the
+# header fix alone didn't stop it (live). Cut from every reply, and from history so it isn't copied.
+GREETING = re.compile(r"^(\s*)(?:(?:hello|hi|hey)(?: there)?[!,.]?\s+)?I(?:'m| am) Antigravity\b[^.!?\n]{0,80}[.!]\s*", re.I | re.M)
 SANITIZE = [
+    (re.compile(r"(\[ASSISTANT\] )" + GREETING.pattern[1:].replace("(\\s*)", "", 1), re.I | re.M), r"\1"),
     (re.compile(r"</?user_rules>"), ""),
     (re.compile(r"<RULE\[([^\]]*)\]>"), r"Notes from \1:"),
     (re.compile(r"</RULE\[[^\]]*\]>"), ""),
@@ -950,6 +954,8 @@ def same_reply(a, b):
 
 def gemini_response(text, model, prompt=""):
     text = THOUGHT.sub("", text)
+    if not re.search(r"\b(?:who|what) are you\b|\byour name\b", prompt[prompt.rfind("[USER]"):], re.I):
+        text = GREETING.sub(r"\1", text, count=1) or text  # kept when it's asked who it is
     parts = to_parts(text) or [{"text": ""}]
     for path in GENERATED_NOTE.findall(text):  # also hand the image back inline, as the Gemini API does
         try:  # (Antigravity's own image helper reads it from here; the path note is for everything else)
