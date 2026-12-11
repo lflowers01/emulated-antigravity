@@ -122,9 +122,9 @@ try {
     foreach ($exe in @('bin\agy.exe', 'EmulatedAntigravityTray.exe')) {
         if (Test-Path $exe) { try { Remove-Item $exe -Force -ErrorAction Stop } catch { Rename-Item $exe "$exe.old-$stamp.exe" } }
     }
-    & $csc /nologo /win32icon:assets\flower.ico /out:bin\agy.exe agy-gemini.cs | Out-Host
+    & $csc /nologo /win32icon:assets\icon.ico /out:bin\agy.exe agy-gemini.cs | Out-Host
     if ($LASTEXITCODE -ne 0) { Fail "building bin\agy.exe failed" }
-    & $csc /nologo /target:winexe /win32icon:assets\flower.ico /r:System.Windows.Forms.dll /r:System.Drawing.dll /out:EmulatedAntigravityTray.exe EmulatedAntigravityTray.cs | Out-Host
+    & $csc /nologo /target:winexe /win32icon:assets\icon.ico /r:System.Windows.Forms.dll /r:System.Drawing.dll /out:EmulatedAntigravityTray.exe EmulatedAntigravityTray.cs | Out-Host
     if ($LASTEXITCODE -ne 0) { Fail "building EmulatedAntigravityTray.exe failed" }
 } finally { Pop-Location }
 
@@ -167,7 +167,7 @@ $l = $sh.CreateShortcut((Join-Path $menu 'Emulated Antigravity (terminal).lnk'))
 Start-Process $tray -ArgumentList '--show'
 
 Write-Host "`nDone." -ForegroundColor Green
-Write-Host "  - The flower icon in your system tray shows the connector's health (hover it; click for details)."
+Write-Host "  - The gold arch icon in your system tray shows the connector's health (hover it; click for details)."
 Write-Host "  - Terminal: Start menu -> 'Emulated Antigravity (terminal)', or run: `"$Dir\bin\agy.exe`""
 Write-Host "  - T3 Code: pick the 'Emulated Antigravity' provider (restart T3 Code if it doesn't show up)."
 Write-Host "  - Full access is on: the terminal agent edits files and runs commands without asking."

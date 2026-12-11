@@ -103,7 +103,7 @@ class TrayApp : ApplicationContext {
     readonly string dir = AppDomain.CurrentDomain.BaseDirectory;
     readonly NotifyIcon icon = new NotifyIcon();
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
-    readonly Bitmap flower;
+    readonly Bitmap logo;
     Health health = new Health();
     string lastStatus = "";
     bool busyAction, stoppedByUser;
@@ -114,7 +114,8 @@ class TrayApp : ApplicationContext {
 
     public TrayApp() {
         var forceHandle = ui.Handle;
-        flower = File.Exists(Path.Combine(dir, @"assets\flower.png")) ? new Bitmap(Path.Combine(dir, @"assets\flower.png")) : null;
+        var logoPath = Path.Combine(dir, @"assets\icon.png");  // load from bytes so updates can replace the file
+        logo = File.Exists(logoPath) ? new Bitmap(new MemoryStream(File.ReadAllBytes(logoPath))) : null;
         var menu = new ContextMenuStrip { Renderer = new ToolStripProfessionalRenderer(new DarkColors()), ShowImageMargin = false };
         menu.ForeColor = Theme.Text;
         miStatus = new ToolStripMenuItem("Emulated Antigravity") { Enabled = false };
@@ -202,9 +203,8 @@ class TrayApp : ApplicationContext {
         using (var bmp = new Bitmap(32, 32)) {
             using (var g = Graphics.FromImage(bmp)) {
                 g.Clear(Color.Transparent);
-                g.InterpolationMode = InterpolationMode.NearestNeighbor;
-                g.PixelOffsetMode = PixelOffsetMode.Half;
-                if (flower != null) g.DrawImage(flower, new Rectangle(3, 0, 23, 30));
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                if (logo != null) g.DrawImage(logo, new Rectangle(0, 0, 30, 30));
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 using (var b = new SolidBrush(dot)) g.FillEllipse(b, 19, 19, 12, 12);
                 using (var p = new Pen(Color.Black, 2)) g.DrawEllipse(p, 19, 19, 12, 12);
@@ -336,7 +336,7 @@ class TrayApp : ApplicationContext {
     }
 
     void ShowForm() {
-        if (form == null || form.IsDisposed) form = new StatusForm(this, flower);
+        if (form == null || form.IsDisposed) form = new StatusForm(this, logo);
         form.Show(health);
         form.Show();
         form.Activate();
@@ -382,7 +382,7 @@ class StatusForm : Form {
         return b;
     }
 
-    public StatusForm(TrayApp app, Bitmap flower) {
+    public StatusForm(TrayApp app, Bitmap logoImage) {
         this.app = app;
         Text = "Emulated Antigravity";
         BackColor = Theme.Bg; ForeColor = Theme.Text;
@@ -392,9 +392,9 @@ class StatusForm : Form {
         var wa = Screen.PrimaryScreen.WorkingArea;
         Location = new Point(wa.Right - Width - 12, wa.Bottom - Height - 12);
         Font = new Font("Segoe UI", 9.5f);
-        try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }  // flower.ico baked into the exe
+        try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }  // icon.ico baked into the exe
 
-        var logo = new PictureBox { Location = new Point(20, 18), Size = new Size(37, 47), SizeMode = PictureBoxSizeMode.Zoom, Image = flower };
+        var logo = new PictureBox { Location = new Point(20, 18), Size = new Size(44, 44), SizeMode = PictureBoxSizeMode.Zoom, Image = logoImage };
         var title = new Label { Text = "Emulated Antigravity", Location = new Point(70, 16), AutoSize = true,
                                 Font = new Font("Segoe UI Semibold", 15f), ForeColor = Theme.Text };
         var sub = new Label { Text = "Gemini Enterprise models in Antigravity  ·  for Purdue students", Location = new Point(72, 46),

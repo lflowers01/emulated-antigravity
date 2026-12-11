@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/flower.png" width="72" alt="Emulated Antigravity flower logo">
+<img src="assets/icon.png" width="96" alt="Emulated Antigravity logo">
 
 # Emulated Antigravity
 
@@ -40,7 +40,7 @@ That's it. Now:
 - **Terminal:** Start menu → **Emulated Antigravity (terminal)**, or run
   `%LOCALAPPDATA%\EmulatedAntigravity\bin\agy.exe` inside a project folder.
 - **T3 Code:** pick the **Emulated Antigravity** provider.
-- **Tray:** a flower icon near the clock shows whether everything is healthy. Hover over it for a summary, or
+- **Tray:** a gold arch icon near the clock shows whether everything is healthy. Hover over it for a summary, or
   click it for details and settings.
 
 To update, run the same command again. Your sign-in is kept.
@@ -194,6 +194,6 @@ Follow these steps exactly. Never handle the user's credentials.
 
 ## License
 
-MIT for the code (see `LICENSE`). The flower icon (`assets/flower.png`) belongs to the author and isn't covered
-by the MIT license. "Purdue", "Gemini" and "Antigravity" are trademarks of their owners and are used only to
+MIT (see `LICENSE`). The logo adapts the Antigravity arch from the MIT-licensed
+[LobeHub icon set](https://github.com/lobehub/lobe-icons). "Purdue", "Gemini" and "Antigravity" are trademarks of their owners and are used only to
 describe compatibility.

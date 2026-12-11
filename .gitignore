@@ -9,8 +9,9 @@
 !EmulatedAntigravityTray.cs
 !agy-settings.json
 !assets/
-!assets/flower.png
-!assets/flower.ico
+!assets/icon.png
+!assets/icon.ico
+!assets/icon.svg
 !tests/
 !tests/test_proxy.py
 !tests/test_session_cleanup.py
