@@ -172,13 +172,16 @@ class Auth:
 AUTH = None
 
 
+STALL = 300  # a stream silent this long is stuck (T3 drops a turn after 15 min of nothing): drop it, complete() retries
+
+
 def call(method, body, stream=False, _retry=True):
     headers, key = AUTH.get()
     headers.update({"content-type": "application/json", "origin": "https://vertexaisearch.cloud.google.com",
                     "referer": APP_HOST})
     req = urllib.request.Request(f"{API}/{method}?key={key}", json.dumps(body).encode(), headers, method="POST")
     try:
-        resp = urllib.request.urlopen(req, timeout=1800)
+        resp = urllib.request.urlopen(req, timeout=STALL if stream else 1800)
     except urllib.error.HTTPError as e:
         if e.code in (401, 403) and _retry:
             AUTH.refresh()
@@ -614,7 +617,7 @@ def complete(prompt, model, tries=3, files=(), out=None, fallback=True):
             net += 1
             if net > 6:
                 raise RuntimeError(f"Can't reach Gemini Enterprise (network): {e}")
-            log(f"{model}: network error, retrying ({net}/6): {e}")
+            log(f"{model}: {'reply stalled' if isinstance(e, TimeoutError) else 'network error'}, retrying ({net}/6): {e}")
             time.sleep(min(2 ** net, 20))
             continue
         if BLOCKED not in text:
