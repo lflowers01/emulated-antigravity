@@ -26,6 +26,17 @@ can't open your project, edit files or run your tests. **Antigravity** can, but 
 Gemini Enterprise access. This connector joins the two: Antigravity does the agent work, and your Purdue Gemini
 Enterprise account provides the model.
 
+As of December 10, 2026, Purdue no longer offers Antigravity or API access to its AI models. Gemini Enterprise
+is now available only in the web browser:
+
+<p align="center">
+  <img src="assets/purdue-notice.png" width="560" alt="Purdue IT notice: from Dec. 10, 2026, Claude models in Vertex AI, Google Antigravity and API-based access to AI models are no longer available; Gemini Enterprise is still available in a web browser.">
+  <br>
+  ☹️
+</p>
+
+This connector uses that web access, so Antigravity works with your Purdue models again.
+
 ## Quick start
 
 **Humans:** open **PowerShell** and paste:
