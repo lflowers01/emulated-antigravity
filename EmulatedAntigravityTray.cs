@@ -108,7 +108,13 @@ class TrayApp : ApplicationContext {
     readonly Bitmap logo;
     Health health = new Health();
     string lastStatus = "";
-    int lastGaveUp = -1;  // -1 until the first reading, so blocks from before the tray started don't pop up
+    int lastGaveUp = -1;
+    const string Repo = "lflowers01/emulated-antigravity";
+    // every update is a commit on main, so this lists each one with the same title the update pop-up shows
+    public const string HistoryUrl = "https://github.com/" + Repo + "/commits/main";
+    public static void OpenHistory() { try { Process.Start(HistoryUrl); } catch { } }
+    readonly System.Windows.Forms.Timer updateTimer = new System.Windows.Forms.Timer();
+    UpdateForm update;  // -1 until the first reading, so blocks from before the tray started don't pop up
     ReportForm report;
     bool busyAction, stoppedByUser;
     StatusForm form;
@@ -139,6 +145,8 @@ class TrayApp : ApplicationContext {
             new ToolStripMenuItem("Open last prompt", null, delegate { OpenFile("last_prompt.txt"); }),
             new ToolStripMenuItem("Open Gemini Enterprise (web)", null, delegate { OpenWeb(); }),
             new ToolStripMenuItem("Add to T3 Code", null, delegate { RunPy("setup-t3", true); }),
+            new ToolStripMenuItem("Check for updates...", null, delegate { CheckForUpdate(true); }),
+            new ToolStripMenuItem("Version history", null, delegate { OpenHistory(); }),
             miStartup,
             new ToolStripSeparator(),
             new ToolStripMenuItem("Quit (stops connector)", null, delegate { Quit(); }),
@@ -156,6 +164,73 @@ class TrayApp : ApplicationContext {
         timer.Interval = 4000;
         timer.Tick += delegate { Refresh(); };
         timer.Start();
+        updateTimer.Interval = 60 * 1000;  // first check a minute after start, then every 6 hours
+        updateTimer.Tick += delegate { updateTimer.Interval = 6 * 3600 * 1000; CheckForUpdate(false); };
+        updateTimer.Start();
+    }
+
+    // ---------------------------------------------------------------- updates
+    // Newest commit on main as {sha, first line of its message}: anonymous GitHub API if the repo is public,
+    // else the GitHub CLI's sign-in. null if neither works.
+    static string[] LatestVersion() {
+        string json = null;
+        try {
+            var req = (HttpWebRequest)WebRequest.Create("https://api.github.com/repos/" + Repo + "/commits/main");
+            req.UserAgent = "EmulatedAntigravity"; req.Accept = "application/vnd.github+json"; req.Timeout = 10000;
+            using (var r = req.GetResponse()) using (var sr = new StreamReader(r.GetResponseStream())) json = sr.ReadToEnd();
+        } catch { }
+        if (json == null) try {
+            var p = Process.Start(new ProcessStartInfo("gh", "api repos/" + Repo + "/commits/main") {
+                UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true });
+            json = p.StandardOutput.ReadToEnd();
+            p.WaitForExit(15000);
+        } catch { }
+        if (json == null) return null;
+        var sha = Regex.Match(json, "\"sha\"\\s*:\\s*\"([0-9a-f]{40})\"");  // the first sha is the commit's own
+        if (!sha.Success) return null;
+        var msg = Regex.Match(json, "\"message\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");  // the first message is commit.message
+        string line = "";
+        try { if (msg.Success) line = Regex.Unescape(msg.Groups[1].Value).Split('\n')[0].Trim(); } catch { }
+        return new[] { sha.Groups[1].Value, line };
+    }
+
+    // manual = the tray menu's "Check for updates...": ignores "Not now" and always answers
+    void CheckForUpdate(bool manual) {
+        ThreadPool.QueueUserWorkItem(delegate {
+            var info = LatestVersion();
+            if (info == null) {
+                if (manual) form_invoke(delegate { icon.ShowBalloonTip(4000, "Emulated Antigravity",
+                    "Couldn't check GitHub for updates. If the repo is private, sign in once with: gh auth login", ToolTipIcon.Warning); });
+                return;
+            }
+            string latest = info[0], news = info[1];
+            var vf = Path.Combine(dir, "version.txt");
+            string mine = null;
+            try { mine = File.ReadAllText(vf).Trim(); } catch { }
+            if (string.IsNullOrEmpty(mine) && !manual) {  // installed before version tracking: count the current code as this version
+                try { File.WriteAllText(vf, latest); } catch { }
+                return;
+            }
+            if (latest == mine || (!manual && latest == ConfigValue("update_skipped"))) {
+                if (manual) form_invoke(delegate { icon.ShowBalloonTip(3000, "Emulated Antigravity", "You're on the newest version.", ToolTipIcon.Info); });
+                return;
+            }
+            form_invoke(delegate {
+                if (update != null && !update.IsDisposed) { update.Activate(); return; }
+                if (!manual && health.Busy > 0) return;  // don't pop up over a running agent step; the next check asks again
+                update = new UpdateForm(this, latest, news);
+                update.Show();
+            });
+        });
+    }
+
+    public void Snooze(string version) { SetConfigRaw("update_skipped", version); }  // "Not now": skip this version
+
+    public void RunUpdate() {
+        var psi = new ProcessStartInfo("powershell.exe",
+            "-NoProfile -NoExit -ExecutionPolicy Bypass -File " + Q(Path.Combine(dir, "install.ps1"))) { UseShellExecute = false };
+        psi.EnvironmentVariables["EMULATED_ANTIGRAVITY_UPDATE"] = "1";  // download the new code instead of reinstalling this copy
+        try { Process.Start(psi); } catch { }
     }
 
     // ---------------------------------------------------------------- config / paths
@@ -548,6 +623,10 @@ class StatusForm : Form {
                                   LinkColor = Theme.Gold, ActiveLinkColor = Theme.Text, VisitedLinkColor = Theme.Gold, LinkBehavior = LinkBehavior.HoverUnderline };
         who.LinkClicked += delegate { try { Process.Start("https://www.lucasflowers.com"); } catch { } };
         credit.Controls.Add(who);
+        var history = new LinkLabel { Text = "Version history", Location = new Point(300, 4), AutoSize = true, Font = new Font("Segoe UI", 9f),
+                                      LinkColor = Theme.Dim, ActiveLinkColor = Theme.Text, VisitedLinkColor = Theme.Dim, LinkBehavior = LinkBehavior.HoverUnderline };
+        history.LinkClicked += delegate { TrayApp.OpenHistory(); };
+        credit.Controls.Add(history);
         toggle.Click += delegate {  // grow or shrink upward so the window stays anchored above the taskbar
             int d = section.Visible ? -section.Height : section.Height;
             section.Visible = !section.Visible;
@@ -655,5 +734,38 @@ class ReportForm : Form {
             "<!-- Optional: drag the blocked prompt file (the folder that just opened) into this box. " +
             "It can contain your code and files, so look through it first. -->\n";
         try { Process.Start(Repo + "/issues/new?title=" + Uri.EscapeDataString(title) + "&body=" + Uri.EscapeDataString(body)); } catch { }
+    }
+}
+
+// "New version available": Update runs the installer (keeps the sign-in). Not now skips this version; the next one asks again.
+class UpdateForm : Form {
+    public UpdateForm(TrayApp app, string version, string news) {
+        Text = "Emulated Antigravity";
+        BackColor = Theme.Bg; ForeColor = Theme.Text; Font = new Font("Segoe UI", 9.5f);
+        FormBorderStyle = FormBorderStyle.FixedSingle; MaximizeBox = false; MinimizeBox = false;
+        StartPosition = FormStartPosition.CenterScreen; TopMost = true; ShowInTaskbar = true;
+        ClientSize = new Size(420, 222);
+        try { Icon = new Icon(Path.Combine(app.Dir, @"assets\icon.ico")); } catch { }
+        HandleCreated += delegate { int on = 1; try { StatusForm.DwmSetWindowAttribute(Handle, 20, ref on, 4); } catch { } };
+
+        var head = new Label { Text = "A new version is available", Location = new Point(18, 14), AutoSize = true,
+                               Font = new Font("Segoe UI Semibold", 11.5f), ForeColor = Theme.Gold };
+        var what = new Label { Location = new Point(18, 42), Size = new Size(386, 20), ForeColor = Theme.Text, AutoEllipsis = true,
+                               Text = "New: " + (string.IsNullOrEmpty(news) ? "see the GitHub page" : news) };
+        new ToolTip().SetToolTip(what, news ?? "");
+        var body = new Label { Location = new Point(18, 70), Size = new Size(386, 66), ForeColor = Theme.Dim,
+            Text = "Updating restarts the connector for about a minute and keeps your sign-in and settings. " +
+                   "Finish any agent work first. You can also update later: right-click the tray icon \u2192 Check for updates." };
+        bool chose = false;
+        var yes = StatusForm.Btn("Update and restart connector", delegate { chose = true; app.RunUpdate(); Close(); });
+        yes.Width = 200; yes.Location = new Point(18, 140); yes.ForeColor = Theme.Gold; yes.FlatAppearance.BorderColor = Theme.Gold;
+        var later = StatusForm.Btn("Not now", delegate { Close(); });
+        later.Width = 110; later.Location = new Point(226, 140);
+        var history = new LinkLabel { Text = "See full version history", Location = new Point(18, 182), AutoSize = true,
+                                      LinkColor = Theme.Gold, ActiveLinkColor = Theme.Text, VisitedLinkColor = Theme.Gold, LinkBehavior = LinkBehavior.HoverUnderline };
+        history.LinkClicked += delegate { TrayApp.OpenHistory(); };
+        FormClosed += delegate { if (!chose) app.Snooze(version); };
+        Controls.AddRange(new Control[] { head, what, body, yes, later, history });
+        AcceptButton = yes; CancelButton = later;
     }
 }

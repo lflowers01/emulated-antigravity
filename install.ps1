@@ -65,15 +65,26 @@ Start-Sleep -Seconds 1
 # --- 3. Get the code -----------------------------------------------------------------------
 Step "Downloading Emulated Antigravity"
 New-Item -ItemType Directory -Force $Dir | Out-Null
-$src = $null
-if ($PSScriptRoot -and (Test-Path (Join-Path $PSScriptRoot 'gemproxy.py'))) {
+$src = $null; $ver = $null
+$gh = [bool](Get-Command gh -ErrorAction SilentlyContinue)
+# the tray's "Update" button sets EMULATED_ANTIGRAVITY_UPDATE=1 so the copy in the install folder downloads the new code
+if ($env:EMULATED_ANTIGRAVITY_UPDATE -ne '1' -and $PSScriptRoot -and (Test-Path (Join-Path $PSScriptRoot 'gemproxy.py'))) {
     $src = $PSScriptRoot   # running from a cloned/unzipped copy
     Done "Using local copy at $src"
+    if (Get-Command git -ErrorAction SilentlyContinue) { $ver = (cmd /c "git -C `"$src`" rev-parse HEAD 2>nul") }
 } else {
     $tmp = Join-Path $env:TEMP ("emulated-antigravity-" + [guid]::NewGuid())
     New-Item -ItemType Directory -Force $tmp | Out-Null
     $zip = Join-Path $tmp 'src.zip'
-    Invoke-WebRequest "https://github.com/$Repo/archive/refs/heads/main.zip" -OutFile $zip -UseBasicParsing
+    try {
+        Invoke-WebRequest "https://github.com/$Repo/archive/refs/heads/main.zip" -OutFile $zip -UseBasicParsing
+        try { $ver = (Invoke-RestMethod "https://api.github.com/repos/$Repo/commits/main" -Headers @{ Accept = 'application/vnd.github.sha' }) } catch {}
+    } catch {  # private repo: download with the GitHub CLI's sign-in (cmd's > keeps the zip's bytes intact)
+        if (-not $gh) { Fail "Couldn't download from GitHub. The repo is private: install the GitHub CLI (winget install GitHub.cli), run 'gh auth login', then run this again." }
+        cmd /c "gh api repos/$Repo/zipball/main > `"$zip`" 2>nul"
+        if ($LASTEXITCODE -ne 0) { Fail "Couldn't download with the GitHub CLI. Run 'gh auth login' with the GitHub account that was given access, then run this again." }
+        $ver = (cmd /c "gh api repos/$Repo/commits/main --jq .sha 2>nul")
+    }
     Expand-Archive $zip -DestinationPath $tmp -Force
     $src = (Get-ChildItem $tmp -Directory | Select-Object -First 1).FullName
 }
@@ -83,6 +94,7 @@ if ($src -ne $Dir) {
         if (Test-Path $p) { Copy-Item $p -Destination $Dir -Recurse -Force }
     }
 }
+if ($ver) { Set-Content -Path (Join-Path $Dir 'version.txt') -Value ("$ver".Trim()) -Encoding ASCII }  # the tray compares it with GitHub
 Done "Files in $Dir"
 
 # --- 4. Python packages + headless Firefox -------------------------------------------------

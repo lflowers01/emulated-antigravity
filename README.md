@@ -57,7 +57,13 @@ That's it. Now:
 
 ### Updating
 
-Run the **same command** in PowerShell:
+**Easiest:** the tray app checks GitHub every few hours. When there's a new version, a window shows what's new in one
+line and offers **Update and restart connector** or **Not now**. *Not now* skips that version; the next one asks again.
+You can update any time from the tray icon's right-click menu: **Check for updates...**. **Version history** (in the
+same menu and the status window) lists every change. If the repo is private for you, sign in once with the
+[GitHub CLI](https://cli.github.com) (`gh auth login`) so the check and the download can reach it.
+
+Or run the **same command** in PowerShell:
 
 ```powershell
 irm https://raw.githubusercontent.com/lflowers01/emulated-antigravity/main/install.ps1 | iex
@@ -65,7 +71,7 @@ irm https://raw.githubusercontent.com/lflowers01/emulated-antigravity/main/insta
 
 It stops the connector, installs the newest version and starts it again. Your sign-in and settings are kept,
 and you don't need to sign in again. Finish or pause any running T3 Code or terminal session first, because
-the restart interrupts it. Check what changed on the [releases page](https://github.com/lflowers01/emulated-antigravity/releases).
+the restart interrupts it. Check what changed in the [version history](https://github.com/lflowers01/emulated-antigravity/commits/main).
 
 **AI agents** (Claude Code, Codex, Antigravity, ...) asked to set this up for a user: run the same command. The
 only step that needs the human is **signing in** in the Firefox window. Never enter credentials yourself.

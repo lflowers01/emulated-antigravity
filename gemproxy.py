@@ -1007,7 +1007,11 @@ def main():
         save_config(app_url=None)
         return print("Signed out: saved browser session deleted.")
     if cmd == "set":  # python gemproxy.py set show_browser true   (value is JSON)
-        return save_config(**{sys.argv[2]: json.loads(sys.argv[3])})
+        try:
+            value = json.loads(sys.argv[3])
+        except ValueError:  # plain text (Windows drops the quotes the tray puts around strings)
+            value = sys.argv[3]
+        return save_config(**{sys.argv[2]: value})
     if cmd == "setup-t3":
         return setup_t3()
     if cmd == "ask":
