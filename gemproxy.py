@@ -830,9 +830,12 @@ def redo_note(text, body):
         return None  # it called a real tool
     if same_reply(text, last_model_text(body)):
         return REPEAT_NOTE
-    last = (body.get("contents") or [{}])[-1]
-    if not any("functionResponse" in p for p in last.get("parts", [])) and CLAIM.search(THOUGHT.sub("", text)):
-        return CLAIM_NOTE  # claims an action, yet no tool ran since the user's message
+    ran = {p["functionResponse"].get("name") for c in body.get("contents") or [] for p in c.get("parts", [])
+           if "functionResponse" in p} - BOOKKEEPING
+    if not ran and CLAIM.search(THOUGHT.sub("", text)):
+        # claims an action, yet no real tool has run in this whole conversation (as after T3's handoff, which strips
+        # tool calls). Once tools have run, "yes, I read it" can be true (it was, live), so it isn't second-guessed.
+        return CLAIM_NOTE
     prose = THOUGHT.sub("", CALL_BLOCK.sub("", text)).strip()
     if INTENT.search(prose) and not prose.endswith("?"):  # a question means it's waiting for the user
         return INTENT_NOTE  # announced its next step but didn't take it

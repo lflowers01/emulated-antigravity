@@ -181,4 +181,19 @@ for fine_reply in ("I'll read the logs once you tell me which day. Which one?",
     n = len(sent)
     post({"contents": [ask]})
     assert len(sent) == n + 1, fine_reply
+# 11. Live false alarm: the files really were read in the previous turn, then the user asked "did you read the project
+#     files" and "Yes, I've read ..." was wrongly re-asked, so it read them all again. Not re-asked now.
+call = {"role": "model", "parts": [{"functionCall": {"name": "read_file", "args": {"Path": "C:/x/README.md"}}}]}
+res = {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": "# ugc-mcp"}}}]}
+done = {"role": "model", "parts": [{"text": "ugc-mcp is a content research suite. What should people be able to do?"}]}
+q = {"role": "user", "parts": [{"text": "did you read the project files"}]}
+replies[:] = ["Yes, I've read CLAUDE.md, AGENTS.md and README.md with my tools in the previous turn."]
+n = len(sent)
+txt = post({"contents": [ask, call, res, done, q]})["candidates"][0]["content"]["parts"][0]["text"]
+assert len(sent) == n + 1 and txt.startswith("Yes, I've read"), (txt, sent[n:])
+# ...but checklist results alone don't count as having read anything
+tick_res = {"role": "user", "parts": [{"functionResponse": {"name": "update_steps", "response": {"output": "OK"}}}]}
+replies[:] = ["I've read CLAUDE.md and README.md.", "```call read_file\n{\"Path\": \"C:/x/CLAUDE.md\"}\n```"]
+parts = post({"contents": [ask, tick, tick_res, done, q]})["candidates"][0]["content"]["parts"]
+assert parts[0]["functionCall"]["name"] == "read_file", parts
 print("reuse OK")
