@@ -350,8 +350,12 @@ class TrayApp : ApplicationContext {
         Application.Exit();
     }
 
+    [System.Runtime.InteropServices.DllImport("shell32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    static extern int SetCurrentProcessExplicitAppUserModelID(string id);
+
     [STAThread]
     static void Main(string[] args) {
+        try { SetCurrentProcessExplicitAppUserModelID("EmulatedAntigravity.Tray.2"); } catch { }  // own taskbar identity, so Windows uses the window's icon, not a stale cached one
         bool created;
         using (new Mutex(true, "EmulatedAntigravityTray", out created)) {
             if (!created) return;  // already running
@@ -453,8 +457,9 @@ class StatusForm : Form {
             }
             credit.Controls.Add(new PictureBox { Location = new Point(2, 5), Size = new Size(12, 16), Image = small });
         }
-        credit.Controls.Add(new Label { Text = "Made by", Location = new Point(18, 4), AutoSize = true, ForeColor = Theme.Dim, Font = new Font("Segoe UI", 9f) });
-        var who = new LinkLabel { Text = "Lucas", Location = new Point(72, 4), AutoSize = true, Font = new Font("Segoe UI", 9f),
+        var made = new Label { Text = "Made by", Location = new Point(18, 4), AutoSize = true, ForeColor = Theme.Dim, Font = new Font("Segoe UI", 9f) };
+        credit.Controls.Add(made);
+        var who = new LinkLabel { Text = "Lucas", Location = new Point(18 + made.PreferredWidth - 4, 4), AutoSize = true, Font = new Font("Segoe UI", 9f),
                                   LinkColor = Theme.Gold, ActiveLinkColor = Theme.Text, VisitedLinkColor = Theme.Gold, LinkBehavior = LinkBehavior.HoverUnderline };
         who.LinkClicked += delegate { try { Process.Start("https://www.lucasflowers.com"); } catch { } };
         credit.Controls.Add(who);
