@@ -598,7 +598,7 @@ class Blocked(RuntimeError):
     """Every retry (and the fallback model) was blocked by the org content filter."""
 
 
-def complete(prompt, model, tries=3, files=(), out=None):
+def complete(prompt, model, tries=3, files=(), out=None, fallback=True):
     """assist() with retry: the org policy block is stochastic, so a re-roll usually passes.
     If the chosen model keeps getting blocked, answer with FALLBACK and say so in the reply.
     Network drops (Wi-Fi blips, sleep) are retried with backoff for about a minute, separately from blocks."""
@@ -627,7 +627,7 @@ def complete(prompt, model, tries=3, files=(), out=None):
         blocked += 1
         saved = saved or save_blocked(prompt, model)
         log(f"{model}: reply blocked by org policy (try {blocked}/{tries}); prompt saved to {saved}")
-    if web_model(model or "") != FALLBACK:
+    if fallback and web_model(model or "") != FALLBACK:
         text = SECTION.sub("", "".join(assist(prompt, FALLBACK, files)))
         if BLOCKED not in text:
             log(f"answered with fallback {FALLBACK}")
@@ -640,6 +640,10 @@ WITHHELD = ("[withheld by the connector: this step was blocked by Gemini Enterpr
 GAVE_UP = ("Gemini Enterprise's content filter blocked this step every time, even with the newest tool output "
            "withheld, so I stopped here instead of failing. Tell me how to continue, for example skip that file, "
            "page or command, or rephrase the request.")
+GAVE_UP_TEXT = ("Gemini Enterprise's content filter blocked this step every time, and the connector ruled out the tool "
+                "outputs: it still blocks with every one of them withheld. So the trigger is in the conversation text "
+                "itself (a message, a reply or an image). Continuing here will keep hitting it. Start a new chat with a "
+                "short summary of the task, leaving out whatever content may have tripped the filter.")
 WEB_GAVE_UP = ("Gemini Enterprise's web app failed on this step every time (\"I couldn't complete this request\"), "
                "even in a fresh chat with the newest tool output withheld. This is the web app's error, not the "
                "task. Say \"continue\" to try again.")
@@ -711,6 +715,98 @@ def without_last_results(body):
     return {**body, "contents": body["contents"][:-1] + [{**last, "parts": parts}]}
 
 
+BAD_FILE = HERE / "bad_outputs.json"  # fingerprints of tool outputs that trip the content filter, kept across restarts
+BAD = set(json.loads(BAD_FILE.read_text()) if BAD_FILE.exists() else [])
+BAD_LOCK = threading.Lock()
+
+
+def out_hash(p):
+    return hashlib.sha1(json.dumps(p["functionResponse"].get("response", {}), sort_keys=True).encode()).hexdigest()[:16]
+
+
+def result_spots(body):
+    return [(ci, pi) for ci, c in enumerate(body.get("contents") or []) for pi, p in enumerate(c.get("parts", []))
+            if "functionResponse" in p]
+
+
+def withhold(body, spots):
+    """A copy of body with the tool outputs at `spots` ((content, part) indexes) replaced by WITHHELD."""
+    spots = set(spots)
+    contents = []
+    for ci, c in enumerate(body.get("contents") or []):
+        parts = [{"functionResponse": {"name": p["functionResponse"]["name"], "response": {"output": WITHHELD}}}
+                 if (ci, pi) in spots else p for pi, p in enumerate(c.get("parts", []))]
+        contents.append({**c, "parts": parts})
+    return {**body, "contents": contents}
+
+
+def strip_bad(body):
+    """Withhold outputs already known to trip the filter, so a thread doesn't re-hit the same block every step."""
+    bad = [s for s in result_spots(body) if out_hash(body["contents"][s[0]]["parts"][s[1]]) in BAD]
+    return withhold(body, bad) if bad else body
+
+
+PROBE_PASS = 45  # s: a block comes back in ~10-15 s as the whole reply; one still answering after this wasn't blocked
+
+
+def probe(prompt, model):
+    """One request, no retries or fallback model: True if not blocked. Stops reading once it's clearly an answer
+    (the doctor confirms its finding with one full request, so a probe never has to wait out a long reply)."""
+    t, text = time.time(), ""
+    gen = assist(prompt, model)
+    try:
+        for d in gen:
+            text += d
+            if BLOCKED in text:
+                return False
+            if time.time() - t > PROBE_PASS:
+                return True
+    finally:
+        gen.close()  # deletes the probe's chat
+    return BLOCKED not in text
+
+
+def doctor(body, model, rounds=3):
+    """Every retry was blocked even with the newest output withheld: the trigger is older. Bisect the earlier tool
+    outputs (one short request per probe, about 1.5*log2(n)) for the one that trips the filter, answer with it
+    withheld, and remember it so later steps skip it. Returns the reply, GAVE_UP_TEXT if the filter still blocks
+    with every tool output withheld (the trigger is in the conversation text), or None if it couldn't recover."""
+    spots, found, extra = result_spots(body), [], []
+    try:
+        for _ in range(rounds):
+            ok = lambda sub: probe(build_prompt(withhold(body, found + sub))[0], model)
+            if extra and ok(extra):  # last round's other bad half holds every remaining trigger: narrow just it
+                cand = extra
+            else:
+                cand = [s for s in spots if s not in found]
+                if not cand or not ok(cand):  # withholding all the rest doesn't help: not (only) tool outputs
+                    return None if found else GAVE_UP_TEXT
+            extra = []  # withheld while narrowing: a half that also holds a bad output (found in a later round)
+            while len(cand) > 1:
+                h1, h2 = cand[:len(cand) // 2], cand[len(cand) // 2:]
+                if ok(extra + h1):
+                    cand = h1
+                elif ok(extra + h2):
+                    cand = h2
+                else:  # both halves hold one: chase h1 with h2 out of the way
+                    extra, cand = extra + h2, h1
+            h = out_hash(body["contents"][cand[0][0]]["parts"][cand[0][1]])
+            found += [s for s in spots if out_hash(body["contents"][s[0]]["parts"][s[1]]) == h]  # re-reads too
+            log(f"{model}: doctor: tool output in turn {cand[0][0]} trips the filter; answering with it withheld")
+            prompt, files = build_prompt(withhold(body, found))
+            try:
+                text = complete(prompt, model, files=files)
+            except Blocked:
+                continue  # more than one bad output: find the next
+            with BAD_LOCK:  # saved only once a full answer passed, so a misjudged probe can't stick
+                BAD.update(out_hash(body["contents"][ci]["parts"][pi]) for ci, pi in found)
+                BAD_FILE.write_text(json.dumps(sorted(BAD)))
+            return text
+    except Exception as e:  # network or auth trouble mid-search: fall back to the usual note, don't fail the step
+        log(f"{model}: doctor stopped: {e}")
+    return None
+
+
 CALL_HEAD = re.compile(r"```call[ \t]+([\w.-]+)[ \t]*\n")
 FENCE_END = re.compile(r"\n[ \t]*```")
 LEGACY_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)  # old format, in case a model slips
@@ -773,6 +869,14 @@ def to_parts(text):
         else:
             bad += 1
             log(f"unparseable tool call kept as text: {text[start:end][:200]!r}")
+            try:  # whole block, so the cause (truncation, stray fence, bad escape) can be read later
+                d = HERE / "badcalls"
+                d.mkdir(exist_ok=True)
+                (d / f"{time.strftime('%Y%m%d-%H%M%S')}-{threading.get_ident()}.txt").write_text(text[start:end], encoding="utf-8")
+                for old in sorted(d.glob("*.txt"))[:-20]:
+                    old.unlink(missing_ok=True)
+            except OSError:
+                pass
     prose = text
     for start, end in sorted(cut, reverse=True):  # drop only blocks that became real calls
         prose = prose[:start] + prose[end:]
@@ -861,7 +965,7 @@ def trim_restatement(text, body):
 
 def redo_note(text, body):
     """Why this reply must be asked again (a note to add to the prompt, "" for none), or None if it's fine."""
-    if text == GAVE_UP:
+    if text in (GAVE_UP, GAVE_UP_TEXT):
         return None
     if WEB_FAILURE.match(text):
         return ""
@@ -1088,6 +1192,7 @@ class H(BaseHTTPRequestHandler):
             return self.send_json(400, {"error": {"code": 400, "message": f"unsupported {verb}", "status": "INVALID_ARGUMENT"}})
         STATE.update(requests=STATE["requests"] + 1, last_request=time.time(), last_model=model, busy=STATE["busy"] + 1)
         try:
+            body = strip_bad(body)
             prompt, files = build_prompt(body)
             fits = len(prompt) <= SIZE_LIMIT[0]
             if not fits:
@@ -1130,6 +1235,12 @@ class H(BaseHTTPRequestHandler):
                         text = complete(prompt, model, files=files)
                     except Blocked:
                         pass
+                if text is None:
+                    log(f"{model}: still blocked with the newest output withheld; looking for an older output that trips it")
+                    text = doctor(body, model)
+                    if text == GAVE_UP_TEXT:
+                        log(f"{model}: doctor: blocked with every tool output withheld; the trigger is in the conversation text")
+                        STATE.update(gave_up=STATE["gave_up"] + 1, gave_up_model=model)
                 if text is None:
                     log(f"{model}: blocked even with output withheld; answered with a note instead of an error")
                     text = GAVE_UP
