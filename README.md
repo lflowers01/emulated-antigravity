@@ -11,7 +11,7 @@ Gemini 4 Neon, Carbon, Hydrogen and Argon read your code, edit files and run com
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-black)
 [![License](https://img.shields.io/badge/license-MIT-black)](LICENSE)
 
-[Quick start](#quick-start) · [How it works](#how-it-works) · [Using it](#using-it) · [Troubleshooting](#troubleshooting) · [For AI agents](#for-ai-agents-installing-or-debugging-this)
+[Quick start](#quick-start) · [Updating](#updating) · [How it works](#how-it-works) · [Using it](#using-it) · [Troubleshooting](#troubleshooting) · [For AI agents](#for-ai-agents-installing-or-debugging-this)
 
 <sub>Made by <img src="assets/flower.png" height="14" alt=""> <a href="https://www.lucasflowers.com">Lucas</a> · Unofficial student project, in beta. Not affiliated with, endorsed by, or supported by Purdue University or Google.</sub>
 
@@ -54,7 +54,17 @@ That's it. Now:
 - **Tray:** a gold arch icon near the clock shows whether everything is healthy. Hover over it for a summary, or
   click it for details and settings.
 
-To update, run the same command again. Your sign-in is kept.
+### Updating
+
+Run the **same command** in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/lflowers01/emulated-antigravity/main/install.ps1 | iex
+```
+
+It stops the connector, installs the newest version and starts it again. Your sign-in and settings are kept,
+and you don't need to sign in again. Finish or pause any running T3 Code or terminal session first, because
+the restart interrupts it. Check what changed on the [releases page](https://github.com/lflowers01/emulated-antigravity/releases).
 
 **AI agents** (Claude Code, Codex, Antigravity, ...) asked to set this up for a user: run the same command. The
 only step that needs the human is **signing in** in the Firefox window. Never enter credentials yourself.
@@ -106,7 +116,10 @@ Everything runs on your computer. Your sign-in never leaves your PC except to ta
 - **Status window** (click the tray icon) shows the account, uptime, requests, errors and the last model.
   Its buttons can: start or stop the connector, open the terminal, sign in or switch account, sign out, open the
   log, open the last prompt, open Gemini Enterprise on the web, and add the provider to T3 Code.
-  Below the buttons: *Start with Windows* (on by default). **Debug settings** (collapsed by default):
+  Below the buttons: *Start with Windows* (on by default), and *Compact chats near*: a slider or number box
+  (10k to 1000k tokens, default 1000k = 1M). Antigravity summarizes a long chat as it gets close to this size, so a lower
+  value keeps long chats faster but summarizes older detail. It applies to new chats.
+  **Debug settings** (collapsed by default):
   - *Expose browser window*: off by default. Shows the connector's Firefox window. Turning it on or off doesn't
     interrupt running requests.
   - *Delete connector chats from web history*: on by default. Each agent step uses a temporary web chat, and
@@ -125,7 +138,8 @@ Everything runs on your computer. Your sign-in never leaves your PC except to ta
 - **Speed:** each agent step takes about 10–40 s, and writing a big file can take 2–3 minutes. Replies arrive
   whole, not streamed. The web backend has no prompt caching, so every step resends the conversation.
   Several sessions can run at once without waiting on each other.
-- **Context:** the full context window is available. Prompts of about 750k tokens were tested.
+- **Context:** up to 1M tokens (see *Compact chats near*). Prompts of about 750k tokens were tested. Every step
+  resends the whole chat, so long chats get slower; lower the compaction size or start a new chat if steps drag.
 - **Tool calls:** Gemini Enterprise's web chat can only reply with text. When the model wants to read a file or
   run a command, it writes the request as a short code block in its reply. The connector finds these blocks and
   turns them into tool calls that the Antigravity CLI runs on your computer. It then sends the results back to
