@@ -36,24 +36,27 @@ print("edge cases OK")
 
 # attachments: inline images in user turns and in tool results are queued for upload, newest MAX_FILES kept
 import base64
-img = {"inlineData": {"mimeType": "image/png", "data": base64.b64encode(b"PNGDATA").decode()}}
-body = {"contents": [{"role": "user", "parts": [{"text": "look"}, img]},
+def img(i):
+    return {"inlineData": {"mimeType": "image/png", "data": base64.b64encode(b"PNG%d" % i).decode()}}
+def label(i):
+    return "file-" + g.hashlib.sha1(b"PNG%d" % i).hexdigest()[:8] + ".png"
+body = {"contents": [{"role": "user", "parts": [{"text": "look"}, img(1)]},
                      {"role": "user", "parts": [{"functionResponse": {"name": "screenshot", "response": {"ok": 1},
-                                                                       "parts": [img]}}]}]}
+                                                                       "parts": [img(2), img(1)]}}]}]}
+prompt, files = g.build_prompt(body)  # img(1) twice: uploaded once, named by content so steps can't collide
+assert [f[0] for f in files] == [label(1), label(2)] and files[0][1] == b"PNG1", files
+assert f"[attached file {label(1)} (image/png)]" in prompt and f"[attached file {label(2)} (image/png)]" in prompt
+body["contents"] = [{"role": "user", "parts": [img(i)]} for i in range(16)]  # only the newest 10 are sent
 prompt, files = g.build_prompt(body)
-assert [f[0] for f in files] == ["file1.png", "file2.png"] and files[0][1] == b"PNGDATA", files
-assert "[attached file file1.png (image/png)]" in prompt and "[attached file file2.png (image/png)]" in prompt
-body["contents"] *= 8  # 16 images: only the newest 10 are sent, older ones are marked in the text
-prompt, files = g.build_prompt(body)
-assert len(files) == 10 and files[-1][0] == "file16.png" and "[older attachment file1.png" in prompt
-assert "[attached file file16.png" in prompt
+assert len(files) == 10 and files[-1][0] == label(15) and f"[older attachment {label(0)}" in prompt
+assert f"[attached file {label(15)}" in prompt
 print("attachments OK")
 
 # types the web app won't take: text-like inlined, image/audio/video converted (needs ffmpeg), others noted
 files = []
 assert "hello <svg" in g.attach({"mimeType": "image/svg+xml", "data": base64.b64encode(b"hello <svg").decode()}, files)
 assert "not attached" in g.attach({"mimeType": "application/zip", "data": ""}, files) and not files
-assert g.attach({"mimeType": "image/jpg", "data": ""}, files) == "[attached file file1.jpeg (image/jpeg)]"
+assert g.attach({"mimeType": "image/jpg", "data": ""}, files).endswith(".jpeg (image/jpeg)]")
 if g.ffmpeg():
     import struct, zlib
     def chunk(t, d): return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))

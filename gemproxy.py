@@ -386,8 +386,9 @@ def attach(d, files):
         mime, data = CONVERT[kind][0], out
     if mime not in UPLOADABLE:
         return f"[a {mime} file was not attached: Gemini Enterprise doesn't accept that type]"
-    name = f"file{len(files) + 1}{UPLOADABLE[mime]}"
-    files.append((name, data, mime))
+    name = f"file-{hashlib.sha1(data).hexdigest()[:8]}{UPLOADABLE[mime]}"  # unique across steps of a reused chat
+    if all(f[0] != name for f in files):  # same file twice: upload it once
+        files.append((name, data, mime))
     return f"[attached file {name} ({mime})]"
 
 
@@ -511,7 +512,7 @@ def build_delta(body, n):
 
 
 def reuse(body, model):
-    """Answer in a kept chat; returns (text, session, chars sent) or None to fall back to a fresh prompt."""
+    """Answer in a kept chat; returns (text, session, chars sent, files sent) or None to fall back to a fresh prompt."""
     e = claim_session(body, model)
     if not e:
         return None
@@ -527,7 +528,7 @@ def reuse(body, model):
         log(f"{model}: reply blocked in reused chat; retrying with the full prompt in a fresh chat")
         discard(e["session"])
         return None
-    return text, e["session"], len(delta)
+    return text, e["session"], len(delta), len(files)
 
 
 class Blocked(RuntimeError):
@@ -747,11 +748,11 @@ class H(BaseHTTPRequestHandler):
             prompt, files = build_prompt(body)
             (HERE / "last_prompt.txt").write_text(prompt, encoding="utf-8")  # debugging aid; overwritten each call
             t0 = time.time()
-            kept, sent = {}, None
+            kept, sent, sent_files = {}, None, 0
             try:
                 r = reuse(body, model)
                 if r:
-                    text, kept["session"], sent = r
+                    text, kept["session"], sent, sent_files = r
                 else:
                     text = complete(prompt, model, files=files, out=kept if load_config()["reuse_sessions"] else None)
                 if kept.get("session"):
@@ -779,7 +780,7 @@ class H(BaseHTTPRequestHandler):
         out = gemini_response(text, model, prompt)
         parts = out["candidates"][0]["content"]["parts"]
         log(f"{model}: {len(prompt):,} chars in" + (f" (reused chat, sent {sent:,})" if sent else "")
-            + (f" + {len(files)} files" if files and not sent else "") + f", {len(text):,} out, "
+            + (f" + {sent_files if sent else len(files)} files" if (sent_files if sent else files) else "") + f", {len(text):,} out, "
             f"{sum('functionCall' in p for p in parts)} tool calls, {time.time() - t0:.1f}s")
         if verb == "generateContent":
             return self.send_json(200, out)
