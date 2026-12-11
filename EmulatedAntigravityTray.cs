@@ -283,6 +283,10 @@ class TrayApp : ApplicationContext {
         });
     }
 
+    public void SetConfigRaw(string key, string json) {
+        ThreadPool.QueueUserWorkItem(delegate { RunPySync("set " + key + " " + json); });
+    }
+
     public void SetConfig(string key, bool on) {
         ThreadPool.QueueUserWorkItem(delegate { RunPySync("set " + key + " " + (on ? "true" : "false")); form_invoke(Refresh); });
     }
@@ -375,6 +379,8 @@ class StatusForm : Form {
     readonly Panel dot;
     readonly Button startStop;
     readonly CheckBox startup, browser, cleanup;
+    readonly TrackBar context;
+    readonly Label contextLabel;
     bool updating;
 
     static Button Btn(string text, EventHandler click) {
@@ -393,7 +399,7 @@ class StatusForm : Form {
         BackColor = Theme.Bg; ForeColor = Theme.Text;
         FormBorderStyle = FormBorderStyle.FixedSingle; MaximizeBox = false;
         StartPosition = FormStartPosition.Manual;
-        ClientSize = new Size(440, 572);
+        ClientSize = new Size(440, 604);
         var wa = Screen.PrimaryScreen.WorkingArea;
         Location = new Point(wa.Right - Width - 12, wa.Bottom - Height - 12);
         Font = new Font("Segoe UI", 9.5f);
@@ -429,11 +435,25 @@ class StatusForm : Form {
             Btn("Add to T3 Code", delegate { app.RunPy("setup-t3", true); }),
         });
         // collapsible "Debug settings" section under the buttons
-        var toggle = new Label { Text = "\u25B8  Debug settings", Location = new Point(22, 478), AutoSize = true,
+        var toggle = new Label { Text = "\u25B8  Debug settings", Location = new Point(22, 510), AutoSize = true,
                                  ForeColor = Theme.Gold, Cursor = Cursors.Hand, Font = new Font("Segoe UI", 9f) };
-        var section = new Panel { Location = new Point(16, 502), Size = new Size(412, 58), BackColor = Theme.Bg, Visible = false };
+        var section = new Panel { Location = new Point(16, 534), Size = new Size(412, 58), BackColor = Theme.Bg, Visible = false };
         startup = new CheckBox { Text = "Start with Windows", Location = new Point(22, 448), AutoSize = true, ForeColor = Theme.Text };
         startup.CheckedChanged += delegate { if (!updating) app.SetStartup(startup.Checked); };
+        // compaction: the context window the connector reports. Antigravity summarizes a chat as it nears it.
+        contextLabel = new Label { Location = new Point(22, 480), AutoSize = true, ForeColor = Theme.Text };
+        context = new TrackBar { Location = new Point(236, 474), Size = new Size(190, 30), AutoSize = false, Minimum = 1, Maximum = 10,
+                                 TickStyle = TickStyle.None, LargeChange = 1, BackColor = Theme.Bg };
+        var tip = "Antigravity compacts (summarizes) a chat as it nears this size.\n" +
+                  "Lower = smaller prompts and faster steps in long chats, but older detail is summarized.\n" +
+                  "1M is the most context. Applies to new chats.";
+        new ToolTip().SetToolTip(context, tip); new ToolTip().SetToolTip(contextLabel, tip);
+        var save = new System.Windows.Forms.Timer { Interval = 400 };  // save once the slider settles, not on every tick
+        save.Tick += delegate { save.Stop(); app.SetConfigRaw("context_tokens", (context.Value * 100000).ToString()); };
+        context.ValueChanged += delegate {
+            contextLabel.Text = "Compact chats near  " + (context.Value == 10 ? "1M" : context.Value * 100 + "k") + " tokens";
+            if (!updating) { save.Stop(); save.Start(); }
+        };
         browser = new CheckBox { Text = "Expose browser window", Location = new Point(10, 2), AutoSize = true, ForeColor = Theme.Text };
         new ToolTip().SetToolTip(browser, "Shows the Firefox window the connector uses to stay signed in.\n" +
             "Toggling it doesn't interrupt running requests. Leave it off for normal use.");
@@ -444,9 +464,9 @@ class StatusForm : Form {
         cleanup.CheckedChanged += delegate { if (!updating) app.SetConfig("delete_chats", cleanup.Checked); };
         section.Controls.AddRange(new Control[] { browser, cleanup });
         var foot = new Label { Text = "Unofficial student project. Not affiliated with Purdue University or Google.",
-                               Location = new Point(22, 510), AutoSize = true, ForeColor = Color.FromArgb(90, 90, 90), Font = new Font("Segoe UI", 8f) };
+                               Location = new Point(22, 542), AutoSize = true, ForeColor = Color.FromArgb(90, 90, 90), Font = new Font("Segoe UI", 8f) };
         // credits: the author's flower, "Made by Lucas" linking to lucasflowers.com
-        var credit = new Panel { Location = new Point(20, 534), Size = new Size(400, 26), BackColor = Theme.Bg };
+        var credit = new Panel { Location = new Point(20, 566), Size = new Size(400, 26), BackColor = Theme.Bg };
         var flowerPath = Path.Combine(app.Dir, @"assets\flower.png");
         if (File.Exists(flowerPath)) {
             var src = new Bitmap(new MemoryStream(File.ReadAllBytes(flowerPath)));
@@ -469,7 +489,7 @@ class StatusForm : Form {
             foot.Top += d; credit.Top += d; Top -= d; ClientSize = new Size(ClientSize.Width, ClientSize.Height + d);
         };
 
-        Controls.AddRange(new Control[] { logo, title, sub, rule, dot, status, details, flow, startup, toggle, section, foot, credit });
+        Controls.AddRange(new Control[] { logo, title, sub, rule, dot, status, details, flow, startup, contextLabel, context, toggle, section, foot, credit });
         FormClosing += (s, e) => { if (e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); } };
         HandleCreated += delegate {  // dark title bar (Windows 10 2004+ / 11)
             int on = 1;
@@ -499,6 +519,11 @@ class StatusForm : Form {
         startup.Checked = app.StartupEnabled();
         browser.Checked = app.ShowBrowser;
         cleanup.Checked = app.ConfigValue("delete_chats") != "false";
+        int tokens;
+        if (!context.Focused) {  // don't fight the user's drag
+            context.Value = Math.Max(1, Math.Min(10, (int.TryParse(app.ConfigValue("context_tokens"), out tokens) ? tokens : 1000000) / 100000));
+            contextLabel.Text = "Compact chats near  " + (context.Value == 10 ? "1M" : context.Value * 100 + "k") + " tokens";
+        }
         updating = false;
     }
 }

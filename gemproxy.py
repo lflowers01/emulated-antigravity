@@ -27,6 +27,7 @@ DEFAULTS = {
     "project": "399990213106",  # Purdue's Google Cloud project number; file uploads go to it
     "show_browser": False,  # debug: run the connector's Firefox visibly (tray checkbox)
     "delete_chats": True,  # delete each agent step's temporary web chat afterwards (tray checkbox)
+    "context_tokens": 1000000,  # window reported to Antigravity; it compacts (summarizes) as a chat nears it (tray slider)
 }
 
 
@@ -518,14 +519,14 @@ class H(BaseHTTPRequestHandler):
         if path in ("", "/health"):
             return self.send_json(200, {**STATE, "uptime": int(time.time() - STATE["started"]), "port": PORT,
                                         "app_url": APP_URL, "dir": str(HERE)})
+        info = lambda k: {"name": f"models/{k}", "displayName": MODELS[k], "baseModelId": k,
+                          "inputTokenLimit": int(load_config()["context_tokens"]), "outputTokenLimit": 65536,
+                          "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]}
         if path.endswith("/models"):
-            return self.send_json(200, {"models": [
-                {"name": f"models/{k}", "displayName": v, "baseModelId": k, "inputTokenLimit": 1000000,
-                 "outputTokenLimit": 65536, "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]}
-                for k, v in MODELS.items()]})
+            return self.send_json(200, {"models": [info(k) for k in MODELS]})
         m = re.search(r"/models/([^/:]+)$", path)
         if m and m.group(1) in MODELS:
-            return self.send_json(200, {"name": f"models/{m.group(1)}", "displayName": MODELS[m.group(1)]})
+            return self.send_json(200, info(m.group(1)))
         self.send_json(404, {"error": {"code": 404, "message": f"not found: {path}", "status": "NOT_FOUND"}})
 
     def do_POST(self):
