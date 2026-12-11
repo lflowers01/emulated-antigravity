@@ -12,7 +12,7 @@ as ```call code blocks, because the web backend has no function calling.
   python gemproxy.py setup-t3         # add "Emulated Antigravity" to T3 Code
   python gemproxy.py shim <agy> ...   # internal: ACP model-list translator used by the launcher
 """
-import codecs, json, os, re, shutil, sys, threading, time, queue, urllib.request, urllib.error
+import base64, codecs, mimetypes, json, os, re, shutil, sys, threading, time, queue, urllib.request, urllib.error
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -24,8 +24,9 @@ DEFAULTS = {
     "port": 48765,
     "cid": "3d214ebb-d244-423a-a021-61b49b8b5f09",  # Purdue's Gemini Enterprise app
     "app_url": None,  # set by `login` (includes the /u/N account slot you signed in with)
-    "show_browser": False,
-    "delete_chats": True,  # delete each agent step's temporary web chat afterwards (tray checkbox)  # debug: run the connector's Firefox visibly (tray checkbox)
+    "project": "399990213106",  # Purdue's Google Cloud project number; file uploads go to it
+    "show_browser": False,  # debug: run the connector's Firefox visibly (tray checkbox)
+    "delete_chats": True,  # delete each agent step's temporary web chat afterwards (tray checkbox)
 }
 
 
@@ -44,6 +45,8 @@ def save_config(**kw):
 
 CFG = load_config()
 PORT, CID = CFG["port"], CFG["cid"]
+UPLOAD = f"https://us-discoveryengine.clients6.google.com/upload/v1alpha/projects/{CFG['project']}/locations/us/"
+MAX_FILES = 10  # ponytail: newest 10 attachments per step; every step is a new web chat, so all are re-uploaded
 APP_URL = CFG["app_url"] or f"https://vertexaisearch.cloud.google.com/us/home/cid/{CID}?hl=en_US"
 APP_HOST = "https://vertexaisearch.cloud.google.com/"
 API = "https://us-discoveryengine.clients6.google.com/v1alpha/locations/us"
@@ -211,12 +214,34 @@ def list_sessions():
     return r.get("listSessionsResponse", {}).get("sessions", [])
 
 
-def assist(prompt, model=None):
-    """Send one prompt in a fresh session; yield text deltas. The session is deleted afterwards."""
+def upload(session, name, data, mime):
+    """Attach a file to a web session the way the web app does (resumable upload); returns its fileId."""
+    headers, key = AUTH.get()
+    base = {**headers, "origin": "https://vertexaisearch.cloud.google.com", "referer": APP_HOST,
+            "content-type": "application/x-www-form-urlencoded;charset=utf-8"}
+    start = urllib.request.Request(f"{UPLOAD}{session}:uploadFile?key={key}", b"", {
+        **base, "x-goog-upload-protocol": "resumable", "x-goog-upload-command": "start",
+        "x-goog-upload-file-name": name, "x-goog-upload-header-content-length": str(len(data)),
+        "x-goog-upload-header-content-type": mime}, method="POST")
+    url = urllib.request.urlopen(start, timeout=120).headers["x-goog-upload-url"]
+    put = urllib.request.Request(url, data, {**base, "x-goog-upload-command": "upload, finalize",
+                                             "x-goog-upload-offset": "0"}, method="POST")
+    return json.loads(urllib.request.urlopen(put, timeout=600).read())["fileId"]
+
+
+def assist(prompt, model=None, files=()):
+    """Send one prompt (plus (name, bytes, mime) files) in a fresh session; yield text deltas.
+    The session is deleted afterwards."""
     sess = call("widgetCreateSession", {"configId": CID, "additionalParams": {"token": "-"},
                                         "createSessionRequest": {"session": {"name": "-", "displayName": ""}}})
-    req = {"session": sess["session"]["name"], "query": {"parts": [{"text": prompt}]},
-           "filter": "", "fileIds": [], "answerGenerationMode": "NORMAL", "agentsSpec": {},
+    name = sess["session"]["name"]
+    ids = []
+    if files:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(4) as ex:
+            ids = list(ex.map(lambda f: upload(name, *f), files))
+    req = {"session": name, "query": {"parts": [{"text": prompt}]},
+           "filter": "", "fileIds": ids, "answerGenerationMode": "NORMAL", "agentsSpec": {},
            "toolsSpec": {}, "languageCode": "en-US", "assistSkippingMode": "REQUEST_ASSIST"}
     model = model and web_model(model)
     if model:
@@ -235,6 +260,9 @@ def assist(prompt, model=None):
     finally:  # every agent step is a throwaway web chat; don't litter the user's Recent list
         if load_config()["delete_chats"]:  # read per call so the tray toggle applies immediately
             threading.Thread(target=delete_session, args=(req["session"],), daemon=True).start()  # off the reply path
+
+
+SECTION = re.compile(r"\[\[section:[^\]]*\]\]")  # headings the web app's file agent adds when files are attached
 
 
 def delete_session(name):
@@ -281,7 +309,15 @@ AVAILABLE TOOLS
 """
 
 
-def part_text(p):
+def attach(d, files):
+    """Queue an inlineData attachment for upload; the transcript names it where it appeared."""
+    mime = d.get("mimeType") or "application/octet-stream"
+    name = f"file{len(files) + 1}{mimetypes.guess_extension(mime) or '.bin'}"
+    files.append((name, base64.b64decode(d.get("data", "")), mime))
+    return f"[attached file {name} ({mime})]"
+
+
+def part_text(p, files):
     if "text" in p and not p.get("thought"):
         return p["text"]
     if "functionCall" in p:
@@ -289,18 +325,23 @@ def part_text(p):
         return f'```call {fc["name"]}\n{json.dumps(fc.get("args", {}))}\n```'
     if "functionResponse" in p:
         fr = p["functionResponse"]
-        return f'```result {fr["name"]}\n{json.dumps(fr.get("response", {}))[:500000]}\n```'
-    if "inlineData" in p or "fileData" in p:
-        return "[attachment omitted: this backend is text-only]"
+        extra = "".join("\n" + attach(x["inlineData"], files) for x in fr.get("parts", []) if "inlineData" in x)
+        return f'```result {fr["name"]}\n{json.dumps(fr.get("response", {}))[:500000]}\n```{extra}'
+    if "inlineData" in p:
+        return attach(p["inlineData"], files)
+    if "fileData" in p:
+        return f"[file {p['fileData'].get('fileUri', '')} omitted: only inline files can be attached]"
     return ""
 
 
 def build_prompt(body):
+    """Returns (prompt, files): the transcript as text, and the newest MAX_FILES attachments to upload."""
+    files = []
     decls = [d for t in body.get("tools", []) for d in t.get("functionDeclarations", [])]
     out = [HEADER]
     sys_parts = (body.get("systemInstruction") or {}).get("parts", [])
     if sys_parts:
-        out.append("AGENT INSTRUCTIONS\n" + "\n".join(part_text(p) for p in sys_parts))
+        out.append("AGENT INSTRUCTIONS\n" + "\n".join(part_text(p, files) for p in sys_parts))
     if decls:
         out.append(TOOL_RULES + "\n".join(
             f"- {d['name']}: {d.get('description', '')}\n  parameters: "
@@ -309,13 +350,15 @@ def build_prompt(body):
     out.append("TRANSCRIPT")
     for c in body.get("contents", []):
         role = "ASSISTANT" if c.get("role") == "model" else "USER"
-        txt = "\n".join(part_text(p) for p in c.get("parts", []))
+        txt = "\n".join(part_text(p, files) for p in c.get("parts", []))
         out.append(f"[{role}] {txt}")
     out.append("[ASSISTANT] ")
     prompt = "\n\n".join(out)
     for rx, rep in SANITIZE:
         prompt = rx.sub(rep, prompt)
-    return prompt
+    for name, _, mime in files[:-MAX_FILES]:
+        prompt = prompt.replace(f"[attached file {name} ({mime})]", f"[older attachment {name} ({mime}) not re-sent]")
+    return prompt, files[-MAX_FILES:]
 
 
 FALLBACK = "gemini-4-carbon"  # passed 3/3 on the prompt that Neon got blocked on
@@ -332,12 +375,12 @@ def save_blocked(prompt, model, keep=20):
     return f
 
 
-def complete(prompt, model, tries=3):
+def complete(prompt, model, tries=3, files=()):
     """assist() with retry: the org policy block is stochastic, so a re-roll usually passes.
     If the chosen model keeps getting blocked, answer with FALLBACK and say so in the reply."""
     for i in range(tries):
         try:
-            text = "".join(assist(prompt, model))
+            text = SECTION.sub("", "".join(assist(prompt, model, files)))
         except (OSError, http.client.HTTPException) as e:  # resets/timeouts are transient; HTTP errors aren't OSError here
             log(f"{model}: network error, retrying ({i + 1}/{tries}): {e}")
             time.sleep(2)
@@ -348,7 +391,7 @@ def complete(prompt, model, tries=3):
         saved = saved if i else save_blocked(prompt, model)
         log(f"{model}: reply blocked by org policy (try {i + 1}/{tries}); prompt saved to {saved}")
     if web_model(model or "") != FALLBACK:
-        text = "".join(assist(prompt, FALLBACK))
+        text = SECTION.sub("", "".join(assist(prompt, FALLBACK, files)))
         if BLOCKED not in text:
             log(f"answered with fallback {FALLBACK}")
             return f"(Your organization's security policy blocked {model}'s reply {tries}x; this step used {FALLBACK}.)\n\n{text}"
@@ -511,10 +554,10 @@ class H(BaseHTTPRequestHandler):
             return self.send_json(400, {"error": {"code": 400, "message": f"unsupported {verb}", "status": "INVALID_ARGUMENT"}})
         STATE.update(requests=STATE["requests"] + 1, last_request=time.time(), last_model=model, busy=STATE["busy"] + 1)
         try:
-            prompt = build_prompt(body)
+            prompt, files = build_prompt(body)
             (HERE / "last_prompt.txt").write_text(prompt, encoding="utf-8")  # debugging aid; overwritten each call
             t0 = time.time()
-            text = complete(prompt, model)
+            text = complete(prompt, model, files=files)
             (HERE / "last_reply.txt").write_text(text, encoding="utf-8")
         except Exception as e:
             STATE.update(errors=STATE["errors"] + 1, last_error=f"{time.strftime('%H:%M:%S')} {e}"[:300])
@@ -524,7 +567,7 @@ class H(BaseHTTPRequestHandler):
             STATE["busy"] -= 1
         out = gemini_response(text, model, prompt)
         parts = out["candidates"][0]["content"]["parts"]
-        log(f"{model}: {len(prompt):,} chars in, {len(text):,} out, "
+        log(f"{model}: {len(prompt):,} chars in" + (f" + {len(files)} files" if files else "") + f", {len(text):,} out, "
             f"{sum('functionCall' in p for p in parts)} tool calls, {time.time() - t0:.1f}s")
         if verb == "generateContent":
             return self.send_json(200, out)

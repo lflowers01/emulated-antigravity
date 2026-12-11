@@ -133,7 +133,9 @@ Everything runs on your computer. Your sign-in never leaves your PC except to ta
   Gemini 4 Carbon and says so in the reply.
 - **`/agents` is empty in the terminal.** It lists Google's cloud agents, and those need a Google sign-in rather
   than API mode. Subagents still work.
-- **Text only:** images and attachments aren't sent, and the effort setting has no effect.
+- **Files:** images, video, PDFs and other files Antigravity attaches (screenshots, `read_file` on media) are
+  uploaded to the web chat the same way the web app's attach button does. Each step sends the newest 10;
+  older ones are noted in the transcript but not re-sent. The effort setting has no effect.
 - **Your account, your responsibility:** this automates your own web session. Use it the way you'd use the
   website, and follow Purdue's acceptable use policies.
 - **Privacy:** everything runs on your PC. Your session is stored in the install folder's `profile\`. Never share that folder.

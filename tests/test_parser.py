@@ -33,3 +33,18 @@ pairs = [("gemini-3.7-flash", "gemini-3.5-flash")]
 o = g._rename({"modelId": "gemini-3.7-flash-low", "text": "I read gemini-3.7-flash in README"}, pairs)
 assert o == {"modelId": "gemini-3.5-flash-low", "text": "I read gemini-3.7-flash in README"}, o
 print("edge cases OK")
+
+# attachments: inline images in user turns and in tool results are queued for upload, newest MAX_FILES kept
+import base64
+img = {"inlineData": {"mimeType": "image/png", "data": base64.b64encode(b"PNGDATA").decode()}}
+body = {"contents": [{"role": "user", "parts": [{"text": "look"}, img]},
+                     {"role": "user", "parts": [{"functionResponse": {"name": "screenshot", "response": {"ok": 1},
+                                                                       "parts": [img]}}]}]}
+prompt, files = g.build_prompt(body)
+assert [f[0] for f in files] == ["file1.png", "file2.png"] and files[0][1] == b"PNGDATA", files
+assert "[attached file file1.png (image/png)]" in prompt and "[attached file file2.png (image/png)]" in prompt
+body["contents"] *= 8  # 16 images: only the newest 10 are sent, older ones are marked in the text
+prompt, files = g.build_prompt(body)
+assert len(files) == 10 and files[-1][0] == "file16.png" and "[older attachment file1.png" in prompt
+assert "[attached file file16.png" in prompt
+print("attachments OK")
