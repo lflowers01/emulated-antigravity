@@ -675,6 +675,51 @@ GAVE_UP = ("Gemini Enterprise's content filter blocked this step every time, eve
            "page or command, or rephrase the request.")
 
 
+# Gemini Enterprise rejects prompts over its size limit ("exceeded the size limit"): ~380k chars of code-heavy
+# transcript (measured; 353k passed, 394k failed). Real Antigravity has a far larger window, so a "read all the files"
+# step (117 read_file calls, 1.2M chars) failed every step after it (live). The limit is learned on the first failure.
+TOO_BIG = "exceeded the size limit"
+SIZE_LIMIT = [10 ** 9]
+SAFE_SIZE = 340_000  # passed on that same transcript; only used once the limit has actually been hit
+CUT = ("\n[cut by the connector: {n:,} more characters omitted to fit Gemini Enterprise's prompt size limit. "
+       "Read a smaller part (a line range) if you need the rest.]")
+
+
+def shrink(body, limit):
+    """A copy of body whose prompt fits in `limit` chars: the biggest tool outputs are cut first, all to one cap."""
+    for _ in range(6):
+        over = len(build_prompt(body)[0]) - limit
+        if over <= 0:
+            return body
+        found = [(ci, pi) for ci, c in enumerate(body.get("contents") or []) for pi, p in enumerate(c.get("parts", []))
+                 if "functionResponse" in p]
+        lens = [len(json.dumps(body["contents"][ci]["parts"][pi]["functionResponse"].get("response", {})))
+                for ci, pi in found]
+        if not found:
+            return body
+        left, cap = max(0, sum(lens) - over - 250 * len(found)), None
+        for i, n in enumerate(sorted(lens)):  # even cap: small outputs stay whole
+            share = left / (len(lens) - i)
+            if n > share:
+                cap = int(share)
+                break
+            left -= n
+        if cap is None:
+            return body
+        contents = [{**c, "parts": list(c.get("parts", []))} for c in body["contents"]]
+        for (ci, pi), n in zip(found, lens):
+            fr = contents[ci]["parts"][pi]["functionResponse"]
+            resp = dict(fr.get("response") or {})
+            key = max((k for k, v in resp.items() if isinstance(v, str)), key=lambda k: len(resp[k]), default=None)
+            if n <= cap or key is None:
+                continue
+            keep = max(0, len(resp[key]) - (n - cap) // 2)  # escaping roughly doubles code in JSON; recheck below
+            resp[key] = resp[key][:keep] + CUT.format(n=len(resp[key]) - keep)
+            contents[ci]["parts"][pi] = {**contents[ci]["parts"][pi], "functionResponse": {**fr, "response": resp}}
+        body = {**body, "contents": contents}
+    return body
+
+
 def without_last_results(body):
     """The newest tool results are the likeliest trigger for a block (they're what changed since the last step
     that passed). Returns a copy of body with them replaced by a note, or None if the last turn has none."""
@@ -786,6 +831,16 @@ BOOKKEEPING = {"update_steps", "manage_task", "send_message"}  # calls that don'
 
 
 CALL_BLOCK = re.compile(r"```call \w+\n.*?\n```", re.S)
+# "read all the project files" got 3 docs read, then a summary (live). Real Antigravity lists the project and reads on.
+READ_ALL = re.compile(r"\b(?:read|review|go through|look (?:at|through)|scan|study)\b.{0,30}?\b(?:all|every|entire|whole)\b"
+                      r".{0,30}?\b(?:files?|project|repo|repository|codebase|code\s?base)\b", re.I | re.S)
+LISTING = re.compile(r"\b(?:git ls-files|dir\b|ls\b|Get-ChildItem|gci\b|find\b|tree\b|rg --files)", re.I)
+UNFINISHED_NOTE = ("(Note from the connector: the assistant's draft reply ended its turn, but its own checklist "
+                   "(update_steps) still has unfinished steps: {steps}. Keep working through them with tool calls now. "
+                   "If the next step needs the user's answer, ask the user instead.)\n\n")
+READ_ALL_NOTE = ("(Note from the connector: the user asked for all the project files to be read, but the draft reply "
+                 "stopped after reading {n} file(s). {listed}Then read the remaining source and documentation files "
+                 "with read_file, several per message, before summarizing. Skip generated, binary and data files.)\n\n")
 
 
 def trim_restatement(text, body):
@@ -814,7 +869,7 @@ def trim_restatement(text, body):
                 break
             streak += 1
     if streak >= 3:
-        return ""  # it keeps ticking its checklist after answering: end the turn
+        return "Done."  # it keeps ticking its checklist after answering: end the turn (agy rejects an empty reply)
     if not CALL_BLOCK.sub("", text).strip():
         return text
     return "\n\n".join(CALL_BLOCK.findall(text))  # ponytail: drops any genuinely new prose there too; rare and short
@@ -837,9 +892,46 @@ def redo_note(text, body):
         # tool calls). Once tools have run, "yes, I read it" can be true (it was, live), so it isn't second-guessed.
         return CLAIM_NOTE
     prose = THOUGHT.sub("", CALL_BLOCK.sub("", text)).strip()
-    if INTENT.search(prose) and not prose.endswith("?"):  # a question means it's waiting for the user
+    if prose.endswith("?"):
+        return None  # a question means it's waiting for the user
+    if INTENT.search(prose):
         return INTENT_NOTE  # announced its next step but didn't take it
+    turn = this_turn(body)
+    if READ_ALL.search(turn["request"]):
+        listed = [r for c, r in turn["calls"] if c["name"] == "run_command" and LISTING.search(str(c["args"]))]
+        reads = {str(c["args"].get("Path", c["args"])) for c, _ in turn["calls"] if c["name"] == "read_file"}
+        out = [str(r.get("output", r)) if isinstance(r, dict) else str(r) for r in listed]
+        files = max((len([l for l in o.splitlines() if l.strip()]) for o in out), default=0)
+        if len(reads) < (min(10, files - 1) if listed else 10):
+            return READ_ALL_NOTE.format(n=len(reads), listed="" if listed else
+                                        "List the project's files first (run_command `git ls-files`). ")
+    steps = [s.get("title", "?") for s in turn["steps"] if s.get("status") in ("pending", "in_progress")]
+    if steps and "```call update_steps" not in text:  # ponytail: a checklist call in the reply means it's re-planning
+        return UNFINISHED_NOTE.format(steps="; ".join(steps))
     return None
+
+
+def this_turn(body):
+    """The user's newest real message, this turn's tool calls with their results, and the newest checklist."""
+    request, calls, steps, results = "", [], [], {}
+    contents = body.get("contents") or []
+    for c in contents:
+        for p in c.get("parts", []):
+            if "functionCall" in p and p["functionCall"].get("name") == "update_steps":
+                steps = (p["functionCall"].get("args") or {}).get("steps") or []
+    for c in reversed(contents):
+        parts = c.get("parts", [])
+        if speaker(c) == "USER" and not any("functionResponse" in p for p in parts):
+            request = "".join(p.get("text", "") for p in parts)
+            break
+        for p in parts:
+            if "functionResponse" in p:
+                results.setdefault(p["functionResponse"].get("name"), []).append(p["functionResponse"].get("response"))
+            if "functionCall" in p:  # pair each call with the newest unclaimed result of the same tool
+                f = p["functionCall"]
+                calls.append(({"name": f.get("name"), "args": f.get("args") or {}},
+                              (results.get(f.get("name")) or [None]).pop() if results.get(f.get("name")) else None))
+    return {"request": request, "calls": calls, "steps": steps}
 
 
 def last_model_text(body):
@@ -949,15 +1041,34 @@ class H(BaseHTTPRequestHandler):
         STATE.update(requests=STATE["requests"] + 1, last_request=time.time(), last_model=model, busy=STATE["busy"] + 1)
         try:
             prompt, files = build_prompt(body)
+            fits = len(prompt) <= SIZE_LIMIT[0]
+            if not fits:
+                body = shrink(body, SIZE_LIMIT[0])
+                log(f"{model}: {len(prompt):,} chars is over Gemini Enterprise's size limit; cut the largest tool outputs")
+                prompt, files = build_prompt(body)
             (HERE / "last_prompt.txt").write_text(prompt, encoding="utf-8")  # debugging aid; overwritten each call
             t0 = time.time()
             kept, sent, sent_files = {}, None, 0
             try:
-                r = reuse(body, model)
+                r = reuse(body, model) if fits else None  # a cut body never matches the kept chat
                 if r:
                     text, kept["session"], sent, sent_files, kept["file_ids"] = r
                 else:
-                    text = complete(prompt, model, files=files, out=kept if load_config()["reuse_sessions"] else None)
+                    for attempt in range(4):
+                        try:
+                            text = complete(prompt, model, files=files,
+                                            out=kept if load_config()["reuse_sessions"] and fits else None)
+                            break
+                        except RuntimeError as e:
+                            if TOO_BIG not in str(e) or attempt == 3:
+                                raise
+                            SIZE_LIMIT[0] = min(SIZE_LIMIT[0], SAFE_SIZE, int(len(prompt) * 0.7))
+                            fits = False
+                            body = shrink(body, SIZE_LIMIT[0])
+                            log(f"{model}: over Gemini Enterprise's size limit at {len(prompt):,} chars; "
+                                f"cut the largest tool outputs to fit {SIZE_LIMIT[0]:,}")
+                            prompt, files = build_prompt(body)
+                            (HERE / "last_prompt.txt").write_text(prompt, encoding="utf-8")
                 if kept.get("session"):
                     remember(body, model, kept["session"], kept.get("file_ids", []))
             except Blocked:  # never end the user's session on a block: withhold the newest output, else explain
@@ -981,7 +1092,10 @@ class H(BaseHTTPRequestHandler):
             note = redo_note(text, body)
             if note is not None:  # copied its last answer, claimed actions without a tool call, or the web app failed
                 why = {REPEAT_NOTE: "repeated the previous one", CLAIM_NOTE: "claimed actions without a tool call",
-                       INTENT_NOTE: "announced a step without a tool call"}.get(note, "was the web app's error")
+                       INTENT_NOTE: "announced a step without a tool call"}.get(note) or (
+                    "stopped before reading all the files" if note.startswith(READ_ALL_NOTE[:60]) else
+                    "ended with checklist steps unfinished" if note.startswith(UNFINISHED_NOTE[:60]) else
+                    "was the web app's error")
                 log(f"{model}: reply {why}; asking again in a fresh chat")
                 if kept.get("session"):
                     with SESS_LOCK:

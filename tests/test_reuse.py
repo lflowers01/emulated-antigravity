@@ -154,7 +154,8 @@ assert any("headless desktop app" in p.get("text", "") for p in parts), parts
 tick = {"role": "model", "parts": [{"functionCall": {"name": "update_steps", "args": {"steps": []}}}]}
 replies[:] = [UPD]
 parts = post({"contents": [ask, said, ok_as_model, tick, ok_as_model, tick, ok_as_model]})["candidates"][0]["content"]["parts"]
-assert not any("functionCall" in p for p in parts) and not "".join(p.get("text", "") for p in parts).strip(), parts
+# (never an empty reply: agy rejects it with "model output must contain either output text or tool calls", seen live)
+assert not any("functionCall" in p for p in parts) and "".join(p.get("text", "") for p in parts).strip(), parts
 # e) the web app's canned failure is asked again instead of being shown
 replies[:] = ["I couldn't complete this request. If it needs a file, please attach it in the chat.", "Here is the plan."]
 n = len(sent)
@@ -196,4 +197,77 @@ tick_res = {"role": "user", "parts": [{"functionResponse": {"name": "update_step
 replies[:] = ["I've read CLAUDE.md and README.md.", "```call read_file\n{\"Path\": \"C:/x/CLAUDE.md\"}\n```"]
 parts = post({"contents": [ask, tick, tick_res, done, q]})["candidates"][0]["content"]["parts"]
 assert parts[0]["functionCall"]["name"] == "read_file", parts
+# 12. "read all the project files" (live): it read 3 docs, then summarized. Asked again until it lists and reads on.
+everything = {"role": "user", "parts": [{"text": "read all the project files"}]}
+def rd(path):
+    return [{"role": "model", "parts": [{"functionCall": {"name": "read_file", "args": {"Path": path}}}]},
+            {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": "x"}}}]}]
+def ls(n):
+    return [{"role": "model", "parts": [{"functionCall": {"name": "run_command", "args": {"CommandLine": "git ls-files"}}}]},
+            {"role": "user", "parts": [{"functionResponse": {"name": "run_command",
+                                                             "response": {"output": "\n".join(f"f{i}.py" for i in range(n))}}}]}]
+three = rd("C:/x/README.md") + rd("C:/x/AGENTS.md") + rd("C:/x/CLAUDE.md")
+listing = "```call run_command\n{\"CommandLine\": \"git ls-files\"}\n```"
+replies[:] = ["I've completed reading README.md, AGENTS.md and CLAUDE.md. Here is a summary.", listing]
+parts = post({"contents": [everything] + three})["candidates"][0]["content"]["parts"]
+assert parts[0]["functionCall"]["name"] == "run_command" and "git ls-files" in sent[-1][1], parts
+# listed 40 files but read only 3: asked again (no listing hint this time)
+replies[:] = ["Done reading. Summary: ...", "```call read_file\n{\"Path\": \"C:/x/f4.py\"}\n```"]
+parts = post({"contents": [everything] + ls(40) + three})["candidates"][0]["content"]["parts"]
+assert parts[0]["functionCall"]["name"] == "read_file" and "stopped after reading 3 file(s)" in sent[-1][1], parts
+assert "git ls-files" not in sent[-1][1].split("stopped after reading")[1][:200]
+# enough read, or a tiny project fully read, or a question back: the summary goes through
+for contents in ([everything] + ls(40) + sum((rd(f"C:/x/f{i}.py") for i in range(10)), []),
+                 [everything] + ls(3) + rd("C:/x/f0.py") + rd("C:/x/f1.py")):
+    replies[:] = ["Summary of the project: ..."]
+    n = len(sent)
+    assert post({"contents": contents})["candidates"][0]["content"]["parts"][0]["text"].startswith("Summary") and len(sent) == n + 1
+replies[:] = ["I read 3 files. Do you want me to include the tests too?"]
+n = len(sent)
+post({"contents": [everything] + three})
+assert len(sent) == n + 1
+# 13. It stopped with steps of its own checklist still open (user: "shouldn't it continue through the tasks it made for
+#     itself"): asked again to keep going. A question back to the user is fine (the step may need their answer).
+plan = {"role": "model", "parts": [{"functionCall": {"name": "update_steps", "args": {"steps": [
+    {"title": "Read the code", "status": "done"}, {"title": "Write the tests", "status": "in_progress"},
+    {"title": "Run the tests", "status": "pending"}]}}}]}
+work = {"role": "user", "parts": [{"text": "add tests for the parser"}]}
+replies[:] = ["I've written the first test file.", "```call run_command\n{\"CommandLine\": \"pytest\"}\n```"]
+parts = post({"contents": [work, plan, tick_res]})["candidates"][0]["content"]["parts"]
+assert parts[0]["functionCall"]["name"] == "run_command", parts
+assert "Write the tests; Run the tests" in sent[-1][1], sent[-1][1][-600:]
+for fine_reply in ("Tests are written. Should I also cover the error paths?",
+                   "All done.\n```call update_steps\n{\"steps\": [{\"title\": \"Run the tests\", \"status\": \"done\"}]}\n```"):
+    replies[:] = [fine_reply]
+    n = len(sent)
+    post({"contents": [work, plan, tick_res]})
+    assert len(sent) == n + 1, fine_reply
+done_plan = {"role": "model", "parts": [{"functionCall": {"name": "update_steps", "args": {"steps": [
+    {"title": "Read the code", "status": "done"}, {"title": "Run the tests", "status": "skipped"}]}}}]}
+replies[:] = ["All finished."]
+n = len(sent)
+post({"contents": [work, done_plan, tick_res]})
+assert len(sent) == n + 1
+# 14. Read 117 files in one step (live): 1.2M chars, over Gemini Enterprise's size limit, so every later step failed
+#     with "exceeded the size limit". Now the biggest tool outputs are cut to fit, and the limit is remembered.
+big = [everything] + sum(([{"role": "model", "parts": [{"functionCall": {"name": "read_file", "args": {"Path": f"C:/x/{i}.py"}}}]},
+                           {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {
+                               "output": f'def f{i}():\n    return "{i}"\n' * 1200}}}]}] for i in range(60)), [])
+big += [{"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": "tiny file"}}}]}]
+real_assist, seen = g.assist, []
+def sized_assist(prompt, *a, **k):
+    seen.append(len(prompt))
+    if len(prompt) > 300_000:
+        raise RuntimeError('widgetStreamAssist 400: "Your request couldn\u2019t be completed because it exceeded the size limit."')
+    return real_assist(prompt, *a, **k)
+g.assist = sized_assist
+replies[:] = ["Summary of all 60 files."]
+txt = post({"contents": big})["candidates"][0]["content"]["parts"][0]["text"]
+assert txt == "Summary of all 60 files." and seen[0] > 1_000_000 and seen[-1] <= 300_000, seen
+assert "cut by the connector" in sent[-1][1] and "tiny file" in sent[-1][1] and "C:/x/59.py" in sent[-1][1]
+n = len(seen)  # the next step fits on the first try: the limit was learned
+replies[:] = ["Next."]
+post({"contents": big + [{"role": "model", "parts": [{"text": "Summary."}]}, {"role": "user", "parts": [{"text": "thanks"}]}]})
+assert len(seen) == n + 1 and seen[-1] <= 300_000, seen[n:]
+g.assist, g.SIZE_LIMIT[0] = real_assist, 10 ** 9
 print("reuse OK")
