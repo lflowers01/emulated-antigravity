@@ -858,6 +858,9 @@ READ_ALL_NOTE = ("(Note from the connector: the user asked for all the project f
                  "with read_file, several per message, before summarizing. Skip generated, binary and data files.)\n\n")
 
 
+END_TURN = "\u200b"  # zero-width space: ends the turn without a visible message
+
+
 def trim_restatement(text, body):
     """After a checklist-only tool result (update_steps "OK"), drop new prose when this turn already answered.
     In a reused web chat that tiny result arrives as a fresh message and Carbon wrote its whole answer again,
@@ -884,11 +887,9 @@ def trim_restatement(text, body):
             if res - BOOKKEEPING:
                 break
             streak += 1
-    if streak >= 3:
-        return "Done."  # it keeps ticking its checklist after answering: end the turn (agy rejects an empty reply)
-    if not CALL_BLOCK.sub("", text).strip():
-        return text
-    return "\n\n".join(CALL_BLOCK.findall(text))  # ponytail: drops any genuinely new prose there too; rare and short
+    if streak >= 3 or CALL_BLOCK.sub("", text).strip():  # restating its answer, or ticking its checklist in a loop:
+        return END_TURN  # end the turn now. ("Done." showed up as a reply; agy rejects an empty one)
+    return text
 
 
 def redo_note(text, body):
@@ -1065,6 +1066,7 @@ class H(BaseHTTPRequestHandler):
                 log(f"{model}: {len(prompt):,} chars is over Gemini Enterprise's size limit; cut the largest tool outputs")
                 prompt, files = build_prompt(body)
             (HERE / "last_prompt.txt").write_text(prompt, encoding="utf-8")  # debugging aid; overwritten each call
+            (HERE / "last_body.json").write_text(json.dumps(body), encoding="utf-8")
             t0 = time.time()
             kept, sent, sent_files = {}, None, 0
             try:

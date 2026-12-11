@@ -139,8 +139,7 @@ restated = ("I am connected to this conversation by a full context handoff. To a
             "footage-editing backend first. Which is the immediate priority?\n" + UPD)
 replies[:] = [restated]
 parts = post({"contents": [ask, said, ok_as_model]})["candidates"][0]["content"]["parts"]
-assert [p["functionCall"]["name"] for p in parts if "functionCall" in p] == ["update_steps"], parts
-assert not any(len(p.get("text", "")) > 20 for p in parts), parts
+assert parts == [{"text": g.END_TURN}], parts  # the turn ends at once, invisibly (no "Done.")
 # c) ...but kept when the result is real work (read_file), or nothing substantial was said yet this turn
 replies[:] = [restated]
 rf = {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": "x"}}}]}
@@ -296,7 +295,7 @@ asked = {"role": "model", "parts": [{"text": "So what should creators get from i
 replies[:] = [UPD]
 n = len(sent)
 parts = post({"contents": [ask, asked, ok_as_model, tick, ok_as_model, tick, ok_as_model]})["candidates"][0]["content"]["parts"]
-assert len(sent) == n + 1 and parts == [{"text": "Done."}], parts
+assert len(sent) == n + 1 and parts == [{"text": g.END_TURN}], parts
 # 19. Live: it wrote a long message, asked via ask_question, the user answered "1", it ticked its checklist, then its
 #     real reply to the answer was dropped as a "restatement" and the user got "Done.". A tool result is new input.
 long_q = {"role": "model", "parts": [{"text": "Packaging this is hard. " * 20},
