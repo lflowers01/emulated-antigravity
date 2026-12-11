@@ -316,4 +316,27 @@ assert out.endswith("See arr[i (x)] here."), out
 replies[:] = [src]  # and the connector applies it to real replies
 txt = post({"contents": [ask]})["candidates"][0]["content"]["parts"][0]["text"]
 assert 'User["User (Browser)"]' in txt, txt
+# 21. Live, reused chat: every new message began by re-posting the finished checklist ("Read CLAUDE.md" ... all
+#     done, then all skipped, then done). A fresh chat answered directly (2/2), so such a reply is asked again there.
+fin = lambda st: {"role": "model", "parts": [{"functionCall": {"name": "update_steps", "args": {"steps": [
+    {"title": "Read CLAUDE.md", "status": st}, {"title": "Brainstorm product ideas", "status": st}]}}}]}
+said_it = {"role": "model", "parts": [{"text": "Here is the architecture."}]}
+nxt = {"role": "user", "parts": [{"text": "what is the next step?"}]}
+def repost(st):
+    return ("```call update_steps\n" + json.dumps({"steps": [{"title": "Read CLAUDE.md", "status": st},
+            {"title": "Brainstorm product ideas", "status": st}]}) + "\n```")
+for st in ("skipped", "done"):
+    replies[:] = [repost(st), "The next step is the design doc."]
+    n = len(sent)
+    txt = post({"contents": [ask, fin("done"), tick_res, said_it, nxt]})["candidates"][0]["content"]["parts"][0]["text"]
+    assert txt == "The next step is the design doc." and len(sent) == n + 2, (st, txt)
+# a new plan, or progress on an open checklist, is real work: not asked again
+new_plan = "```call update_steps\n" + json.dumps({"steps": [{"title": "Write design doc", "status": "in_progress"}]}) + "\n```"
+progress = "```call update_steps\n" + json.dumps({"steps": [{"title": "Read CLAUDE.md", "status": "done"},
+           {"title": "Brainstorm product ideas", "status": "done"}]}) + "\n```"
+for reply, before in ((new_plan, fin("done")), (progress, fin("in_progress"))):
+    replies[:] = [reply]
+    n = len(sent)
+    post({"contents": [ask, before, tick_res, said_it, nxt]})
+    assert len(sent) == n + 1, reply
 print("reuse OK")

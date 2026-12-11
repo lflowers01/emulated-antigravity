@@ -898,6 +898,8 @@ def redo_note(text, body):
         return None
     if WEB_FAILURE.match(text):
         return ""
+    if stale_checklist(text, body):  # live: every new message began with this in a reused chat; a fresh chat
+        return ""  # answered directly (2/2), so ask again there
     if set(re.findall(r"```call (\w+)", text)) - BOOKKEEPING:
         return None  # it called a real tool
     if same_reply(text, last_model_text(body)):
@@ -926,6 +928,23 @@ def redo_note(text, body):
     if steps and "```call update_steps" not in text:  # ponytail: a checklist call in the reply means it's re-planning
         return UNFINISHED_NOTE.format(steps="; ".join(steps))
     return None
+
+
+def stale_checklist(text, body):
+    """The reply only re-posts the finished checklist (same steps, all done or skipped, before and after)."""
+    if CALL_BLOCK.sub("", text).strip() or not CALL_BLOCK.search(text):
+        return False
+    new = []
+    for name, args in re.findall(r"```call (\w+)\n(.*?)\n```", text, re.S):
+        if name != "update_steps":
+            return False
+        try:
+            new = json.loads(args).get("steps") or []
+        except (ValueError, AttributeError):
+            return False
+    old = this_turn(body)["steps"]
+    finished = lambda steps: steps and all(s.get("status") in ("done", "skipped") for s in steps)
+    return finished(old) and finished(new) and [s.get("title") for s in old] == [s.get("title") for s in new]
 
 
 def this_turn(body):
