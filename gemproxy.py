@@ -240,7 +240,7 @@ def upload(session, name, data, mime):
     return json.loads(urllib.request.urlopen(put, timeout=600).read())["fileId"]
 
 
-def assist(prompt, model=None, files=(), session=None, keep=False, out=None, known_ids=()):
+def assist(prompt, model=None, files=(), session=None, keep=False, out=None, known_ids=(), tools=None):
     """Send one prompt (plus (name, bytes, mime) files) in `session`, or a fresh one; yield text deltas.
     known_ids: files already uploaded to this session, attached again (Gemini only sees files attached to the
     current message). The session is deleted afterwards unless keep=True; out["session"] receives its name
@@ -278,7 +278,7 @@ def assist(prompt, model=None, files=(), session=None, keep=False, out=None, kno
         out["file_ids"] = ids
     req = {"session": name, "query": {"parts": [{"text": prompt}]},
            "filter": "", "fileIds": ids, "answerGenerationMode": "NORMAL", "agentsSpec": {},
-           "toolsSpec": {}, "languageCode": "en-US", "assistSkippingMode": "REQUEST_ASSIST"}
+           "toolsSpec": tools or {}, "languageCode": "en-US", "assistSkippingMode": "REQUEST_ASSIST"}
     model = model and web_model(model)
     if model:
         req["assistGenerationConfig"] = {"modelId": model}
@@ -773,7 +773,7 @@ class H(BaseHTTPRequestHandler):
             return self.send_json(200, {"ok": True})
         if path == "/debug/raw":  # one raw prompt, no wrapping or retries; for diagnosing policy blocks
             o = {"raw": []} if body.get("full") else None  # "full": also return every streamed object
-            text = "".join(assist(body["prompt"], body.get("model"), out=o))
+            text = "".join(assist(body["prompt"], body.get("model"), out=o, tools=body.get("toolsSpec")))
             return self.send_json(200, {"text": text, **({"raw": o["raw"]} if o else {})})
         if not m:
             return self.send_json(404, {"error": {"code": 404, "message": path, "status": "NOT_FOUND"}})
