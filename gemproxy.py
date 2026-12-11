@@ -12,7 +12,7 @@ as ```call code blocks, because the web backend has no function calling.
   python gemproxy.py setup-t3         # add "Emulated Antigravity" to T3 Code
   python gemproxy.py shim <agy> ...   # internal: ACP model-list translator used by the launcher
 """
-import json, os, re, shutil, sys, threading, time, queue, urllib.request, urllib.error
+import codecs, json, os, re, shutil, sys, threading, time, queue, urllib.request, urllib.error
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -174,8 +174,9 @@ def call(method, body, stream=False, _retry=True):
 def iter_json_array(resp):
     """Yield objects from a streamed top-level JSON array."""
     dec, buf = json.JSONDecoder(), ""
+    utf8 = codecs.getincrementaldecoder("utf-8")()  # a read can end mid-character
     for chunk in iter(lambda: resp.read1(8192), b""):
-        buf += chunk.decode()
+        buf += utf8.decode(chunk)
         while True:
             buf = buf.lstrip(" \r\n\t[,]")
             if not buf:
@@ -361,12 +362,25 @@ LEGACY_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)  # old f
 BAD_ESCAPE = re.compile(r'\\(?!["\\/bfnrtu])')  # e.g. C:\Users written unescaped by the model
 
 
+PATH_KEY = re.compile(r"(path|file|dir|directory|cwd|workspace)$", re.I)  # Path, ScriptPath, Cwd; never Content
+UNESCAPE = {"\n": "\\n", "\t": "\\t", "\r": "\\r", "\b": "\\b", "\f": "\\f"}
+
+
+def _fix_paths(o):
+    """An unescaped C:\\new\\tests parses as valid JSON with a newline and a tab in it. Paths never
+    contain control characters, so turn them back into the backslash sequences the model wrote."""
+    if isinstance(o, dict):
+        return {k: ("".join(UNESCAPE.get(c, c) for c in v) if isinstance(v, str) and PATH_KEY.search(k) and re.match(r"[A-Za-z]:", v)
+                    else _fix_paths(v)) for k, v in o.items()}
+    return o
+
+
 def loads_lenient(s):
     """Models often put raw newlines or Windows paths in JSON strings; accept both."""
     try:
-        return json.loads(s, strict=False)
+        return _fix_paths(json.loads(s, strict=False))
     except json.JSONDecodeError:
-        return json.loads(BAD_ESCAPE.sub(r"\\\\", s), strict=False)
+        return _fix_paths(json.loads(BAD_ESCAPE.sub(r"\\\\", s), strict=False))
 
 
 def find_calls(text):
@@ -445,7 +459,18 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b)
 
+    def from_browser(self):
+        """Web pages can POST to localhost (e.g. /shutdown, or prompts on the user's account). Agy, T3
+        and the tray never send these headers; browsers always do on cross-site requests."""
+        if self.headers.get("origin") or self.headers.get("sec-fetch-site") not in (None, "none"):
+            self.send_json(403, {"error": {"code": 403, "message": "browser requests are not allowed",
+                                           "status": "PERMISSION_DENIED"}})
+            return True
+        return False
+
     def do_GET(self):
+        if self.from_browser():
+            return
         path = self.path.split("?")[0].rstrip("/")
         if path in ("", "/health"):
             return self.send_json(200, {**STATE, "uptime": int(time.time() - STATE["started"]), "port": PORT,
@@ -461,6 +486,8 @@ class H(BaseHTTPRequestHandler):
         self.send_json(404, {"error": {"code": 404, "message": f"not found: {path}", "status": "NOT_FOUND"}})
 
     def do_POST(self):
+        if self.from_browser():
+            return
         path = self.path.split("?")[0]
         if path == "/shutdown":
             self.send_json(200, {"ok": True})
@@ -528,6 +555,20 @@ def _drop_hidden(o):
     return o
 
 
+def _rename(o, pairs):
+    """Swap model ids/names only where a JSON string value starts with one (ids, picker labels), so a
+    prompt or file that merely mentions a model name passes through unchanged."""
+    if isinstance(o, list):
+        return [_rename(x, pairs) for x in o]
+    if isinstance(o, dict):
+        return {k: _rename(v, pairs) for k, v in o.items()}
+    if isinstance(o, str):
+        for a, b in pairs:
+            if o.startswith(a):
+                return b + o[len(a):]
+    return o
+
+
 def shim(argv):
     import subprocess
     p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
@@ -535,13 +576,12 @@ def shim(argv):
     def pump(src, dst, pairs, filt):
         for line in src:
             s = line.decode("utf-8")
-            if filt and HIDDEN in s:
+            if any(a in s for a, _ in pairs) or (filt and HIDDEN in s):
                 try:
-                    s = json.dumps(_drop_hidden(json.loads(s))) + "\n"
+                    o = json.loads(s)
+                    s = json.dumps(_rename(_drop_hidden(o) if filt else o, pairs)) + "\n"
                 except json.JSONDecodeError:
                     pass
-            for a, b in pairs:
-                s = s.replace(a, b)
             dst.write(s.encode("utf-8"))
             dst.flush()
         dst.close()
