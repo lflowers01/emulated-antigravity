@@ -120,4 +120,49 @@ for contents, reply in fine:
     post({"contents": contents})
     assert len(sent) == n + 1, (reply, sent[n:])
 assert g.redo_note(g.GAVE_UP, {"contents": [{"role": "user", "parts": [{"text": "x"}]}]}) is None
+# 9. Turn shapes from the same T3 thread (run 76): Antigravity sent update_steps results under the model's role,
+#    and after each "OK" Carbon reworded its whole answer again (4 copies), then the web app's canned error.
+UPD = "```call update_steps\n{\"steps\": [{\"status\": \"done\", \"title\": \"Draft roadmap\"}]}\n```"
+answer = ("I'm Antigravity. Here is the proposed path: a headless local tool with an Electron and React front end, "
+          "the existing Python suite as the backend over MCP, SQLite for storage, and a roadmap that finishes the "
+          "footage-editing backend first. ") * 3
+ask = {"role": "user", "parts": [{"text": "brainstorm how to turn this into a product"}]}
+said = {"role": "model", "parts": [{"text": answer}, {"functionCall": {"name": "update_steps", "args": {"steps": []}}}]}
+ok_as_model = {"role": "model", "parts": [{"functionResponse": {"name": "update_steps", "response": {"output": "OK"}}}]}
+# a) tool results are never labelled as the assistant's own words, in the full prompt or a reused chat's delta
+prompt, _ = g.build_prompt({"contents": [ask, said, ok_as_model]})
+assert "[USER] ```result update_steps" in prompt and "[ASSISTANT] ```result" not in prompt, prompt[-400:]
+assert "[USER] ```result" in g.build_delta({"contents": [ask, said, ok_as_model]}, 1)[0]
+# b) a reworded restatement after a checklist "OK" is dropped; the checklist call itself goes through
+restated = ("I am connected to this conversation by a full context handoff. To align our new path with your vision, "
+            "we must build a headless desktop app with Electron and React, keep credentials local, and finish the "
+            "footage-editing backend first. Which is the immediate priority?\n" + UPD)
+replies[:] = [restated]
+parts = post({"contents": [ask, said, ok_as_model]})["candidates"][0]["content"]["parts"]
+assert [p["functionCall"]["name"] for p in parts if "functionCall" in p] == ["update_steps"], parts
+assert not any(len(p.get("text", "")) > 20 for p in parts), parts
+# c) ...but kept when the result is real work (read_file), or nothing substantial was said yet this turn
+replies[:] = [restated]
+rf = {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": "x"}}}]}
+parts = post({"contents": [ask, said, rf]})["candidates"][0]["content"]["parts"]
+assert any("headless desktop app" in p.get("text", "") for p in parts), parts
+short = {"role": "model", "parts": [{"text": "Planning."}, {"functionCall": {"name": "update_steps", "args": {"steps": []}}}]}
+replies[:] = [restated]
+parts = post({"contents": [ask, short, ok_as_model]})["candidates"][0]["content"]["parts"]
+assert any("headless desktop app" in p.get("text", "") for p in parts), parts
+# d) three checklist-only steps in a row after answering: the turn ends instead of looping
+tick = {"role": "model", "parts": [{"functionCall": {"name": "update_steps", "args": {"steps": []}}}]}
+replies[:] = [UPD]
+parts = post({"contents": [ask, said, ok_as_model, tick, ok_as_model, tick, ok_as_model]})["candidates"][0]["content"]["parts"]
+assert not any("functionCall" in p for p in parts) and not "".join(p.get("text", "") for p in parts).strip(), parts
+# e) the web app's canned failure is asked again instead of being shown
+replies[:] = ["I couldn't complete this request. If it needs a file, please attach it in the chat.", "Here is the plan."]
+n = len(sent)
+txt = post({"contents": [ask]})["candidates"][0]["content"]["parts"][0]["text"]
+assert txt == "Here is the plan." and len(sent) == n + 2, txt
+# f) "I've read X" with only a checklist call is still a claim without a real tool call
+replies[:] = ["I've read CLAUDE.md, AGENTS.md and README.md and updated my understanding.\n" + UPD,
+              "```call read_file\n{\"Path\": \"C:/x/CLAUDE.md\"}\n```"]
+parts = post({"contents": [ask]})["candidates"][0]["content"]["parts"]
+assert parts[0]["functionCall"]["name"] == "read_file", parts
 print("reuse OK")

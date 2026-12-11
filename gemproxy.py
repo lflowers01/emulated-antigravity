@@ -487,6 +487,15 @@ def part_text(p, files):
     return ""
 
 
+def speaker(c):
+    """Transcript label for one turn. Antigravity sometimes sends tool results under the model's role; labelled as the
+    assistant's own words they made Carbon think it had already answered, so it rewrote its whole reply after every
+    update_steps call (4 copies in one turn). Tool results are always the USER side."""
+    if c.get("role") == "model" and not any("functionResponse" in p for p in c.get("parts", [])):
+        return "ASSISTANT"
+    return "USER"
+
+
 def build_prompt(body):
     """Returns (prompt, files): the transcript as text, and the newest MAX_FILES attachments to upload."""
     files = []
@@ -502,7 +511,7 @@ def build_prompt(body):
             for d in decls))
     out.append("TRANSCRIPT")
     for c in body.get("contents", []):
-        role = "ASSISTANT" if c.get("role") == "model" else "USER"
+        role = speaker(c)
         txt = "\n".join(part_text(p, files) for p in c.get("parts", []))
         out.append(f"[{role}] {txt}")
     out.append("[ASSISTANT] ")
@@ -587,7 +596,7 @@ def build_delta(body, n):
     """Only the turns after the kept chat's own reply (contents[n]), in the transcript format."""
     files, out = [], []
     for c in body.get("contents", [])[n + 1:]:
-        role = "ASSISTANT" if c.get("role") == "model" else "USER"
+        role = speaker(c)
         out.append(f"[{role}] " + "\n".join(part_text(p, files) for p in c.get("parts", [])))
     out.append("[ASSISTANT] ")
     delta = "\n\n".join(out)
@@ -767,10 +776,53 @@ CLAIM_NOTE = ("(Note from the connector: the assistant's draft reply said it rea
               "call(s) needed now, e.g. read_file.)\n\n")
 
 
+WEB_FAILURE = re.compile(r"^\s*I couldn't complete this request\.", re.I)  # the web app's own canned error reply
+BOOKKEEPING = {"update_steps", "manage_task", "send_message"}  # calls that don't read or run anything
+
+
+CALL_BLOCK = re.compile(r"```call \w+\n.*?\n```", re.S)
+
+
+def trim_restatement(text, body):
+    """After a checklist-only tool result (update_steps "OK"), drop new prose when this turn already answered.
+    In a reused web chat that tiny result arrives as a fresh message and Carbon wrote its whole answer again,
+    reworded each time (4 copies in one turn, under 10% shared wording, so similarity checks can't catch it)."""
+    contents = body.get("contents") or []
+    names = {p["functionResponse"].get("name") for p in (contents[-1:] or [{}])[0].get("parts", []) if "functionResponse" in p}
+    if not names or names - BOOKKEEPING:
+        return text
+    said = 0
+    for c in reversed(contents):  # assistant prose since the user's last real message
+        if speaker(c) == "USER" and not any("functionResponse" in p for p in c.get("parts", [])):
+            break
+        if speaker(c) == "ASSISTANT":
+            said += len(CALL_BLOCK.sub("", "".join(p.get("text", "") for p in c.get("parts", []))).strip())
+    if said < 300:
+        return text
+    streak = 0  # checklist-only steps in a row at the end of this turn
+    for c in reversed(contents):
+        res = {p["functionResponse"].get("name") for p in c.get("parts", []) if "functionResponse" in p}
+        if speaker(c) == "USER" and not res:
+            break
+        if res:
+            if res - BOOKKEEPING:
+                break
+            streak += 1
+    if streak >= 3:
+        return ""  # it keeps ticking its checklist after answering: end the turn
+    if not CALL_BLOCK.sub("", text).strip():
+        return text
+    return "\n\n".join(CALL_BLOCK.findall(text))  # ponytail: drops any genuinely new prose there too; rare and short
+
+
 def redo_note(text, body):
-    """Why this reply must be asked again (a note to add to the prompt), or None if it's fine."""
-    if "```call" in text or text == GAVE_UP:
+    """Why this reply must be asked again (a note to add to the prompt, "" for none), or None if it's fine."""
+    if text == GAVE_UP:
         return None
+    if WEB_FAILURE.match(text):
+        return ""
+    if set(re.findall(r"```call (\w+)", text)) - BOOKKEEPING:
+        return None  # it called a real tool
     if same_reply(text, last_model_text(body)):
         return REPEAT_NOTE
     last = (body.get("contents") or [{}])[-1]
@@ -782,7 +834,7 @@ def redo_note(text, body):
 def last_model_text(body):
     """Text of the newest assistant turn in the request (for spotting a reply that just repeats it)."""
     for c in reversed(body.get("contents") or []):
-        if c.get("role") == "model":
+        if speaker(c) == "ASSISTANT":
             return "".join(p.get("text", "") for p in c.get("parts", []) if not p.get("thought"))
     return ""
 
@@ -911,10 +963,14 @@ class H(BaseHTTPRequestHandler):
                     log(f"{model}: blocked even with output withheld; answered with a note instead of an error")
                     text = GAVE_UP
                     STATE.update(gave_up=STATE["gave_up"] + 1, gave_up_model=model)
+            trimmed = trim_restatement(text, body)
+            if trimmed != text:
+                log(f"{model}: dropped a restatement of this turn's answer after a checklist update")
+                text = trimmed
             note = redo_note(text, body)
-            if note:  # copied its last answer, or claimed to read/run something without a tool call
-                log(f"{model}: reply {'repeated the previous one' if note is REPEAT_NOTE else 'claimed actions without a tool call'}; "
-                    "asking again in a fresh chat")
+            if note is not None:  # copied its last answer, claimed actions without a tool call, or the web app failed
+                why = {REPEAT_NOTE: "repeated the previous one", CLAIM_NOTE: "claimed actions without a tool call"}.get(note, "was the web app's error")
+                log(f"{model}: reply {why}; asking again in a fresh chat")
                 if kept.get("session"):
                     with SESS_LOCK:
                         SESSIONS.pop(conv_hash(body, model, len(body.get("contents", []))), None)
