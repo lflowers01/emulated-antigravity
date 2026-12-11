@@ -380,7 +380,9 @@ class StatusForm : Form {
     readonly Button startStop;
     readonly CheckBox startup, browser, cleanup;
     readonly TrackBar context;
+    readonly TextBox contextBox;
     readonly Label contextLabel;
+    bool syncing;
     bool updating;
 
     static Button Btn(string text, EventHandler click) {
@@ -441,19 +443,37 @@ class StatusForm : Form {
         startup = new CheckBox { Text = "Start with Windows", Location = new Point(22, 448), AutoSize = true, ForeColor = Theme.Text };
         startup.CheckedChanged += delegate { if (!updating) app.SetStartup(startup.Checked); };
         // compaction: the context window the connector reports. Antigravity summarizes a chat as it nears it.
-        contextLabel = new Label { Location = new Point(22, 480), AutoSize = true, ForeColor = Theme.Text };
-        context = new TrackBar { Location = new Point(236, 474), Size = new Size(190, 30), AutoSize = false, Minimum = 1, Maximum = 10,
+        contextLabel = new Label { Text = "Compact chats near", Location = new Point(22, 480), AutoSize = true, ForeColor = Theme.Text };
+        context = new TrackBar { Location = new Point(160, 474), Size = new Size(176, 30), AutoSize = false, Minimum = 1, Maximum = 10,
                                  TickStyle = TickStyle.None, LargeChange = 1, BackColor = Theme.Bg };
-        var tip = "Antigravity compacts (summarizes) a chat as it nears this size.\n" +
+        contextBox = new TextBox { Location = new Point(344, 477), Size = new Size(54, 22), MaxLength = 4, TextAlign = HorizontalAlignment.Right,
+                                   BackColor = Theme.Panel, ForeColor = Theme.Text, BorderStyle = BorderStyle.FixedSingle };
+        var kLabel = new Label { Text = "k", Location = new Point(405, 480), AutoSize = true, ForeColor = Theme.Dim };
+        var tip = "Antigravity compacts (summarizes) a chat as it nears this many tokens (in thousands).\n" +
                   "Lower = smaller prompts and faster steps in long chats, but older detail is summarized.\n" +
-                  "1M is the most context. Applies to new chats.";
-        new ToolTip().SetToolTip(context, tip); new ToolTip().SetToolTip(contextLabel, tip);
-        var save = new System.Windows.Forms.Timer { Interval = 400 };  // save once the slider settles, not on every tick
-        save.Tick += delegate { save.Stop(); app.SetConfigRaw("context_tokens", (context.Value * 100000).ToString()); };
-        context.ValueChanged += delegate {
-            contextLabel.Text = "Compact chats near  " + (context.Value == 10 ? "1M" : context.Value * 100 + "k") + " tokens";
+                  "1000k (1M) is the most context. Drag the slider or type a number. Applies to new chats.";
+        foreach (Control c in new Control[] { context, contextBox, contextLabel, kLabel }) new ToolTip().SetToolTip(c, tip);
+        var save = new System.Windows.Forms.Timer { Interval = 600 };  // save once the value settles, not on every tick
+        save.Tick += delegate {
+            save.Stop();
+            int k;
+            if (int.TryParse(contextBox.Text, out k) && k >= 10 && k <= 1000) app.SetConfigRaw("context_tokens", (k * 1000).ToString());
+        };
+        context.ValueChanged += delegate {  // slider: 100k steps
+            if (syncing) return;
+            syncing = true; contextBox.Text = (context.Value * 100).ToString(); syncing = false;
             if (!updating) { save.Stop(); save.Start(); }
         };
+        contextBox.TextChanged += delegate {  // box: any whole number from 10 to 1000 (thousands of tokens)
+            int k;
+            bool ok = int.TryParse(contextBox.Text, out k) && k >= 10 && k <= 1000;
+            contextBox.ForeColor = ok ? Theme.Text : Theme.Bad;
+            if (syncing || !ok) return;
+            syncing = true; context.Value = Math.Max(1, Math.Min(10, (int)Math.Round(k / 100.0))); syncing = false;
+            if (!updating) { save.Stop(); save.Start(); }
+        };
+        contextBox.KeyPress += (o, e) => { if (!char.IsDigit(e.KeyChar) && !char.IsControl(e.KeyChar)) e.Handled = true; };
+        Controls.Add(kLabel);
         browser = new CheckBox { Text = "Expose browser window", Location = new Point(10, 2), AutoSize = true, ForeColor = Theme.Text };
         new ToolTip().SetToolTip(browser, "Shows the Firefox window the connector uses to stay signed in.\n" +
             "Toggling it doesn't interrupt running requests. Leave it off for normal use.");
@@ -489,7 +509,7 @@ class StatusForm : Form {
             foot.Top += d; credit.Top += d; Top -= d; ClientSize = new Size(ClientSize.Width, ClientSize.Height + d);
         };
 
-        Controls.AddRange(new Control[] { logo, title, sub, rule, dot, status, details, flow, startup, contextLabel, context, toggle, section, foot, credit });
+        Controls.AddRange(new Control[] { logo, title, sub, rule, dot, status, details, flow, startup, contextLabel, context, contextBox, toggle, section, foot, credit });
         FormClosing += (s, e) => { if (e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); } };
         HandleCreated += delegate {  // dark title bar (Windows 10 2004+ / 11)
             int on = 1;
@@ -519,10 +539,13 @@ class StatusForm : Form {
         startup.Checked = app.StartupEnabled();
         browser.Checked = app.ShowBrowser;
         cleanup.Checked = app.ConfigValue("delete_chats") != "false";
-        int tokens;
-        if (!context.Focused) {  // don't fight the user's drag
-            context.Value = Math.Max(1, Math.Min(10, (int.TryParse(app.ConfigValue("context_tokens"), out tokens) ? tokens : 1000000) / 100000));
-            contextLabel.Text = "Compact chats near  " + (context.Value == 10 ? "1M" : context.Value * 100 + "k") + " tokens";
+        if (!context.Focused && !contextBox.Focused) {  // don't fight the user's drag or typing
+            int tokens; if (!int.TryParse(app.ConfigValue("context_tokens"), out tokens)) tokens = 1000000;
+            syncing = true;
+            int k = Math.Max(10, Math.Min(1000, tokens / 1000));
+            contextBox.Text = k.ToString();
+            context.Value = Math.Max(1, Math.Min(10, (int)Math.Round(k / 100.0)));
+            syncing = false;
         }
         updating = false;
     }
