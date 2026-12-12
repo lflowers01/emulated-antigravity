@@ -56,13 +56,7 @@ if (-not $Python) {
 }
 Done "Python: $Python"
 
-# --- 2. Stop a running copy (exes are locked while running) --------------------------------
-Step "Stopping any running connector"
-Get-Process EmulatedAntigravityTray -ErrorAction SilentlyContinue | Stop-Process -Force
-try { Invoke-WebRequest -Method Post -Uri 'http://127.0.0.1:48765/shutdown' -UseBasicParsing -TimeoutSec 3 | Out-Null } catch {}
-Start-Sleep -Seconds 1
-
-# --- 3. Get the code -----------------------------------------------------------------------
+# --- 2. Get the code -----------------------------------------------------------------------
 Step "Downloading Emulated Antigravity"
 New-Item -ItemType Directory -Force $Dir | Out-Null
 $src = $null; $ver = $null
@@ -88,6 +82,57 @@ if ($env:EMULATED_ANTIGRAVITY_UPDATE -ne '1' -and $PSScriptRoot -and (Test-Path 
     Expand-Archive $zip -DestinationPath $tmp -Force
     $src = (Get-ChildItem $tmp -Directory | Select-Object -First 1).FullName
 }
+
+# --- 3. Check the browser before stopping or replacing the existing connector ----------------
+Step "Testing the connector browser in a temporary profile"
+$cfgPath = Join-Path $Dir 'config.json'
+$previous = if (Test-Path $cfgPath) { Get-Content $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json }
+$oldBrowser = if ($previous.browser) { $previous.browser } else { 'firefox' }
+$requested = $env:EMULATED_ANTIGRAVITY_BROWSER
+$validBrowsers = @('firefox', 'msedge', 'chrome')
+if ($requested -and $requested -cnotin $validBrowsers) { Fail "Choose firefox, msedge or chrome." }
+& $Python -m pip install --user --disable-pip-version-check -q "playwright>=1.45" imageio-ffmpeg | Out-Host
+if ($LASTEXITCODE -ne 0) { Fail "pip install playwright imageio-ffmpeg failed" }
+
+function Select-ConnectorBrowser {
+    # Respect an explicit choice. Otherwise retain a working profile, then test installed channels.
+    $order = if ($requested) { @($requested) } else { @($oldBrowser, 'msedge', 'chrome', 'firefox') | Select-Object -Unique }
+    foreach ($candidate in $order) {
+        if ($candidate -cnotin $validBrowsers) { continue }
+        if ($candidate -eq 'firefox') {
+            & $Python -m playwright install firefox | Out-Host
+            if ($LASTEXITCODE -ne 0) { continue }
+        }
+        & $Python (Join-Path $src 'gemproxy.py') browser-check $candidate | Out-Host
+        if ($LASTEXITCODE -eq 0) { return $candidate }
+        Done "$candidate could not launch. This check does not change Windows security settings."
+    }
+    Fail "No compatible browser started. Keep Smart App Control on. Ask IT for an approved Microsoft Edge or Google Chrome installation and check the Windows Code Integrity log."
+}
+$browser = Select-ConnectorBrowser
+Done "Selected browser: $browser"
+
+# --- 4. Replace files only after a successful launch -----------------------------------------
+$existingPort = if ($previous.port) { [int]$previous.port } else { 48765 }
+$endpoint = "http://127.0.0.1:$existingPort"
+$health = $null
+try { $health = Invoke-RestMethod "$endpoint/health" -TimeoutSec 3 } catch {
+    # An unresponsive port is not evidence that the connector has stopped.
+    if ([System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() |
+        Where-Object { $_.Port -eq $existingPort }) {
+        Fail "The connector port is occupied but its health could not be verified. No service was stopped."
+    }
+}
+if ($health -and ($health.busy -or $health.dir -ne $Dir)) {
+    Fail "The connector is busy or the port belongs to a different installation. Leave it running and update when idle."
+}
+Step "Stopping the previous copy if running"
+Get-Process EmulatedAntigravityTray -ErrorAction SilentlyContinue |
+    Where-Object { $_.Path -eq (Join-Path $Dir 'EmulatedAntigravityTray.exe') } | Stop-Process -Force
+if ($health) {
+    Invoke-WebRequest -Method Post -Uri "$endpoint/shutdown" -UseBasicParsing -TimeoutSec 3 | Out-Null
+    Start-Sleep -Seconds 1
+}
 if ($src -ne $Dir) {
     foreach ($item in @('gemproxy.py', 'agy-gemini.cs', 'EmulatedAntigravityTray.cs', 'agy-settings.json', 'README.md', 'install.ps1', 'assets', 'tests')) {
         $p = Join-Path $src $item
@@ -96,13 +141,6 @@ if ($src -ne $Dir) {
 }
 if ($ver) { Set-Content -Path (Join-Path $Dir 'version.txt') -Value ("$ver".Trim()) -Encoding ASCII }  # the tray compares it with GitHub
 Done "Files in $Dir"
-
-# --- 4. Python packages + headless Firefox -------------------------------------------------
-Step "Installing Playwright + Firefox (headless browser that holds your sign-in)"
-& $Python -m pip install --user --disable-pip-version-check -q "playwright>=1.45" imageio-ffmpeg | Out-Host
-if ($LASTEXITCODE -ne 0) { Fail "pip install playwright imageio-ffmpeg failed" }
-& $Python -m playwright install firefox | Out-Host
-if ($LASTEXITCODE -ne 0) { Fail "playwright install firefox failed" }
 
 # --- 5. Antigravity CLI (agy) --------------------------------------------------------------
 Step "Checking the Antigravity CLI (agy)"
@@ -149,24 +187,27 @@ import json, sys, pathlib
 f = pathlib.Path(sys.argv[1])
 try: c = json.loads(f.read_text(encoding="utf-8"))
 except Exception: c = {}
-c.update(python=sys.argv[2], agy=sys.argv[3])
+if c.get("browser", "firefox") != sys.argv[4]:
+    c["app_url"] = None
+c.update(python=sys.argv[2], agy=sys.argv[3], browser=sys.argv[4])
 c.setdefault("full_access", True)  # terminal agent runs tools without approval prompts; set false to be asked
 f.write_text(json.dumps(c, indent=2), encoding="utf-8")
 '@
 # run from a file: Windows PowerShell 5.1 strips the double quotes from a script passed with -c
 $cfgFile = Join-Path $env:TEMP 'emulated-antigravity-config.py'
 Set-Content -Path $cfgFile -Value $cfgScript -Encoding ASCII
-& $Python $cfgFile (Join-Path $Dir 'config.json') $Python $Agy
+& $Python $cfgFile (Join-Path $Dir 'config.json') $Python $Agy $browser
 $cfgExit = $LASTEXITCODE
 Remove-Item $cfgFile -ErrorAction SilentlyContinue
 if ($cfgExit -ne 0) { Fail "writing config.json failed" }
 
 # --- 8. Sign in ----------------------------------------------------------------------------
-if (-not (Test-Path (Join-Path $Dir 'profile'))) {
-    Step "Sign in: a Firefox window will open. Sign in with your Purdue account (Gemini Enterprise)."
+$profileDir = if ($browser -eq 'firefox') { 'profile' } else { "profile-$browser" }
+if ($browser -ne $oldBrowser -or -not $previous.app_url -or -not (Test-Path (Join-Path $Dir $profileDir))) {
+    Step "Sign in: a $browser window will open. Sign in with your Purdue account (Gemini Enterprise)."
     & $Python (Join-Path $Dir 'gemproxy.py') login
     if ($LASTEXITCODE -ne 0) { Write-Host "    Sign-in didn't finish. You can do it later from the tray icon: Sign in / switch account." -ForegroundColor Red }
-} else { Step "Already signed in (keeping your saved session)" }
+} else { Step "Keeping the existing browser profile" }
 
 # --- 9. T3 Code (optional GUI) -------------------------------------------------------------
 if (Test-Path (Join-Path $env:USERPROFILE '.t3\userdata\settings.json')) {

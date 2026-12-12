@@ -364,8 +364,17 @@ class TrayApp : ApplicationContext {
     public void SignIn(bool fresh) {
         if (busyAction) return;
         busyAction = true;
-        icon.ShowBalloonTip(4000, "Emulated Antigravity", "A Firefox window will open. Sign in with your Purdue account.", ToolTipIcon.Info);
+        icon.ShowBalloonTip(4000, "Emulated Antigravity", "A browser window will open. Sign in with your Purdue account.", ToolTipIcon.Info);
         ThreadPool.QueueUserWorkItem(delegate {
+            if (RunPySync("browser-check") != 0) {
+                form_invoke(delegate {
+                    busyAction = false;
+                    MessageBox.Show("The connector browser could not start. Keep Smart App Control enabled. " +
+                        "Check the Windows Code Integrity log and update with an approved browser (see README). " +
+                        "Your saved sign-in has been kept.", "Emulated Antigravity");
+                });
+                return;
+            }
             StopProxy();  // the browser profile can only be open once
             if (fresh) RunPySync("logout");
             int code = RunPySync("login");
@@ -380,7 +389,7 @@ class TrayApp : ApplicationContext {
     }
 
     public void SignOut() {
-        if (MessageBox.Show("Sign out of Gemini Enterprise on this PC?\n\nThis deletes the saved browser session. You'll need to sign in again to use the connector.",
+        if (MessageBox.Show("Sign out of Gemini Enterprise on this PC?\n\nThis deletes the active connector browser profile. Other browser profiles are kept. You'll need to sign in again to use the connector.",
                             "Emulated Antigravity", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
         ThreadPool.QueueUserWorkItem(delegate { StopProxy(); RunPySync("logout"); StartProxy(); form_invoke(Refresh); });
     }
@@ -626,7 +635,7 @@ class StatusForm : Form {
         Controls.AddRange(new Control[] { idleLabel, idleBox, minLabel });
         Controls.Add(kLabel);
         browser = new CheckBox { Text = "Expose browser window", Location = new Point(10, 2), AutoSize = true, ForeColor = Theme.Text };
-        new ToolTip().SetToolTip(browser, "Shows the Firefox window the connector uses to stay signed in.\n" +
+        new ToolTip().SetToolTip(browser, "Shows the browser window the connector uses to stay signed in.\n" +
             "Toggling it doesn't interrupt running requests. Leave it off for normal use.");
         browser.CheckedChanged += delegate { if (!updating) app.SetShowBrowser(browser.Checked); };
         cleanup = new CheckBox { Text = "Delete connector chats from web history", Location = new Point(10, 28), AutoSize = true, ForeColor = Theme.Text };

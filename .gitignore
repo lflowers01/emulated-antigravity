@@ -23,3 +23,5 @@
 !tests/test_reuse.py
 badcalls/
 bad_outputs.json
+!tests/test_long_chat.py
+!tests/test_browser_selection.ps1

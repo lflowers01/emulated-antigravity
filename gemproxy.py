@@ -1,6 +1,6 @@
 """Gemini-API-compatible local proxy backed by the Gemini Enterprise web app.
 
-A headless Firefox (persistent profile, signed in once) keeps the web app open so we can
+A headless browser (persistent profile, signed in once) keeps the web app open so we can
 borrow its short-lived auth. Requests in Gemini API shape (/v1beta/models/{m}:generateContent,
 :streamGenerateContent) become widgetStreamAssist calls. Tool calling is emulated in-prompt
 as ```call code blocks, because the web backend has no function calling.
@@ -19,14 +19,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-PROFILE = HERE / "profile"
+PROFILE_DIRS = {"firefox": "profile", "msedge": "profile-msedge", "chrome": "profile-chrome"}
 CONFIG = HERE / "config.json"
 DEFAULTS = {
     "port": 48765,
     "cid": "3d214ebb-d244-423a-a021-61b49b8b5f09",  # Purdue's Gemini Enterprise app
     "app_url": None,  # set by `login` (includes the /u/N account slot you signed in with)
     "project": "399990213106",  # Purdue's Google Cloud project number; file uploads go to it
-    "show_browser": False,  # debug: run the connector's Firefox visibly (tray checkbox)
+    "browser": "firefox",  # or an installed Playwright channel: msedge / chrome
+    "show_browser": False,  # debug: show the connector browser (tray checkbox)
     "delete_chats": True,  # delete each agent step's temporary web chat afterwards (tray checkbox)
     "context_tokens": 1000000,  # window reported to Antigravity; it compacts (summarizes) as a chat nears it (tray slider)
     "reuse_sessions": True,  # keep a step's web chat and send only what's new next step (much faster in long chats)
@@ -49,6 +50,10 @@ def save_config(**kw):
 
 
 CFG = load_config()
+BROWSER = CFG["browser"]
+if BROWSER not in PROFILE_DIRS:
+    sys.exit("Unsupported connector browser. Choose firefox, msedge or chrome.")
+PROFILE = HERE / PROFILE_DIRS[BROWSER]
 PORT, CID = CFG["port"], CFG["cid"]
 UPLOAD = f"https://us-discoveryengine.clients6.google.com/upload/v1alpha/projects/{CFG['project']}/locations/us/"
 MAX_FILES = 10  # ponytail: newest 10 attachments per step; every step is a new web chat, so all are re-uploaded
@@ -68,11 +73,47 @@ STATE = {"status": "starting", "account": None, "started": time.time(), "request
          "gave_up": 0, "gave_up_model": None, "gave_up_file": None}  # unrecoverable blocks (tray offers a report)
 
 
+# Threaded HTTP requests can overlap. Keep only numeric, request-local diagnostics.
+TIMING = threading.local()
+
+
 def log(msg):
     sys.stderr.write(f"[gemproxy {time.strftime('%H:%M:%S')}] {msg}\n")
 
 
 # ---------------------------------------------------------------- browser auth
+def launch_browser(p, browser, profile, headless, **options):
+    """Use a connector-owned directory, never the user's regular browser profile."""
+    if browser not in PROFILE_DIRS:
+        raise ValueError("Unsupported browser")
+    if browser == "firefox":
+        return p.firefox.launch_persistent_context(str(profile), headless=headless, **options)
+    return p.chromium.launch_persistent_context(str(profile), channel=browser, headless=headless,
+                                                chromium_sandbox=True, **options)
+
+
+def browser_check(browser):
+    """Offline install probe. Never sign in, reuse a profile, or change Windows policy."""
+    from tempfile import TemporaryDirectory
+    if browser not in PROFILE_DIRS:
+        sys.exit("Choose firefox, msedge or chrome.")
+    try:
+        from playwright.sync_api import sync_playwright
+        with TemporaryDirectory(prefix="ea-browser-") as folder, sync_playwright() as p:
+            ctx = launch_browser(p, browser, folder, True, timeout=15000)
+            try:
+                page = ctx.pages[0] if ctx.pages else ctx.new_page()
+                page.goto("about:blank", timeout=5000)
+                if page.evaluate("() => document.readyState") != "complete":
+                    raise RuntimeError("Renderer unavailable")
+            finally:
+                ctx.close()
+    except Exception as exc:
+        sys.exit(f"{browser} startup check failed ({type(exc).__name__}). Check browser installation "
+                 "and Windows Code Integrity events. Keep security policies enabled.")
+    print(f"{browser} launched and rendered a blank page.")
+
+
 class Auth:
     """Owns the Playwright thread; hands out fresh request headers."""
 
@@ -87,19 +128,21 @@ class Auth:
         try:
             self._loop()
         except Exception as e:  # e.g. profile locked by a `login` window
-            STATE.update(status="error", last_error=f"browser: {e}")
+            self.ready.clear()
+            STATE.update(status="error", last_error=f"{BROWSER} startup failed. Run gemproxy.py browser-check {BROWSER}.")
             log(f"browser thread died: {e}")
 
     def _loop(self):
         from playwright.sync_api import sync_playwright
         with sync_playwright() as p:
             while True:  # relaunch on show/hide, or if someone closes the visible window
-                for attempt in range(6):  # right after a restart the old Firefox may still hold the profile
+                for attempt in range(6):  # right after a restart the old browser may still hold the profile
                     try:
-                        ctx = p.firefox.launch_persistent_context(str(PROFILE), headless=self.headless)
+                        ctx = launch_browser(p, BROWSER, PROFILE, self.headless)
                         break
                     except Exception as e:
-                        if attempt == 5:
+                        if attempt == 5 or any(s in str(e).lower() for s in
+                                               ("xpcom", "lgpllibs.dll", "executable doesn't exist")):
                             raise
                         log(f"browser didn't start (profile busy?), retrying in 5 s: {str(e).splitlines()[0]}")
                         time.sleep(5)
@@ -158,10 +201,18 @@ class Auth:
                         pass
 
     def get(self, timeout=90):
-        if not self.ready.wait(timeout):
-            raise RuntimeError("Not signed in to Gemini Enterprise. Use the tray icon -> Sign in "
-                               "(or run: python gemproxy.py login)")
+        deadline = time.monotonic() + timeout
+        while not self.ready.is_set():
+            if STATE["status"] == "error":
+                raise RuntimeError(f"Connector browser unavailable. Run python gemproxy.py browser-check {BROWSER}.")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError("Not signed in to Gemini Enterprise. Use the tray icon -> Sign in "
+                                   "(or run: python gemproxy.py login)")
+            self.ready.wait(min(remaining, 0.5))
         while not self.cookie:
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Browser session did not become ready")
             time.sleep(0.2)
         return {**self.headers, "cookie": self.cookie}, self.key
 
@@ -192,21 +243,100 @@ def call(method, body, stream=False, _retry=True):
 
 
 def iter_json_array(resp):
-    """Yield objects from a streamed top-level JSON array."""
-    dec, buf = json.JSONDecoder(), ""
-    utf8 = codecs.getincrementaldecoder("utf-8")()  # a read can end mid-character
+    """Read one array of objects. Do not finalize a reply until its array closes."""
+    try:
+        yield from _stream_objects(resp)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise http.client.HTTPException("Invalid JSON response") from exc
+
+
+def _stream_objects(resp):
+    dec = json.JSONDecoder()
+    utf8 = codecs.getincrementaldecoder("utf-8")()
+    state = "start"
+    carry = ""
+    fragments = []
+    quoted = escaped = False
+    depth = 0
     for chunk in iter(lambda: resp.read1(8192), b""):
-        buf += utf8.decode(chunk)
-        while True:
-            buf = buf.lstrip(" \r\n\t[,]")
-            if not buf:
-                break
-            try:
-                obj, end = dec.raw_decode(buf)
-            except json.JSONDecodeError:
-                break
-            buf = buf[end:]
-            yield obj
+        buf = carry + utf8.decode(chunk)
+        carry = ""
+        pos = 0
+        while pos < len(buf):
+            if fragments:
+                # A split object can contain large code strings. Find the end once,
+                # ignoring braces in strings, then let json.loads validate everything.
+                start = pos
+                if escaped:
+                    pos += 1
+                    escaped = False
+                while pos < len(buf):
+                    if quoted:
+                        end = buf.find('"', pos)
+                        if end == -1:
+                            if buf.endswith("\\"):
+                                escaped = (len(buf) - max(pos, len(buf.rstrip("\\")))) % 2 == 1
+                            pos = len(buf)
+                            break
+                        i = end
+                        while i > pos and buf[i - 1] == "\\":
+                            i -= 1
+                        quoted = (end - i) % 2 == 1
+                        pos = end + 1
+                    else:
+                        c = buf[pos]
+                        pos += 1
+                        if c == '"':
+                            quoted = True
+                        elif c == "{":
+                            depth += 1
+                        elif c == "}":
+                            depth -= 1
+                            if depth == 0:
+                                break
+                fragments.append(buf[start:pos])
+                if depth == 0:
+                    obj = json.loads("".join(fragments))
+                    fragments.clear()
+                    state = "comma"
+                    yield obj
+                continue
+
+            c = buf[pos]
+            if c in " \r\n\t":
+                pos += 1
+                continue
+            if state == "start" and c == "[":
+                state = "first"
+            elif state in ("first", "comma") and c == "]":
+                state = "done"
+            elif state == "comma" and c == ",":
+                state = "item"
+            elif state in ("first", "item") and c == "{":
+                if pos and buf.find("}", pos) == -1:
+                    carry = buf[pos:]
+                    break
+                try:
+                    obj, pos = dec.raw_decode(buf, pos)
+                except json.JSONDecodeError:
+                    # Give a short trailing frame one more read on the native fast path.
+                    # Its next decode starts at offset zero, so this cannot loop.
+                    if pos and len(buf) - pos < 4096:
+                        carry = buf[pos:]
+                        break
+                    fragments.append("{")
+                    depth = 1
+                    pos += 1
+                    continue
+                state = "comma"
+                yield obj
+                continue
+            else:
+                raise http.client.HTTPException("Invalid response array framing")
+            pos += 1
+    utf8.decode(b"", final=True)
+    if state != "done" or fragments or carry:
+        raise http.client.IncompleteRead(b"")
 
 
 def web_model(name):
@@ -251,6 +381,10 @@ def assist(prompt, model=None, files=(), session=None, keep=False, out=None, kno
     known_ids: files already uploaded to this session, attached again (Gemini only sees files attached to the
     current message). The session is deleted afterwards unless keep=True; out["session"] receives its name
     and out["file_ids"] the files attached this time."""
+    timing = getattr(TIMING, "request", None)
+    if timing is not None:
+        timing["attempts"] += 1
+        timing["input_chars"] += len(prompt)
     name = session or call("widgetCreateSession", {"configId": CID, "additionalParams": {"token": "-"},
                                                    "createSessionRequest": {"session": {"name": "-", "displayName": ""}}}
                            )["session"]["name"]
@@ -302,6 +436,8 @@ def assist(prompt, model=None, files=(), session=None, keep=False, out=None, kno
             for r in ans.get("replies", []):
                 c = r.get("groundedContent", {}).get("content", {})
                 if c.get("text") and not c.get("thought"):
+                    if timing is not None and "first" not in timing:
+                        timing["first"] = time.perf_counter()
                     yield c["text"]
     finally:  # don't litter the user's Recent list with agent steps
         if not keep:
@@ -518,36 +654,85 @@ SESSIONS = {}  # prefix hash -> {"session", "n": turns covered, "used": time, "f
 SESS_LOCK = threading.Lock()
 
 
-def conv_hash(body, model, n):
-    h = hashlib.sha256(json.dumps([web_model(model or ""), body.get("systemInstruction"), body.get("tools")],
-                                  sort_keys=True).encode())
-    h.update(json.dumps(body.get("contents", [])[:n], sort_keys=True).encode())
-    return h.hexdigest()
+def prefix_keys(body, model, lengths):
+    """Compute all requested prefix digests in a single pass, outside the session lock."""
+    contents = body.get("contents", [])
+    settings = {k: v for k, v in body.items() if k != "contents"}
+    h = hashlib.sha256(json.dumps([model, settings], sort_keys=True).encode())
+    start = 0
+    keys = []
+    for n in sorted(lengths):
+        if start:
+            h.update(b",")
+        # Include turn boundaries without hashing the closing bracket of each slice.
+        encoded = json.dumps(contents[start:n], sort_keys=True, separators=(",", ":")).encode()
+        h.update(memoryview(encoded)[1:-1])
+        keys.append((n, h.digest()))
+        start = n
+    return keys
 
 
-def claim_session(body, model):
-    """The kept chat whose history is exactly this request's earlier turns, followed by the model's reply."""
+def reply_digest(reply):
+    """Match the delivered turn, ignoring only metadata added by the ACP client."""
+    parts = []
+    for part in reply.get("parts", []):
+        if "functionCall" in part:
+            part = dict(part)
+            part.pop("thoughtSignature", None)
+            call = dict(part["functionCall"])
+            call.pop("id", None)
+            part["functionCall"] = call
+        parts.append(part)
+    return hashlib.sha256(json.dumps({**reply, "parts": parts}, sort_keys=True).encode()).digest()
+
+
+def request_keys(body, model):
+    """Hash all needed boundaries once. Only digests survive this request's prep."""
+    contents = body.get("contents", [])
+    reuse_enabled = load_config()["reuse_sessions"]
+    now = time.monotonic()
+    with SESS_LOCK:
+        lengths = {n for (n, _), (_, until) in REJECTED_PREFIXES.items()
+                   if until > now and n <= len(contents)}
+        if reuse_enabled:
+            lengths.add(len(contents))
+            lengths.update(n for n, _, _ in SESSIONS
+                           if n + 1 < len(contents) and contents[n].get("role") == "model")
+    return dict(prefix_keys(body, model, lengths)) if lengths else {}
+
+
+def claim_session(body, model, keys=None):
     if not load_config()["reuse_sessions"]:
         return None
     contents = body.get("contents", [])
-    with SESS_LOCK:
-        for n in sorted({e["n"] for e in SESSIONS.values()}, reverse=True):
-            if len(contents) > n + 1 and contents[n].get("role") == "model":
-                e = SESSIONS.pop(conv_hash(body, model, n), None)
-                if e and time.time() - e["used"] > idle_seconds():  # past the idle limit: never reuse it
-                    discard(e["session"])
-                elif e:
-                    return e
-    return None
+    if keys is None:
+        keys = request_keys(body, model)
+    idle = idle_seconds()
+    for n, digest in reversed(keys.items()):
+        if n + 1 >= len(contents) or contents[n].get("role") != "model":
+            continue
+        key = (n, digest, reply_digest(contents[n]))
+        with SESS_LOCK:
+            e = SESSIONS.pop(key, None)
+        if e:
+            if time.time() - e["used"] <= idle:
+                return e
+            discard(e["session"])
 
 
-def remember(body, model, session, file_ids=()):
+def remember(body, model, session, reply, file_ids=(), keys=None):
+    # Include the delivered assistant turn. Two answers to the same prompt can branch.
+    n = len(body.get("contents", []))
+    digest = keys[n] if keys is not None and n in keys else prefix_keys(body, model, [n])[0][1]
+    key = (n, digest, reply_digest(reply))
     with SESS_LOCK:
-        SESSIONS[conv_hash(body, model, len(body.get("contents", [])))] = {
-            "session": session, "n": len(body.get("contents", [])), "used": time.time(), "files": list(file_ids)}
-        while len(SESSIONS) > 30:  # ponytail: oldest-first cap; plenty for a few parallel agents
-            oldest = min(SESSIONS, key=lambda k: SESSIONS[k]["used"])
-            discard(SESSIONS.pop(oldest)["session"])
+        olds = [SESSIONS.pop(key, None)]
+        SESSIONS[key] = {"session": session, "n": n, "used": time.time(), "files": list(file_ids)}
+        if len(SESSIONS) > 30:
+            olds.append(SESSIONS.pop(next(iter(SESSIONS))))
+    for old in olds:
+        if old and old["session"] != session:
+            discard(old["session"])
 
 
 def idle_seconds():
@@ -576,14 +761,14 @@ def build_delta(body, n):
     return delta, files[-MAX_FILES:]
 
 
-def reuse(body, model):
+def reuse(body, model, keys=None):
     """Answer in a kept chat; returns (text, session, chars sent, files sent) or None to fall back to a fresh prompt."""
-    e = claim_session(body, model)
+    e = claim_session(body, model, keys)
     if not e:
         return None
-    delta, files = build_delta(body, e["n"])
     o = {}
     try:
+        delta, files = build_delta(body, e["n"])
         text = SECTION.sub("", "".join(assist(delta, model, files, session=e["session"], keep=True, out=o,
                                               known_ids=e.get("files", []))))
     except Exception as ex:  # network, auth, expired chat: the fresh path has its own retries
@@ -621,6 +806,11 @@ def complete(prompt, model, tries=3, files=(), out=None, fallback=True):
             log(f"{model}: {'reply stalled' if isinstance(e, TimeoutError) else 'network error'}, retrying ({net}/6): {e}")
             time.sleep(min(2 ** net, 20))
             continue
+        except Exception:
+            # A size error or failed upload can occur after a kept session was created.
+            if out is not None and o.get("session"):
+                discard(o["session"])
+            raise
         if BLOCKED not in text:
             if out is not None:
                 out.update(session=o["session"], file_ids=o.get("file_ids", []))
@@ -657,7 +847,34 @@ WEB_GAVE_UP = ("Gemini Enterprise's web app failed on this step every time (\"I 
 # transcript (measured; 353k passed, 394k failed). Real Antigravity has a far larger window, so a "read all the files"
 # step (117 read_file calls, 1.2M chars) failed every step after it (live). The limit is learned on the first failure.
 TOO_BIG = "exceeded the size limit"
-SIZE_LIMIT = [10 ** 9]
+SIZE_LIMIT = [10 ** 9]  # optional hard ceiling, never lowered by another conversation
+REJECTED_PREFIXES = {}  # (turn count, digest) -> (observed safe size, expiry)
+
+
+def learned_limit(body, model, keys=None):
+    now = time.monotonic()
+    with SESS_LOCK:
+        limits = {key: cap for key, (cap, until) in REJECTED_PREFIXES.items()
+                  if until > now and key[0] <= len(body.get("contents", []))}
+    if not limits:
+        return SIZE_LIMIT[0]
+    if keys is None:
+        keys = request_keys(body, model)
+    return min([SIZE_LIMIT[0]] + [limits[k] for k in keys.items() if k in limits])
+
+
+def record_limit(body, model, limit):
+    n = len(body.get("contents", []))
+    if not n:
+        return
+    key, = prefix_keys(body, model, [n])
+    with SESS_LOCK:
+        REJECTED_PREFIXES.pop(key, None)
+        REJECTED_PREFIXES[key] = (limit, time.monotonic() + 900)
+        if len(REJECTED_PREFIXES) > 8:
+            REJECTED_PREFIXES.pop(next(iter(REJECTED_PREFIXES)))
+
+
 SAFE_SIZE = 340_000  # passed on that same transcript; only used once the limit has actually been hit
 CUT = ("\n[cut by the connector: {n:,} more characters omitted to fit Gemini Enterprise's prompt size limit. "
        "Read a smaller part (a line range) if you need the rest.]")
@@ -746,6 +963,8 @@ def withhold(body, spots):
 
 def strip_bad(body):
     """Withhold outputs already known to trip the filter, so a thread doesn't re-hit the same block every step."""
+    if not BAD:
+        return body
     bad = [s for s in result_spots(body) if out_hash(body["contents"][s[0]]["parts"][s[1]]) in BAD]
     return withhold(body, bad) if bad else body
 
@@ -812,9 +1031,11 @@ def doctor(body, model, rounds=3):
 
 
 CALL_HEAD = re.compile(r"```call[ \t]+([\w.-]+)[ \t]*\n")
-FENCE_END = re.compile(r"\n[ \t]*```")
+FENCE_END = re.compile(r"\n[ \t]*```|(?<=\})```")  # models sometimes glue the fence to the closing brace
 LEGACY_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)  # old format, in case a model slips
-BAD_ESCAPE = re.compile(r'\\(?!["\\/bfnrtu])')  # e.g. C:\Users written unescaped by the model
+# Left to right, a valid escape pair is consumed whole, so an escaped backslash (\\delta) is never split;
+# any other backslash (C:\Users, \d, \sum written unescaped by the model) is doubled.
+BAD_ESCAPE = re.compile(r'\\(u[0-9a-fA-F]{4}|["\\/bfnrt])|\\')
 
 
 PATH_KEY = re.compile(r"(path|file|dir|directory|cwd|workspace)$", re.I)  # Path, ScriptPath, Cwd; never Content
@@ -835,7 +1056,7 @@ def loads_lenient(s):
     try:
         return _fix_paths(json.loads(s, strict=False))
     except json.JSONDecodeError:
-        return _fix_paths(json.loads(BAD_ESCAPE.sub(r"\\\\", s), strict=False))
+        return _fix_paths(json.loads(BAD_ESCAPE.sub(lambda m: m.group(0) if m.group(1) else "\\\\", s), strict=False))
 
 
 def find_calls(text):
@@ -1008,7 +1229,7 @@ def redo_note(text, body):
         if len(reads) < (min(10, files - 1) if listed else 10):
             return READ_ALL_NOTE.format(n=len(reads), listed="" if listed else
                                         "List the project's files first (run_command `git ls-files`). ")
-    steps = [s.get("title", "?") for s in turn["steps"] if s.get("status") in ("pending", "in_progress")]
+    steps = [s.get("title", "?") for s in turn["active_steps"] if s.get("status") in ("pending", "in_progress")]
     if steps and "```call update_steps" not in text:  # ponytail: a checklist call in the reply means it's re-planning
         return UNFINISHED_NOTE.format(steps="; ".join(steps))
     return None
@@ -1066,10 +1287,16 @@ def this_turn(body):
     """The user's newest real message, this turn's tool calls with their results, and the newest checklist."""
     request, calls, steps, results = "", [], [], {}
     contents = body.get("contents") or []
+    # An older completed list still matters for duplicate detection, but an
+    # unrelated user question should not cause a retry for a previous task.
+    active_steps = []
     for c in contents:
-        for p in c.get("parts", []):
+        parts = c.get("parts", [])
+        if speaker(c) == "USER" and not any("functionResponse" in p for p in parts):
+            active_steps = []
+        for p in parts:
             if "functionCall" in p and p["functionCall"].get("name") == "update_steps":
-                steps = (p["functionCall"].get("args") or {}).get("steps") or []
+                steps = active_steps = (p["functionCall"].get("args") or {}).get("steps") or []
     for c in reversed(contents):
         parts = c.get("parts", [])
         if speaker(c) == "USER" and not any("functionResponse" in p for p in parts):
@@ -1082,7 +1309,7 @@ def this_turn(body):
                 f = p["functionCall"]
                 calls.append(({"name": f.get("name"), "args": f.get("args") or {}},
                               (results.get(f.get("name")) or [None]).pop() if results.get(f.get("name")) else None))
-    return {"request": request, "calls": calls, "steps": steps}
+    return {"request": request, "calls": calls, "steps": steps, "active_steps": active_steps}
 
 
 def last_model_text(body):
@@ -1177,8 +1404,10 @@ class H(BaseHTTPRequestHandler):
             threading.Timer(0.3, lambda: os._exit(0)).start()
             return
         m = re.search(r"/models/([^/:]+):(\w+)$", path)
+        started = time.perf_counter()
         n = int(self.headers.get("content-length", 0))
-        body = json.loads(self.rfile.read(n) or b"{}")
+        raw = self.rfile.read(n)
+        body = json.loads(raw or b"{}")
         if path == "/browser":  # tray "Show browser window": swap only the browser, keep serving
             save_config(show_browser=bool(body.get("show")))
             AUTH.cmds.put("show" if body.get("show") else "hide")
@@ -1195,20 +1424,29 @@ class H(BaseHTTPRequestHandler):
         if verb not in ("generateContent", "streamGenerateContent"):
             return self.send_json(400, {"error": {"code": 400, "message": f"unsupported {verb}", "status": "INVALID_ARGUMENT"}})
         STATE.update(requests=STATE["requests"] + 1, last_request=time.time(), last_model=model, busy=STATE["busy"] + 1)
+        kept = {}
+        timing = TIMING.request = {"attempts": 0, "input_chars": 0}
         try:
+            incoming = body
             body = strip_bad(body)
             prompt, files = build_prompt(body)
-            fits = len(prompt) <= SIZE_LIMIT[0]
+            original = body
+            keys = request_keys(body, model)
+            limit = learned_limit(body, model, keys)
+            fits = len(prompt) <= limit
             if not fits:
-                body = shrink(body, SIZE_LIMIT[0])
+                body = shrink(body, limit)
                 log(f"{model}: {len(prompt):,} chars is over Gemini Enterprise's size limit; cut the largest tool outputs")
                 prompt, files = build_prompt(body)
             (HERE / "last_prompt.txt").write_text(prompt, encoding="utf-8")  # debugging aid; overwritten each call
-            (HERE / "last_body.json").write_text(json.dumps(body), encoding="utf-8")
-            t0 = time.time()
-            kept, sent, sent_files = {}, None, 0
+            # Keep the original JSON when no filtering or shortening changed the body.
+            # Avoid re-encoding a multi-megabyte transcript for the debug snapshot.
+            (HERE / "last_body.json").write_bytes(raw if body is incoming and raw else json.dumps(body).encode())
+            del incoming, raw
+            t0 = time.perf_counter()
+            sent, sent_files = None, 0
             try:
-                r = reuse(body, model) if fits else None  # a cut body never matches the kept chat
+                r = reuse(body, model, keys) if fits else None  # a cut body never matches the kept chat
                 if r:
                     text, kept["session"], sent, sent_files, kept["file_ids"] = r
                 else:
@@ -1216,19 +1454,19 @@ class H(BaseHTTPRequestHandler):
                         try:
                             text = complete(prompt, model, files=files,
                                             out=kept if load_config()["reuse_sessions"] and fits else None)
+                            if attempt:
+                                record_limit(original, model, limit)
                             break
                         except RuntimeError as e:
                             if TOO_BIG not in str(e) or attempt == 3:
                                 raise
-                            SIZE_LIMIT[0] = min(SIZE_LIMIT[0], SAFE_SIZE, int(len(prompt) * 0.7))
+                            limit = min(limit, SAFE_SIZE, int(len(prompt) * 0.7))
                             fits = False
-                            body = shrink(body, SIZE_LIMIT[0])
+                            body = shrink(body, limit)
                             log(f"{model}: over Gemini Enterprise's size limit at {len(prompt):,} chars; "
-                                f"cut the largest tool outputs to fit {SIZE_LIMIT[0]:,}")
+                                f"cut the largest tool outputs to fit {limit:,}")
                             prompt, files = build_prompt(body)
                             (HERE / "last_prompt.txt").write_text(prompt, encoding="utf-8")
-                if kept.get("session"):
-                    remember(body, model, kept["session"], kept.get("file_ids", []))
             except Blocked:  # never end the user's session on a block: withhold the newest output, else explain
                 alt = without_last_results(body)
                 text = None
@@ -1253,6 +1491,8 @@ class H(BaseHTTPRequestHandler):
             if trimmed != text:
                 log(f"{model}: dropped a restatement of this turn's answer after a checklist update")
                 text = trimmed
+                if kept.get("session"):
+                    discard(kept.pop("session"))
             note = None if text == END_TURN else redo_note(text, body)  # trimmed: it already answered; don't send it back
             if note is not None:  # copied its last answer, claimed actions without a tool call, or the web app failed
                 why = {REPEAT_NOTE: "repeated the previous one", CLAIM_NOTE: "claimed actions without a tool call",
@@ -1262,9 +1502,7 @@ class H(BaseHTTPRequestHandler):
                     "was the web app's error")
                 log(f"{model}: reply {why}; asking again in a fresh chat")
                 if kept.get("session"):
-                    with SESS_LOCK:
-                        SESSIONS.pop(conv_hash(body, model, len(body.get("contents", []))), None)
-                    discard(kept["session"])
+                    discard(kept.pop("session"))
                 i = prompt.rfind("[ASSISTANT]")
                 try:
                     text = complete(prompt[:i] + note + prompt[i:] if i >= 0 else note + prompt, model, files=files)
@@ -1283,17 +1521,26 @@ class H(BaseHTTPRequestHandler):
                     log(f"{model}: web app's error every time; answered with a note instead")
                     text = WEB_GAVE_UP
             (HERE / "last_reply.txt").write_text(text, encoding="utf-8")
+            out = gemini_response(text, model, prompt)
+            if kept.get("session"):
+                remember(body, model, kept["session"], out["candidates"][0]["content"], kept.get("file_ids", []), keys)
         except Exception as e:
+            if kept.get("session"):
+                discard(kept["session"])
             STATE.update(errors=STATE["errors"] + 1, last_error=f"{time.strftime('%H:%M:%S')} {e}"[:300])
             log(f"upstream error: {e}")
             return self.send_json(502, {"error": {"code": 502, "message": str(e), "status": "UNAVAILABLE"}})
         finally:
+            TIMING.request = None
             STATE["busy"] -= 1
-        out = gemini_response(text, model, prompt)
         parts = out["candidates"][0]["content"]["parts"]
+        finished = time.perf_counter()
+        first = f"{timing['first'] - started:.3f}" if "first" in timing else "none"
         log(f"{model}: {len(prompt):,} chars in" + (f" (reused chat, sent {sent:,})" if sent else "")
             + (f" + {sent_files if sent else len(files)} files" if (sent_files if sent else files) else "") + f", {len(text):,} out, "
-            f"{sum('functionCall' in p for p in parts)} tool calls, {time.time() - t0:.1f}s")
+            f"{sum('functionCall' in p for p in parts)} tool calls, {finished - t0:.1f}s"
+            f" prep_s={t0 - started:.3f} first_upstream_text_s={first} ready_s={finished - started:.3f}"
+            f" attempts={timing['attempts']} attempted_chars={timing['input_chars']}")
         if verb == "generateContent":
             return self.send_json(200, out)
         # ponytail: single SSE chunk after the full answer; true token streaming if latency bothers you
@@ -1314,12 +1561,15 @@ TO_T3 = [("gemini-3.7-flash", "gemini-3.5-flash"), ("Gemini 3.7 Flash", "Gemini 
 HIDDEN = "gemini-3.6-flash"
 
 
+ACP_PAYLOAD = {"text", "content", "arguments", "args", "output", "input", "prompt", "data"}
+
+
 def _drop_hidden(o):
     if isinstance(o, list):
         return [_drop_hidden(x) for x in o
                 if not (isinstance(x, dict) and str(x.get("modelId", x.get("value", ""))).startswith(HIDDEN))]
     if isinstance(o, dict):
-        return {k: _drop_hidden(v) for k, v in o.items()}
+        return {k: v if k in ACP_PAYLOAD else _drop_hidden(v) for k, v in o.items()}
     return o
 
 
@@ -1329,7 +1579,7 @@ def _rename(o, pairs):
     if isinstance(o, list):
         return [_rename(x, pairs) for x in o]
     if isinstance(o, dict):
-        return {k: _rename(v, pairs) for k, v in o.items()}
+        return {k: v if k in ACP_PAYLOAD else _rename(v, pairs) for k, v in o.items()}
     if isinstance(o, str):
         for a, b in pairs:
             if o.startswith(a):
@@ -1410,23 +1660,23 @@ def login():
     from playwright.sync_api import sync_playwright
     start = f"https://vertexaisearch.cloud.google.com/us/home/cid/{CID}?hl=en_US"
     with sync_playwright() as p:
-        ctx = p.firefox.launch_persistent_context(str(PROFILE), headless=False, viewport={"width": 1200, "height": 850})
+        ctx = launch_browser(p, BROWSER, PROFILE, False, viewport={"width": 1200, "height": 850})
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         ok = threading.Event()
         page.on("request", lambda r: "discoveryengine" in r.url and "authorization" in r.headers and ok.set())
         page.goto(start)
-        print("Sign in with your Purdue account in the Firefox window (up to 10 minutes)...", flush=True)
+        print(f"Sign in with your Purdue account in the {BROWSER} window (up to 10 minutes)...", flush=True)
         deadline = time.time() + 600
         while time.time() < deadline and not (ok.is_set() and page.url.startswith(APP_HOST)):
             try:
                 page.wait_for_timeout(1000)
             except Exception:  # window closed by the user
                 sys.exit("Sign-in window closed before finishing.")
-        if not ok.is_set():
+        if not ok.is_set() or not page.url.startswith(APP_HOST):
             sys.exit("Timed out waiting for sign-in.")
         page.wait_for_timeout(3000)
         save_config(app_url=page.url.split("#")[0])
-        print(f"Signed in. App URL saved: {page.url}", flush=True)
+        print("Signed in. App URL saved.", flush=True)
         ctx.close()
 
 
@@ -1458,6 +1708,8 @@ def main():
         return agy(sys.argv[2:])
     if sys.stderr is None:  # started windowless (pythonw) by the tray or launcher
         sys.stdout = sys.stderr = open(HERE / "proxy.log", "a", buffering=1, encoding="utf-8")
+    if cmd == "browser-check":
+        return browser_check(sys.argv[2] if len(sys.argv) > 2 else BROWSER)
     if cmd == "login":
         return login()
     if cmd == "logout":

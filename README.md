@@ -46,7 +46,7 @@ and PowerShell 7 both work, no admin needed) and paste:
 irm https://raw.githubusercontent.com/lflowers01/emulated-antigravity/main/install.ps1 | iex
 ```
 
-A Firefox window opens. Sign in with your Purdue account, and the window closes by itself when you're done.
+A connector browser window opens. Sign in with your Purdue account, and the window closes by itself when you're done.
 That's it. Now:
 
 - **Terminal:** Start menu → **Emulated Antigravity (terminal)**, or run
@@ -74,12 +74,12 @@ and you don't need to sign in again. Finish or pause any running T3 Code or term
 the restart interrupts it. Check what changed in the [version history](https://github.com/lflowers01/emulated-antigravity/commits/main).
 
 **AI agents** (Claude Code, Codex, Antigravity, ...) asked to set this up for a user: run the same command. The
-only step that needs the human is **signing in** in the Firefox window. Never enter credentials yourself.
+only step that needs the human is **signing in** in the connector browser window. Never enter credentials yourself.
 Details are in [For AI agents](#for-ai-agents-installing-or-debugging-this).
 
 ## How it works
 
-1. **You sign in once.** A Firefox window is the only place you type your Purdue password. The connector then
+1. **You sign in once.** A connector browser window is the only place you type your Purdue password. The connector then
    keeps a hidden copy of that browser open so your session stays alive, the same as leaving a tab open.
 2. **Antigravity thinks it's talking to Google's Gemini API.** It's actually talking to a small program on your
    own PC (`127.0.0.1:48765`), the connector.
@@ -95,7 +95,7 @@ Details are in [For AI agents](#for-ai-agents-installing-or-debugging-this).
  you ─▶ Antigravity (terminal or T3 Code)
            │  "Gemini API" request
            ▼
-        connector on your PC ──▶ hidden Firefox, signed in ──▶ Purdue Gemini Enterprise
+        connector on your PC ──▶ hidden browser, signed in ──▶ Purdue Gemini Enterprise
            ▲                                                          │
            └──────────── reply + tool calls ◀─────────────────────────┘
 ```
@@ -106,10 +106,10 @@ Everything runs on your computer. Your sign-in never leaves your PC except to ta
 
 1. Installs Python 3.12 if you don't have 3.10 or newer, using `winget` or else python.org's installer.
 2. Copies this project to `%LOCALAPPDATA%\EmulatedAntigravity`.
-3. Installs Playwright and its Firefox build.
+3. Checks Playwright with a temporary browser profile before replacing connector files. By default it tries the configured browser (initially Firefox), then installed Microsoft Edge or Google Chrome.
 4. Installs the Antigravity CLI with Google's official installer if `agy` is missing.
-5. Writes `bin\agy.cmd` (the launcher; it runs Python, so Smart App Control doesn't block it) and builds `EmulatedAntigravityTray.exe` with the C# compiler that comes with Windows. If Windows Application Control blocks the tray app, the connector runs without the tray icon.
-6. Opens Firefox so you can sign in.
+5. Writes `bin\agy.cmd` (the launcher runs Python and remains subject to local policy) and builds `EmulatedAntigravityTray.exe` with the C# compiler that comes with Windows. If Windows Application Control blocks the tray app, the connector runs without the tray icon.
+6. Opens the selected browser so you can sign in.
 7. Adds the **Emulated Antigravity** provider to T3 Code, if T3 Code is installed.
 8. Adds Start menu shortcuts, starts the tray app, and sets it to start with Windows.
 
@@ -130,7 +130,7 @@ Everything runs on your computer. Your sign-in never leaves your PC except to ta
   (10k to 1000k tokens, default 1000k = 1M). Antigravity summarizes a long chat as it gets close to this size, so a lower
   value keeps long chats faster but summarizes older detail. It applies to new chats.
   **Debug settings** (collapsed by default):
-  - *Expose browser window*: off by default. Shows the connector's Firefox window. Turning it on or off doesn't
+  - *Expose browser window*: off by default. Shows the selected connector browser. Turning it on or off doesn't
     interrupt running requests.
   - *Delete connector chats from web history*: on by default. Each agent step uses a temporary web chat, and
     this setting deletes it right after the step.
@@ -170,7 +170,7 @@ Everything runs on your computer. Your sign-in never leaves your PC except to ta
   the step. Each step sends the newest 10; older ones are noted in the transcript but not re-sent. The effort setting has no effect.
 - **Your account, your responsibility:** this automates your own web session. Use it the way you'd use the
   website, and follow Purdue's acceptable use policies.
-- **Privacy:** everything runs on your PC. Your session is stored in the install folder's `profile\`. Never share that folder.
+- **Privacy:** everything runs on your PC. Your session is stored in the install folder under `profile`, `profile-msedge` or `profile-chrome`. Never share these folders.
 
 ## Troubleshooting
 
@@ -182,6 +182,36 @@ Everything runs on your computer. Your sign-in never leaves your PC except to ta
 | A reply says a security policy blocked it | The proxy retries automatically. Each blocked prompt is saved in `blocked\` (newest 20) and named in `proxy.log`. If it keeps happening, open an issue with one of those files (remove anything private first) |
 | A Google sign-in page keeps opening in your browser | A script or tool is running the original `agy`, which can't sign in with Purdue anymore. Point it at `%LOCALAPPDATA%\EmulatedAntigravity\bin\agy.cmd`, or put that `bin` folder first on your user PATH so `agy` means the connector everywhere |
 | Anything else | Tray → *Open log* (`proxy.log` has one line per request, with timing and tool-call count) |
+
+### Browser fails before sign-in
+
+If Firefox shows “Couldn’t load XPCOM”, check the Windows Code Integrity log for a
+matching blocked DLL (for example `lgpllibs.dll`). An XPCOM message alone does
+not establish the cause. Keep Smart App Control enabled. Use only a browser your
+organization approves. Never copy DLLs or browser cookies between installations.
+
+With the updated source, test an installed browser without logging in. Run from the
+source directory with the connector's Python environment. The probe uses a new
+temporary profile and a blank page. It leaves the running service alone.
+
+```powershell
+python .\gemproxy.py browser-check msedge
+```
+
+If the probe succeeds and all sessions are idle, select that browser when updating
+from the same source directory. Use `chrome` for installed Google Chrome or
+`firefox` for bundled Playwright Firefox. An explicit choice disables automatic
+fallback. If no approved browser starts, ask your administrator for help.
+
+```powershell
+$env:EMULATED_ANTIGRAVITY_BROWSER = 'msedge'
+try { .\install.ps1 } finally { Remove-Item Env:EMULATED_ANTIGRAVITY_BROWSER }
+```
+
+A browser change uses a separate connector profile and requires sign-in again.
+The old profile remains on disk. Sign out applies to the current profile only.
+A successful probe tests startup and rendering. Campus authentication, browser
+management policies and the actual account still require a sign-in test.
 
 **Uninstall:**
 1. Tray → *Quit*.
@@ -198,7 +228,7 @@ Follow these steps exactly. Never handle the user's credentials.
 
 1. **Install:** `irm https://raw.githubusercontent.com/lflowers01/emulated-antigravity/main/install.ps1 | iex`.
    It's idempotent. The install root is `%LOCALAPPDATA%\EmulatedAntigravity`, or `$env:EMULATED_ANTIGRAVITY_DIR` if set.
-2. **Sign-in needs the human.** `python gemproxy.py login` opens a visible Firefox, where the human signs in with
+2. **Sign-in needs the human.** `python gemproxy.py login` opens a visible browser, where the human signs in with
    Purdue SSO and 2FA. Never type credentials yourself. The command exits 0 once a session is captured, and saves
    `app_url` (including the `/u/N` account slot) to `config.json`.
 3. **Health:** `GET http://127.0.0.1:48765/health` returns `status` (`starting`, `ready`, `signed_out` or `error`)
@@ -214,7 +244,7 @@ Follow these steps exactly. Never handle the user's credentials.
    - `python tests\test_parser.py`: offline tool-call parsing check.
    - `python tests\test_proxy.py`: proxy running. Checks a plain reply, a tool call, a tool result and a 150k-character prompt.
    - `python tests\acp_probe.py --prompt`: drives `bin\agy.cmd` over ACP the way T3 does, and prints the model list.
-   - `powershell -ExecutionPolicy Bypass -File tests\test_app_control.ps1`: proves nothing the connector runs would be blocked by Smart App Control. It loads Microsoft's Smart App Control policy in audit mode (admin, one UAC prompt), checks that a new unsigned exe is flagged, runs the connector, T3's ACP path and the terminal, then removes the policy. It restarts the connector.
+   - `powershell -ExecutionPolicy Bypass -File tests\test_app_control.ps1`: tests the current machine and browser build in audit mode. It cannot certify another build or an enforced policy. It loads Microsoft's Smart App Control policy in audit mode (admin, one UAC prompt), checks that a new unsigned exe is flagged, runs the connector, T3's ACP path and the terminal, then removes the policy. It restarts the connector.
    - `python tests\test_session_cleanup.py`: proxy stopped. Checks that no web chats are left behind.
 7. **Config** (`config.json`; edit with `python gemproxy.py set <key> <json-value>`):
 
@@ -230,6 +260,19 @@ Follow these steps exactly. Never handle the user's credentials.
 
    Debugging: `last_prompt.txt` and `last_reply.txt` hold the latest exchange. `POST /debug/raw {"prompt", "model"}`
    sends one unwrapped prompt, which is useful for finding out why a reply gets blocked.
+
+### Reading latency logs
+
+On successful generation requests, the first duration after the tool count starts
+after local preparation. The additional fields use seconds from the beginning of
+the HTTP body read. `prep_s` measures request parsing and prompt preparation,
+`first_upstream_text_s` marks the first visible upstream text across all attempts
+(including discarded answers), and `ready_s` marks the validated response before
+writing it to the client. The client still receives a single completed reply.
+`attempts` counts upstream assistant invocations started. `attempted_chars` sums
+their text lengths before attachment processing. Neither field measures billed
+tokens, cache hits, or bytes delivered. Debug snapshots can contain private data.
+Keep the snapshots local.
 
 ### Files
 

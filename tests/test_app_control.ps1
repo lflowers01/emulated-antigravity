@@ -1,4 +1,4 @@
-# Proves the connector runs on PCs with Smart App Control (Windows App Control) without being blocked.
+# Audit-mode evidence for the tested build and machine only. Does not certify enforced policy on another PC.
 #
 #   powershell -ExecutionPolicy Bypass -File tests\test_app_control.ps1 [-Dir <install folder>]
 #
@@ -76,11 +76,16 @@ try {
 }
 
 # 4. what Smart App Control would have blocked
-$ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-CodeIntegrity/Operational'; Id = 3076, 3077; StartTime = $t0 } -ErrorAction SilentlyContinue)
-$files = $ev | ForEach-Object { if ($_.Message -match 'attempted to load (.+?) that did not meet') { $Matches[1] } } | Sort-Object -Unique
+$ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-CodeIntegrity/Operational'; Id = 3033, 3076, 3077; StartTime = $t0 } -ErrorAction SilentlyContinue)
+$files = $ev | ForEach-Object {
+    $fields = ([xml]$_.ToXml()).Event.EventData.Data
+    $image = $fields | Where-Object { $_.Name -eq 'FileName' } | Select-Object -First 1
+    if ($image) { $image.InnerText }
+    elseif ($_.Message -match 'attempted to load (.+?) that did not meet') { $Matches[1] }
+    else { Check $false "Unable to identify the image for event $($_.Id)" } } | Sort-Object -Unique
 $files | Set-Content (Join-Path $Out 'flagged.txt')
 Check ($files -match [regex]::Escape((Split-Path $canary -Leaf))) 'positive control: a new unsigned exe IS flagged (the audit works)'
-$ours = @($files | Where-Object { $_ -notmatch 'canary-' } | Where-Object { $_ -match 'EmulatedAntigravity|ms-playwright|Python|site-packages|\\agy\\|node\.exe|firefox' })
+$ours = @($files | Where-Object { $_ -notmatch 'canary-' } | Where-Object { $_ -match 'EmulatedAntigravity|ms-playwright|Python|site-packages|\\agy\\|node\.exe|firefox|msedge\.exe|chrome\.exe' })
 Check ($ours.Count -eq 0) "nothing the connector runs is flagged$(if ($ours.Count) { ': ' + ($ours -join ', ') })"
 $other = @($files | Where-Object { $_ -notmatch 'canary-' -and $ours -notcontains $_ })
 if ($other.Count) { Say "note: unrelated flagged files (other apps running meanwhile): $($other -join ', ')" }

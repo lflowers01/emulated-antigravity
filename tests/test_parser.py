@@ -119,3 +119,12 @@ req = sent_req["streamAssistRequest"]
 assert req["toolsSpec"] == {} and req["assistGenerationConfig"] == {"modelId": "gemini-4-carbon"}, req
 assert "generate_images" not in g.DEFAULTS and "Image generation" not in g.build_prompt({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]})[0]
 print("chosen model honored OK")
+
+
+# Escape repair must not split an already-escaped backslash (live failures: \\delta -> \\\delta).
+assert g.loads_lenient(r'{"a": "x \\delta \d C:\Users \u2013 \n"}')["a"] == "x \\delta \\d C:\\Users \u2013 \n"
+assert g.loads_lenient(r'{"a": "\\\\server \q"}')["a"] == "\\\\server \\q"
+# A closing fence glued to the brace still ends the call; a fence inside content does not.
+calls = list(g.find_calls('```call write_file\n{"Path": "a.md", "Content": "x\\n```\\ny}```"}```'))
+assert calls[0][2] == "write_file" and calls[0][3]["Content"] == "x\n```\ny}```", calls
+print("escape/fence regressions ok")
