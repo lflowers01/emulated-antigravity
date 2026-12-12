@@ -274,6 +274,9 @@ their text lengths before attachment processing. Neither field measures billed
 tokens, cache hits, or bytes delivered. Debug snapshots can contain private data.
 Keep the snapshots local.
 
+[docs/performance-audit.md](docs/performance-audit.md) breaks down where a request's time goes and
+why the remaining time is almost all Gemini Enterprise's own processing.
+
 ### Files
 
 | File | Purpose |
