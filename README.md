@@ -214,6 +214,7 @@ Follow these steps exactly. Never handle the user's credentials.
    - `python tests\test_parser.py`: offline tool-call parsing check.
    - `python tests\test_proxy.py`: proxy running. Checks a plain reply, a tool call, a tool result and a 150k-character prompt.
    - `python tests\acp_probe.py --prompt`: drives `bin\agy.cmd` over ACP the way T3 does, and prints the model list.
+   - `powershell -ExecutionPolicy Bypass -File tests\test_app_control.ps1`: proves nothing the connector runs would be blocked by Smart App Control. It loads Microsoft's Smart App Control policy in audit mode (admin, one UAC prompt), checks that a new unsigned exe is flagged, runs the connector, T3's ACP path and the terminal, then removes the policy. It restarts the connector.
    - `python tests\test_session_cleanup.py`: proxy stopped. Checks that no web chats are left behind.
 7. **Config** (`config.json`; edit with `python gemproxy.py set <key> <json-value>`):
 
