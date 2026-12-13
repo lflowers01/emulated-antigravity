@@ -72,6 +72,15 @@ KEEP = ("authorization", "x-goog-authuser", "x-server-token", "x-goog-api-client
 STATE = {"status": "starting", "account": None, "started": time.time(), "requests": 0, "errors": 0,
          "blocked": 0, "last_request": None, "last_model": None, "last_error": None, "busy": 0,
          "gave_up": 0, "gave_up_model": None, "gave_up_file": None}  # unrecoverable blocks (tray offers a report)
+# Requests in flight per T3 session: the ACP shim tags agy's base URL with /s/<tag>/ and asks GET /inflight/<tag>.
+INFLIGHT, INFLIGHT_LOCK = {}, threading.Lock()
+
+
+def inflight(tag, n):
+    with INFLIGHT_LOCK:
+        INFLIGHT[tag] = INFLIGHT.get(tag, 0) + n
+        if not INFLIGHT[tag]:
+            del INFLIGHT[tag]
 
 
 # Threaded HTTP requests can overlap. Keep only numeric, request-local diagnostics.
@@ -1494,6 +1503,8 @@ class H(BaseHTTPRequestHandler):
         if self.from_browser():
             return
         path = self.path.split("?")[0].rstrip("/")
+        if path.startswith("/inflight/"):
+            return self.send_json(200, {"busy": INFLIGHT.get(path[10:], 0)})
         if path in ("", "/health"):
             return self.send_json(200, {**STATE, "uptime": int(time.time() - STATE["started"]), "port": PORT,
                                         "app_url": APP_URL, "dir": str(HERE)})
@@ -1536,6 +1547,9 @@ class H(BaseHTTPRequestHandler):
         if verb not in ("generateContent", "streamGenerateContent"):
             return self.send_json(400, {"error": {"code": 400, "message": f"unsupported {verb}", "status": "INVALID_ARGUMENT"}})
         STATE.update(requests=STATE["requests"] + 1, last_request=time.time(), last_model=model, busy=STATE["busy"] + 1)
+        tag = re.match(r"/s/([\w-]+)/", path)
+        tag = tag[1] if tag else None
+        inflight(tag, 1)
         kept = {}
         timing = TIMING.request = {"attempts": 0, "input_chars": 0}
         try:
@@ -1651,6 +1665,7 @@ class H(BaseHTTPRequestHandler):
         finally:
             TIMING.request = None
             STATE["busy"] -= 1
+            inflight(tag, -1)
         parts = out["candidates"][0]["content"]["parts"]
         finished = time.perf_counter()
         first = f"{timing['first'] - started:.3f}" if "first" in timing else "none"
@@ -1705,9 +1720,19 @@ def _rename(o, pairs):
     return o
 
 
-def shim(argv):
+KEEPALIVE_S = 240  # T3 stops an Antigravity turn after 15 silent minutes; Gemini Enterprise can think longer than that
+
+
+def shim(argv, tag=None):
     import subprocess
     p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    prompts, last_out, out_lock = {}, [time.monotonic()], threading.Lock()  # prompt request id -> sessionId
+
+    def emit(dst, b):
+        with out_lock:
+            dst.write(b)
+            dst.flush()
+            last_out[0] = time.monotonic()
 
     def pump(src, dst, pairs, filt):
         for line in src:
@@ -1718,9 +1743,40 @@ def shim(argv):
                     s = json.dumps(_rename(_drop_hidden(o) if filt else o, pairs)) + "\n"
                 except json.JSONDecodeError:
                     pass
-            dst.write(s.encode("utf-8"))
-            dst.flush()
+            if tag and '"session/prompt"' in s or prompts and filt and len(s) < 20000 and ('"stopReason"' in s or '"error"' in s):
+                try:
+                    o = json.loads(s)
+                    if o.get("method") == "session/prompt":
+                        prompts[o["id"]] = o["params"]["sessionId"]
+                    elif filt and "method" not in o:
+                        prompts.pop(o.get("id"), None)
+                except (json.JSONDecodeError, KeyError, TypeError, AttributeError):
+                    pass
+            if filt:  # agy -> T3 shares stdout with keepalive()
+                emit(dst, s.encode("utf-8"))
+            else:
+                dst.write(s.encode("utf-8"))
+                dst.flush()
         dst.close()
+
+    def keepalive():
+        """While agy waits on a slow Gemini reply (one of this session's connector requests is still in flight),
+        tell T3 it is still thinking so T3's 15-minute silence limit doesn't kill a turn that is only waiting."""
+        while p.poll() is None:
+            time.sleep(min(30, KEEPALIVE_S))
+            if not prompts or time.monotonic() - last_out[0] < KEEPALIVE_S:
+                continue
+            try:
+                busy = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{PORT}/inflight/{tag}", timeout=5).read())["busy"]
+            except (OSError, ValueError, KeyError):
+                continue
+            for sid in set(prompts.values()) if busy else ():
+                emit(sys.stdout.buffer, (json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": sid, "update": {"sessionUpdate": "agent_thought_chunk",
+                                                 "content": {"type": "text", "text": "."}}}}) + "\n").encode())
+
+    if tag:
+        threading.Thread(target=keepalive, daemon=True).start()
 
     # T3 -> agy: only translate ids (names like "Auto" may appear in user prompts)
     threading.Thread(target=pump, args=(sys.stdin.buffer, p.stdin, [(b, a) for a, b in TO_T3[::2]], False),
@@ -1760,7 +1816,9 @@ def agy(args):
                 break
             time.sleep(0.5)
     if acp and not probe:
-        return shim([real, *args])  # T3 sessions go through the model-list translator
+        tag = os.urandom(6).hex()
+        os.environ["GOOGLE_GEMINI_BASE_URL"] += f"/s/{tag}"  # lets the shim see this session's requests in flight
+        return shim([real, *args], tag)  # T3 sessions go through the model-list translator
     argv = list(args)
     if not probe and not acp and "--settings" not in argv:
         argv[:0] = ["--settings", str(HERE / "agy-settings.json")]  # Gemini API backend instead of Google sign-in
