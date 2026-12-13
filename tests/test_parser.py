@@ -128,3 +128,108 @@ assert g.loads_lenient(r'{"a": "\\\\server \q"}')["a"] == "\\\\server \\q"
 calls = list(g.find_calls('```call write_file\n{"Path": "a.md", "Content": "x\\n```\\ny}```"}```'))
 assert calls[0][2] == "write_file" and calls[0][3]["Content"] == "x\n```\ny}```", calls
 print("escape/fence regressions ok")
+
+
+# The web app's handoff note (live replies, Carbon 12/2026) is cut from replies and history, nothing else is.
+real_cfg = g.load_config
+g.load_config = lambda: {**g.DEFAULTS, "hide_routing": True}
+notes = ["I will transfer the coding session and uploaded images to the file and coding agent to continue.",
+         "I will hand off to the file and coding specialist to process the uploaded files and continue the session.",
+         "I'll transfer this coding session and the uploaded images to the file and coding agent.",
+         "I am transferring this session and its uploaded images to the file and coding specialist to continue.",
+         "Handing off the session to the file and coding agent.",
+         "I will pass the uploaded images and transcript to our file and coding specialist to generate the next message.",
+         "I will route this session and its attached images to our file and coding specialist to write the next message."]
+for n in notes:
+    assert g.strip_routing(f"\n\n{n}\n\nChecking the log.\n```call x\n{{}}\n```") == "\n\nChecking the log.\n```call x\n{}\n```", n
+    assert g.strip_routing(f"[ASSISTANT] {n}\nNext.") == "[ASSISTANT] Next.", n
+    assert g.strip_routing(n) == n, "a reply that is only the note is kept, never emptied"
+keep = "I will hand off the review to the reviewer subagent. Then the file and coding work continues."
+assert g.strip_routing(keep) == keep, "ordinary handoffs stay"
+assert g.strip_routing(f"Done. {notes[0]}") == f"Done. {notes[0]}", "only a note that opens a line"
+out = g.gemini_response(f"{notes[0]}\n\nAll set.", "m")["candidates"][0]["content"]["parts"][0]["text"]
+assert out == "All set.", out
+g.load_config = lambda: {**g.DEFAULTS, "hide_routing": False}
+assert g.strip_routing(notes[0] + "\nx") == notes[0] + "\nx", "toggle off keeps it"
+g.load_config = real_cfg
+print("routing notes ok")
+g.load_config = lambda: {**g.DEFAULTS, "hide_routing": True}
+cross = "I will hand off to the reviewer. The file and coding agent is idle."
+assert g.strip_routing(cross) == cross, "no match across sentences"
+g.load_config = real_cfg
+
+
+# Raw stream shape with an image attached (live, 12/2026): root_agent writes the hand-off note, calls
+# transfer_to_agent, then file_and_coding_agent answers. Only the answer reaches the agent.
+def stream(*objs):
+    return io.BytesIO(json.dumps([{"streamAssistResponse": {"answer": {"adkAuthor": a, "replies": [r]}}} for a, r in objs]).encode())
+txt = lambda t, thought=False: {"groundedContent": {"content": {"text": t, **({"thought": True} if thought else {})}}}
+handoff = [("root_agent", txt("Analyzing", True)), ("root_agent", txt("I will inspect the uploaded image to")),
+           ("root_agent", txt(" compose the next message.\n\n")),
+           ("root_agent", {"functionCall": {"functionName": "transfer_to_agent", "args": {"agent_name": "file_and_coding_agent"}}}),
+           ("root_agent", {"functionResponse": {"functionName": "transfer_to_agent"}}),
+           ("file_and_coding_agent", {"groundedContent": {"content": {"executableCode": {"code": "x"}}}}),
+           ("file_and_coding_agent", txt("The image renders.")), ("file_and_coding_agent", txt(" Next."))]
+plain = [("root_agent", txt("Plain ")), ("root_agent", txt("answer."))]
+g.iter_json_array = lambda r: g._stream_objects(r)  # an earlier check stubs it out
+def run(objs, files, hide=True):
+    g.load_config = lambda: {**g.DEFAULTS, "hide_routing": hide}
+    g.call = lambda m, b, stream=False: {"session": {"name": "s1"}} if m == "widgetCreateSession" else globals()["stream"](*objs)
+    g.upload, g.discard = (lambda s, n, d, m: "id-" + n), (lambda name: None)
+    try:
+        return "".join(g.assist("hi", files=files))
+    finally:
+        g.call, g.upload, g.discard = real
+        g.load_config = real_cfg
+img = [("p.png", b"x", "image/png")]
+assert run(handoff, img) == "The image renders. Next.", run(handoff, img)
+assert run(handoff, img, hide=False).startswith("I will inspect"), "toggle off keeps the note"
+assert run(plain, img) == "Plain answer.", "no hand-off: root agent's text is the answer"
+assert run(plain, []) == "Plain answer."
+print("hand-off stream ok")
+
+# A reply that re-types the last [USER] turn (tool results) is cut back to the model's own words.
+res = '```result edit_file\n{"output": "Applied 1 edit"}\n```\n```result run_command\n{"output": "ok"}\n```\n'
+echo = "Applying fixes.\n\n[USER] " + res + "\n[ASSISTANT]\n\n\nCurrent time: 2026-12-13T00:17:04+0000 (Sunday)\nNext step."
+assert g.strip_echo(echo) == "Applying fixes.\n\nNext step.", repr(g.strip_echo(echo))
+call = "[USER] " + res + '```call read_file\n{"path": "a"}\n```'
+assert g.strip_echo(call) == '```call read_file\n{"path": "a"}\n```', "calls after the echo are kept"
+assert g.strip_echo("[USER] " + res) == "[USER] " + res, "never turn a reply into nothing"
+assert g.strip_echo("Quote: [USER] said hi") == "Quote: [USER] said hi", "only a line-opening [USER] turn"
+assert "Applied" not in g.gemini_response(echo, "m")["candidates"][0]["content"]["parts"][0]["text"]
+print("transcript echo ok")
+
+# Google's transient 500 is retried, not passed to the agent as a provider error.
+_n = {"i": 0}
+_real_assist, _real_sleep = g.assist, g.time.sleep
+def _flaky(*a, **k):
+    _n["i"] += 1
+    if _n["i"] == 1:
+        raise RuntimeError('{"code": 500, "message": "\\"WidgetService.WidgetStreamAssist\\" error: Internal error encountered.", "status": "INTERNAL"}')
+    yield "ok"
+g.assist, g.time.sleep = _flaky, lambda s: None
+assert g.complete("p", "gemini-4-carbon") == "ok" and _n["i"] == 2
+_n["i"] = 0
+def _bad(*a, **k):
+    _n["i"] += 1
+    raise RuntimeError("WidgetStreamAssist 400: bad request")
+    yield
+g.assist = _bad
+try:
+    g.complete("p", "gemini-4-carbon"); raise AssertionError("400 must not be retried")
+except RuntimeError as e:
+    assert "400" in str(e) and _n["i"] == 1
+g.assist, g.time.sleep = _real_assist, _real_sleep
+print("transient 500 retry ok")
+
+# Looser echo seen live (website thread): one-line [USER] result, then [ASSISTANT] + the web app's upload notice.
+_live = ('Let us update posts.py.\n\n[USER] ```result update_steps {"output": "OK"}\n\n```result edit_file\n'
+         '{"output": "Applied 3 edits"}\n```\n\n```result\n{"output": "Created file."}\n```\n\n'
+         '[ASSISTANT] <start_of_user_uploaded_file: file-d495c98f.jpeg>File input_file_90.jpeg is now available in '
+         'the current working directory for the code interpreter.\nNext step.')
+_c = g.strip_echo(_live)
+assert "[USER]" not in _c and "Applied" not in _c and "uploaded_file" not in _c, _c
+assert _c.startswith("Let us update posts.py.") and _c.rstrip().endswith("Next step."), _c
+assert g.strip_echo("[USER] ```result x\n{}\n```") == "[USER] ```result x\n{}\n```"  # nothing else: keep as is
+assert g.strip_echo("I saw [USER] and [ASSISTANT] labels.") == "I saw [USER] and [ASSISTANT] labels."
+print("loose echo ok")

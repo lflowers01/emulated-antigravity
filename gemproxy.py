@@ -32,7 +32,8 @@ DEFAULTS = {
     "context_tokens": 1000000,  # window reported to Antigravity; it compacts (summarizes) as a chat nears it (tray slider)
     "reuse_sessions": True,  # keep a step's web chat and send only what's new next step (much faster in long chats)
     "reuse_idle_minutes": 15,  # a kept chat unused this long is dropped (and deleted); the next step starts fresh
-    "report_blocks": True,  # tray offers to file a GitHub issue when a step stays blocked after every recovery
+    "report_blocks": True,
+    "hide_routing": True,  # cut Gemini Enterprise's "I will transfer ... to the file and coding agent" notes (tray checkbox)  # tray offers to file a GitHub issue when a step stays blocked after every recovery
 }
 
 
@@ -424,6 +425,11 @@ def assist(prompt, model=None, files=(), session=None, keep=False, out=None, kno
     model = model and web_model(model)
     if model:
         req["assistGenerationConfig"] = {"modelId": model}
+    # With files attached, the web app's root_agent may announce a hand-off ("I will transfer ... to the file and coding
+    # agent"), call transfer_to_agent, and let file_and_coding_agent answer (raw stream, live 12/2026). Hold the root
+    # agent's text until it's clear whether a hand-off follows; drop it if one does.
+    hold = bool(ids) and load_config()["hide_routing"]
+    held = []
     try:
         resp = call("widgetStreamAssist", {"configId": CID, "additionalParams": {"token": "-"},
                                            "streamAssistRequest": req}, stream=True)
@@ -433,12 +439,21 @@ def assist(prompt, model=None, files=(), session=None, keep=False, out=None, kno
             if "error" in obj:
                 raise RuntimeError(json.dumps(obj["error"])[:500])
             ans = obj.get("streamAssistResponse", {}).get("answer", {})
+            root = hold and ans.get("adkAuthor") == "root_agent"
             for r in ans.get("replies", []):
+                if root and r.get("functionCall", {}).get("functionName") == "transfer_to_agent":
+                    held.clear()  # the hand-off note, not the answer
                 c = r.get("groundedContent", {}).get("content", {})
                 if c.get("text") and not c.get("thought"):
                     if timing is not None and "first" not in timing:
                         timing["first"] = time.perf_counter()
+                    if root:
+                        held.append(c["text"])
+                        continue
+                    yield from held
+                    held.clear()
                     yield c["text"]
+        yield from held  # no hand-off: the root agent's text was the answer
     finally:  # don't litter the user's Recent list with agent steps
         if not keep:
             discard(name)
@@ -499,6 +514,40 @@ SANITIZE = [
     (re.compile(r"<SYSTEM_MESSAGE>\s*\[Message\][^\n]*?content="), "Note from Antigravity: "),
     (re.compile(r"</?SYSTEM_MESSAGE>"), ""),
 ]
+# With images attached, the web app hands the turn to its "file and coding" agent and the reply opens with the handoff
+# ("I will transfer the coding session and uploaded images to the file and coding agent."). Models then copy it from
+# history into every later reply, reworded each time (transfer, hand off, pass, route: live, Carbon, 12/2026). Cut the
+# sentence that opens a line and names that agent, from replies and from history.
+ROUTING = re.compile(r"^((?:\[ASSISTANT\] )?)[ \t]*(?=\w)[^\n.!?]{0,300}?"
+                     r"\bfile and coding (?:agent|specialist)\b[^\n]{0,300}?[.!](?=\s|$)[ \t]*\n*", re.I | re.M)
+
+
+def strip_routing(text):
+    if not load_config()["hide_routing"]:  # read per call so the tray toggle applies immediately
+        return text
+    cut = ROUTING.sub(r"\1", text)
+    return cut if cut.strip() else text  # never turn a reply into nothing
+
+
+# The prompt is one flattened transcript, so a reply sometimes opens by re-typing the last [USER] turn (its tool
+# results) and the next [ASSISTANT] label before going on (Carbon, 12/2026). The results were real, but the echo shows
+# in the chat and goes back into history as the model's own words. Cut it; the model never speaks as [USER].
+ECHO = re.compile(r"^\[USER\][ \t]*\n?(?:```result[^\n]*\n.*?\n```[ \t]*(?:\n|\Z)\s*)+"
+                  r"(?:\[ASSISTANT\][ \t]*\n*)?(?:Current time: [^\n]*\n*)?", re.M | re.S)
+
+# Looser echo: "[USER] ```result x {...}" on one line, results not fenced the way they were sent. Everything from a
+# line-start [USER] up to the next [ASSISTANT] label is re-typed transcript, so cut the span (only when it closes).
+ECHO_SPAN = re.compile(r"^\[USER\].*?\[ASSISTANT\][ \t]*\n*(?:Current time: [^\n]*\n*)?", re.M | re.S)
+# The web app's file-upload notice, which the model sometimes copies into its reply.
+UPLOAD_NOTE = re.compile(r"<start_of_user_uploaded_file: [^>\n]*>(?:File \S+ is now available in the current working "
+                         r"directory for the code interpreter\.)?[ \t]*\n?")
+
+
+def strip_echo(text):
+    cut = UPLOAD_NOTE.sub("", ECHO_SPAN.sub("", ECHO.sub("", text)))
+    return cut if cut.strip() else text
+
+
 BLOCKED = "blocked by your organization's content policy"
 
 # Tool calls are markdown code blocks: the org policy blocked 100% of replies that emitted
@@ -625,6 +674,7 @@ def build_prompt(body):
     prompt = "\n\n".join(out)
     for rx, rep in SANITIZE:
         prompt = rx.sub(rep, prompt)
+    prompt = strip_routing(prompt)
     for name, _, mime in files[:-MAX_FILES]:
         prompt = prompt.replace(f"[attached file {name} ({mime})]", f"[older attachment {name} ({mime}) not re-sent]")
     return prompt, files[-MAX_FILES:]
@@ -758,6 +808,7 @@ def build_delta(body, n):
     delta = "\n\n".join(out)
     for rx, rep in SANITIZE:
         delta = rx.sub(rep, delta)
+    delta = strip_routing(delta)
     return delta, files[-MAX_FILES:]
 
 
@@ -787,11 +838,14 @@ class Blocked(RuntimeError):
     """Every retry (and the fallback model) was blocked by the org content filter."""
 
 
+TRANSIENT = re.compile(r'"code": 50[03]\b|\b50[03]: |"status": "(?:INTERNAL|UNAVAILABLE)"|MODEL_DEADLINE_EXCEEDED')
+
+
 def complete(prompt, model, tries=3, files=(), out=None, fallback=True):
     """assist() with retry: the org policy block is stochastic, so a re-roll usually passes.
     If the chosen model keeps getting blocked, answer with FALLBACK and say so in the reply.
     Network drops (Wi-Fi blips, sleep) are retried with backoff for about a minute, separately from blocks."""
-    blocked = net = 0
+    blocked = net = server = 0
     saved = None
     while blocked < tries:
         try:
@@ -806,11 +860,18 @@ def complete(prompt, model, tries=3, files=(), out=None, fallback=True):
             log(f"{model}: {'reply stalled' if isinstance(e, TimeoutError) else 'network error'}, retrying ({net}/6): {e}")
             time.sleep(min(2 ** net, 20))
             continue
-        except Exception:
+        except Exception as e:
             # A size error or failed upload can occur after a kept session was created.
             if out is not None and o.get("session"):
                 discard(o["session"])
-            raise
+            # Google's own 500/503 ("Internal error encountered", MODEL_DEADLINE_EXCEEDED) is transient: one bad
+            # reply used to end the agent's turn with a provider error. Retry it like a network drop.
+            if not TRANSIENT.search(str(e)) or server > 2:
+                raise
+            server += 1
+            log(f"{model}: Gemini Enterprise server error, retrying ({server}/3): {str(e)[:200]}")
+            time.sleep(5 * server)
+            continue
         if BLOCKED not in text:
             if out is not None:
                 out.update(session=o["session"], file_ids=o.get("file_ids", []))
@@ -1339,6 +1400,7 @@ def gemini_response(text, model, prompt=""):
     text = fix_mermaid(THOUGHT.sub("", text))
     if not re.search(r"\b(?:who|what) are you\b|\byour name\b", prompt[prompt.rfind("[USER]"):], re.I):
         text = GREETING.sub(r"\1", text, count=1) or text  # kept when it's asked who it is
+    text = strip_echo(strip_routing(text))
     parts = to_parts(text) or [{"text": ""}]
     return {"candidates": [{"content": {"role": "model", "parts": parts},
                             "finishReason": "STOP", "index": 0}],
@@ -1618,6 +1680,9 @@ def agy(args):
     import socket, subprocess
     os.environ["GOOGLE_GEMINI_BASE_URL"] = f"http://127.0.0.1:{PORT}"
     os.environ.setdefault("GEMINI_API_KEY", "local-proxy")
+    # agy compacts at its server default and ignores the inputTokenLimit we report; this env var is what it reads
+    # ("Auto-compact at N tokens (overridden by AGY_CLI_AUTO_COMPACT_OVERRIDE=N)"). The tray's "Compact chats near".
+    os.environ.setdefault("AGY_CLI_AUTO_COMPACT_OVERRIDE", str(int(load_config()["context_tokens"])))
     real = CFG.get("agy") if CFG.get("agy") and Path(CFG["agy"]).exists() else \
         str(Path(os.environ.get("LOCALAPPDATA", "")) / "agy" / "bin" / "agy.exe")
     probe = any(a in ("--version", "--help", "-h") for a in args)

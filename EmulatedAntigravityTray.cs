@@ -509,7 +509,7 @@ class StatusForm : Form {
     readonly Label status, details;
     readonly Panel dot;
     readonly Button startStop;
-    readonly CheckBox startup, reuse, browser, cleanup, reports;
+    readonly CheckBox startup, reuse, browser, cleanup, reports, routing;
     readonly TrackBar context;
     readonly TextBox contextBox, idleBox;
     readonly Label contextLabel;
@@ -572,7 +572,7 @@ class StatusForm : Form {
         // collapsible "Debug settings" section under the buttons
         var toggle = new Label { Text = "\u25B8  Debug settings", Location = new Point(22, 542), AutoSize = true,
                                  ForeColor = Theme.Gold, Cursor = Cursors.Hand, Font = new Font("Segoe UI", 9f) };
-        var section = new Panel { Location = new Point(16, 566), Size = new Size(412, 106), BackColor = Theme.Bg, Visible = false };
+        var section = new Panel { Location = new Point(16, 566), Size = new Size(412, 132), BackColor = Theme.Bg, Visible = false };
         startup = new CheckBox { Text = "Start with Windows", Location = new Point(22, 448), AutoSize = true, ForeColor = Theme.Text };
         startup.CheckedChanged += delegate { if (!updating) app.SetStartup(startup.Checked); };
         reuse = new CheckBox { Text = "Reuse web chats (faster)", Location = new Point(220, 448), AutoSize = true, ForeColor = Theme.Text };
@@ -646,8 +646,13 @@ class StatusForm : Form {
         new ToolTip().SetToolTip(reports, "When a step stays blocked by the content filter after every recovery,\n" +
             "a window offers to open a GitHub issue for Lucas. Nothing is sent unless you submit it.");
         reports.CheckedChanged += delegate { if (!updating) app.SetConfig("report_blocks", reports.Checked); };
-        version = new Label { Location = new Point(13, 82), AutoSize = true, ForeColor = Theme.Dim };
-        section.Controls.AddRange(new Control[] { browser, cleanup, reports, version });
+        routing = new CheckBox { Text = "Hide Gemini Enterprise's internal handoff notes", Location = new Point(10, 80), AutoSize = true, ForeColor = Theme.Text };
+        new ToolTip().SetToolTip(routing, "With images attached, Gemini Enterprise passes a step to its file and coding agent and\n" +
+            "the reply opens with 'I will transfer ... to the file and coding agent.' On: that note is cut\n" +
+            "from replies and history, so the model stops copying it. Applies immediately.");
+        routing.CheckedChanged += delegate { if (!updating) app.SetConfig("hide_routing", routing.Checked); };
+        version = new Label { Location = new Point(13, 108), AutoSize = true, ForeColor = Theme.Dim };
+        section.Controls.AddRange(new Control[] { browser, cleanup, reports, routing, version });
         var foot = new Label { Text = "Unofficial student project. Not affiliated with Purdue University or Google.",
                                Location = new Point(22, 574), AutoSize = true, ForeColor = Color.FromArgb(90, 90, 90), Font = new Font("Segoe UI", 8f) };
         // credits: the author's flower, "Made by Lucas" linking to lucasflowers.com
@@ -715,6 +720,7 @@ class StatusForm : Form {
         cleanup.Checked = app.ConfigValue("delete_chats") != "false";
         reuse.Checked = app.ConfigValue("reuse_sessions") != "false";
         reports.Checked = app.ConfigValue("report_blocks") != "false";
+        routing.Checked = app.ConfigValue("hide_routing") != "false";
         if (!idleBox.Focused) {
             int m; if (!int.TryParse(app.ConfigValue("reuse_idle_minutes"), out m)) m = 15;
             syncing = true; idleBox.Text = m.ToString(); syncing = false;
