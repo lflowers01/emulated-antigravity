@@ -1396,16 +1396,32 @@ def fix_mermaid(text):
     return MERMAID.sub(lambda m: BARE_LABEL.sub(r'\1["\2"]', m.group(0)), text)
 
 
+# In T3 (agy's ACP mode) auto-compaction ignores AGY_CLI_AUTO_COMPACT_OVERRIDE and our inputTokenLimit: agy assumes a
+# 1,048,576-token window and compacts (also mid-turn) once a reply's reported usage passes ~49% of it (measured
+# 12/2026: 510,000 never compacts, 515,000 always does). So steer it with the usage we report: under the tray's
+# "Compact chats near" value stay below agy's trigger; at or past it, report enough to fire it.
+AGY_COMPACTS_AT = 524288  # above agy's trigger (between 510k and 515k)
+AGY_NEVER_BELOW = 500000  # safely under it
+
+
+def reported_tokens(est, limit=None):
+    limit = limit or int(load_config()["context_tokens"])
+    return max(est, AGY_COMPACTS_AT) if est >= limit else min(est, AGY_NEVER_BELOW)
+
+
 def gemini_response(text, model, prompt=""):
     text = fix_mermaid(THOUGHT.sub("", text))
     if not re.search(r"\b(?:who|what) are you\b|\byour name\b", prompt[prompt.rfind("[USER]"):], re.I):
         text = GREETING.sub(r"\1", text, count=1) or text  # kept when it's asked who it is
     text = strip_echo(strip_routing(text))
     parts = to_parts(text) or [{"text": ""}]
+    est, limit = len(prompt) // 4, int(load_config()["context_tokens"])
+    if prompt and est >= limit:
+        log(f"{model}: ~{est:,} tokens, over the {limit:,} compaction setting; telling Antigravity to compact")
     return {"candidates": [{"content": {"role": "model", "parts": parts},
                             "finishReason": "STOP", "index": 0}],
-            "usageMetadata": {"promptTokenCount": len(prompt) // 4, "candidatesTokenCount": len(text) // 4,
-                              "totalTokenCount": (len(prompt) + len(text)) // 4},
+            "usageMetadata": {"promptTokenCount": (used := reported_tokens(len(prompt) // 4)),
+                              "candidatesTokenCount": len(text) // 4, "totalTokenCount": used + len(text) // 4},
             "modelVersion": model}
 
 
@@ -1680,8 +1696,8 @@ def agy(args):
     import socket, subprocess
     os.environ["GOOGLE_GEMINI_BASE_URL"] = f"http://127.0.0.1:{PORT}"
     os.environ.setdefault("GEMINI_API_KEY", "local-proxy")
-    # agy compacts at its server default and ignores the inputTokenLimit we report; this env var is what it reads
-    # ("Auto-compact at N tokens (overridden by AGY_CLI_AUTO_COMPACT_OVERRIDE=N)"). The tray's "Compact chats near".
+    # The tray's "Compact chats near" for agy in a terminal ("Auto-compact at N tokens (overridden by ...)"). T3's ACP
+    # sessions ignore it; reported_tokens() drives their compaction instead.
     os.environ.setdefault("AGY_CLI_AUTO_COMPACT_OVERRIDE", str(int(load_config()["context_tokens"])))
     real = CFG.get("agy") if CFG.get("agy") and Path(CFG["agy"]).exists() else \
         str(Path(os.environ.get("LOCALAPPDATA", "")) / "agy" / "bin" / "agy.exe")

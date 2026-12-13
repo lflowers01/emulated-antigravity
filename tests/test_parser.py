@@ -233,3 +233,14 @@ assert _c.startswith("Let us update posts.py.") and _c.rstrip().endswith("Next s
 assert g.strip_echo("[USER] ```result x\n{}\n```") == "[USER] ```result x\n{}\n```"  # nothing else: keep as is
 assert g.strip_echo("I saw [USER] and [ASSISTANT] labels.") == "I saw [USER] and [ASSISTANT] labels."
 print("loose echo ok")
+
+# Compaction: agy (ACP) compacts once reported usage passes ~512k of its 1M window, whatever the tray says.
+assert g.reported_tokens(100_000, 300_000) == 100_000
+assert g.reported_tokens(299_999, 300_000) == 299_999
+assert g.reported_tokens(300_000, 300_000) >= 515_000           # at the slider value: fire agy's compaction
+assert g.reported_tokens(1_200_000, 300_000) == 1_200_000
+assert g.reported_tokens(700_000, 900_000) <= 510_000            # under a high slider value: never fire early
+assert g.reported_tokens(950_000, 900_000) >= 515_000
+_r = g.gemini_response("hello there, done", "gemini-4-carbon", "x" * 4_000_000)["usageMetadata"]
+assert _r["promptTokenCount"] >= 515_000 and _r["totalTokenCount"] > _r["promptTokenCount"]
+print("compaction usage ok")
