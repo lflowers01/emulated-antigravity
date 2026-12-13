@@ -1409,18 +1409,52 @@ def reported_tokens(est, limit=None):
     return max(est, AGY_COMPACTS_AT) if est >= limit else min(est, AGY_NEVER_BELOW)
 
 
-def gemini_response(text, model, prompt=""):
+# agy's own compaction request (its built-in prompt, extracted from agy.exe). Its reply becomes the agent's only
+# memory of everything before it, so the connector asks for an exact, complete summary and passes the reply through
+# untouched: no tool-call parsing, echo stripping or "asking again" notes, which could cut or replace parts of it.
+COMPACT_ASK = "Write a continuation summary"
+COMPACT_NOTE = """
+
+(Connector note for this summary: it replaces the whole conversation above, so anything left out is lost for good.
+Do not call any tools; reply with the summary text only, in the sections asked for. Be complete rather than short.
+Keep exactly, never paraphrased: every user request, standing rule, approval, refusal and limit the user set, with
+the user's own words for rules and approvals; every file path, URL, ID, commit SHA, version, command, number,
+theorem or function name and setting that the work depends on; the current plan and its decisions with their reasons;
+approaches that failed and why; anything still running (agents, subagents, tasks, jobs, servers) and how to check
+on it; questions asked of the user that are still unanswered; and the exact next action.)"""
+
+
+def is_compaction(body):
+    c = (body.get("contents") or [{}])[-1]
+    return speaker(c) == "USER" and any(COMPACT_ASK in (p.get("text") or "") for p in c.get("parts", []))
+
+
+def with_compact_note(body):
+    """A copy of agy's compaction request with COMPACT_NOTE added to its last part."""
+    *rest, last = body["contents"]
+    parts = list(last.get("parts", []))
+    i = max(i for i, p in enumerate(parts) if COMPACT_ASK in (p.get("text") or ""))
+    parts[i] = {**parts[i], "text": parts[i]["text"] + COMPACT_NOTE}
+    return {**body, "contents": [*rest, {**last, "parts": parts}]}
+
+
+def gemini_response(text, model, prompt="", summary=False):
     text = fix_mermaid(THOUGHT.sub("", text))
     if not re.search(r"\b(?:who|what) are you\b|\byour name\b", prompt[prompt.rfind("[USER]"):], re.I):
         text = GREETING.sub(r"\1", text, count=1) or text  # kept when it's asked who it is
-    text = strip_echo(strip_routing(text))
-    parts = to_parts(text) or [{"text": ""}]
+    text = strip_routing(text)
+    if not summary:
+        text = strip_echo(text)
+    parts = ([{"text": text}] if summary else to_parts(text)) or [{"text": ""}]
     est, limit = len(prompt) // 4, int(load_config()["context_tokens"])
-    if prompt and est >= limit:
+    if summary:
+        log(f"{model}: wrote Antigravity's compaction summary ({len(text):,} chars)")
+        est = 0  # the summary is the compaction; reporting the old size could start another one
+    elif prompt and est >= limit:
         log(f"{model}: ~{est:,} tokens, over the {limit:,} compaction setting; telling Antigravity to compact")
     return {"candidates": [{"content": {"role": "model", "parts": parts},
                             "finishReason": "STOP", "index": 0}],
-            "usageMetadata": {"promptTokenCount": (used := reported_tokens(len(prompt) // 4)),
+            "usageMetadata": {"promptTokenCount": (used := reported_tokens(est)),
                               "candidatesTokenCount": len(text) // 4, "totalTokenCount": used + len(text) // 4},
             "modelVersion": model}
 
@@ -1507,6 +1541,9 @@ class H(BaseHTTPRequestHandler):
         try:
             incoming = body
             body = strip_bad(body)
+            summary = is_compaction(body)
+            if summary:
+                body = with_compact_note(body)
             prompt, files = build_prompt(body)
             original = body
             keys = request_keys(body, model)
@@ -1565,13 +1602,13 @@ class H(BaseHTTPRequestHandler):
                     log(f"{model}: blocked even with output withheld; answered with a note instead of an error")
                     text = GAVE_UP
                     STATE.update(gave_up=STATE["gave_up"] + 1, gave_up_model=model)
-            trimmed = trim_restatement(text, body)
+            trimmed = text if summary else trim_restatement(text, body)
             if trimmed != text:
                 log(f"{model}: dropped a restatement of this turn's answer after a checklist update")
                 text = trimmed
                 if kept.get("session"):
                     discard(kept.pop("session"))
-            note = None if text == END_TURN else redo_note(text, body)  # trimmed: it already answered; don't send it back
+            note = None if text == END_TURN or summary else redo_note(text, body)  # trimmed: it already answered; don't send it back
             if note is not None:  # copied its last answer, claimed actions without a tool call, or the web app failed
                 why = {REPEAT_NOTE: "repeated the previous one", CLAIM_NOTE: "claimed actions without a tool call",
                        INTENT_NOTE: "announced a step without a tool call"}.get(note) or (
@@ -1599,7 +1636,10 @@ class H(BaseHTTPRequestHandler):
                     log(f"{model}: web app's error every time; answered with a note instead")
                     text = WEB_GAVE_UP
             (HERE / "last_reply.txt").write_text(text, encoding="utf-8")
-            out = gemini_response(text, model, prompt)
+            if summary and (text in (GAVE_UP, GAVE_UP_TEXT, WEB_GAVE_UP) or len(text.strip()) < 200):
+                # Accepted as the summary, a note or a blank would wipe the agent's memory of the chat; an error keeps it.
+                raise RuntimeError(f"no usable compaction summary (got {len(text.strip())} chars); keeping the full chat")
+            out = gemini_response(text, model, prompt, summary=summary)
             if kept.get("session"):
                 remember(body, model, kept["session"], out["candidates"][0]["content"], kept.get("file_ids", []), keys)
         except Exception as e:

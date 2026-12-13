@@ -244,3 +244,16 @@ assert g.reported_tokens(950_000, 900_000) >= 515_000
 _r = g.gemini_response("hello there, done", "gemini-4-carbon", "x" * 4_000_000)["usageMetadata"]
 assert _r["promptTokenCount"] >= 515_000 and _r["totalTokenCount"] > _r["promptTokenCount"]
 print("compaction usage ok")
+
+
+# agy's compaction request: note added, reply passed through as plain text, no repeat compaction, no note as summary
+ask = {"role": "user", "parts": [{"text": "You have been working on the task described above but have not yet completed\nit. Write a continuation summary that will allow you..."}]}
+cb = {"contents": [{"role": "user", "parts": [{"text": "hi"}]}, ask]}
+assert g.is_compaction(cb) and not g.is_compaction({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]})
+noted = g.with_compact_note(cb)
+assert noted["contents"][-1]["parts"][0]["text"].endswith(g.COMPACT_NOTE.rstrip()[-40:]) and g.COMPACT_NOTE not in cb["contents"][-1]["parts"][0]["text"]
+summ = "## 1. Task Overview\n[USER] said keep PELICAN-42\n```call read_file\n{\"Path\": \"x\"}\n```\n" * 3
+r = g.gemini_response(summ, "m", "x" * 4_000_000, summary=True)
+assert r["candidates"][0]["content"]["parts"] == [{"text": summ}], "summary must pass through untouched"
+assert r["usageMetadata"]["promptTokenCount"] < 510_000, "a summary must not trigger another compaction"
+print("compaction summary ok")
