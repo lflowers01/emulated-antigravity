@@ -121,6 +121,9 @@ Everything runs on your computer. Your sign-in never leaves your PC except to ta
   asking. Antigravity still blocks the commands on its own denylist. To be asked first, set
   `"full_access": false` in `config.json`. In T3 Code, choose *Full access* in a thread's mode menu.
 - **Status window** (click the tray icon) shows the account, uptime, requests, errors and the last model.
+  It also shows what the work since the connector started would have cost on the paid Gemini API, with a low to
+  high range. Gemini Enterprise doesn't report tokens, so this is an estimate: about 4 characters per token,
+  prompt caching from the shared start of each prompt, and thinking tokens at about half the visible output.
   Its buttons can: start or stop the connector, open the terminal, sign in or switch account, sign out, open the
   log, open the last prompt, open Gemini Enterprise on the web, and add the provider to T3 Code.
   Below the buttons: *Start with Windows* (on by default), *Reuse web chats (faster)* (on by default: each

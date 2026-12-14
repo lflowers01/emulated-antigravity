@@ -40,8 +40,9 @@ def reset(poison):
 reset(["POISON-A"])
 b = body([f"file {i}" for i in range(40)][:13] + ["has POISON-A in it"] + [f"file {i}" for i in range(26)])
 assert g.doctor(b, "m") == "fine reply"
-assert len(g.BAD) == 1 and len(calls) <= 13, (len(g.BAD), len(calls))
-assert "file 0" in calls[-1] and "POISON-A" not in calls[-1]
+assert len(g.BAD) == 1 and len(calls) <= 14, (len(g.BAD), len(calls))  # both halves probed at once: <= 2/level + 2
+# the confirming answer withholds only the bad output (a parallel probe may log after it, so search)
+assert any(all(f"file {i}" in c for i in range(26)) and "POISON-A" not in c for c in calls)
 print("single bad output found in", len(calls), "requests OK")
 
 # the next step in that thread: strip_bad removes it before sending, no doctor needed
@@ -64,7 +65,7 @@ print("two bad outputs found OK")
 # the real COM114 case: outputs 2 and 3 each trip it; round 2 narrows the half round 1 set aside
 reset(["POISON-A", "POISON-B"])
 b = body(["x", "y", "POISON-A", "POISON-B"] + ["z"] * 155)
-assert g.doctor(b, "m") == "fine reply" and len(g.BAD) == 2 and len(calls) <= 16, len(calls)
+assert g.doctor(b, "m") == "fine reply" and len(g.BAD) == 2 and len(calls) <= 32, len(calls)
 print("adjacent pair found in", len(calls), "calls OK")
 
 # trigger in the user's own text: doctor gives up (returns None) after one probe
@@ -153,3 +154,128 @@ out = post(body(["a", "b"], user="POISON-U please"))
 assert out["candidates"][0]["content"]["parts"][0]["text"] == g.GAVE_UP_TEXT and g.STATE["gave_up"] == gave + 1
 print("end to end: text trigger explained OK")
 srv.shutdown()
+
+
+# the client hung up (user pressed Stop): the doctor stops at its next probe instead of bisecting for nobody
+reset(["POISON-A"])
+try:
+    g.doctor(body(["a"] * 20 + ["POISON-A"]), "m", gone=lambda: True)
+    raise AssertionError("expected ClientGone")
+except g.ClientGone:
+    assert not calls and not g.BAD
+# client_gone on real sockets: open connection = False, closed by the peer = True
+import socket
+a, b = socket.socketpair()
+assert not g.client_gone(a)
+b.close()
+assert g.client_gone(a)
+a.close()
+print("doctor stops when the client leaves ok")
+
+
+# wall time: both halves of a step run at once, so one bad output among 64 takes ~log2(64) probe-waits, not ~1.5x
+import time as _t
+_pause = lambda sec: threading.Event().wait(sec)  # time.sleep is stubbed out above
+reset(["POISON-A"])
+_fake = g.assist
+def slow(prompt, model=None, files=(), **kw):
+    _pause(0.2)
+    yield from _fake(prompt, model, files, **kw)
+g.assist = slow
+b = body([f"f{i}" for i in range(50)] + ["POISON-A"] + [f"g{i}" for i in range(13)])
+t0 = _t.time()
+assert g.doctor(b, "m") == "fine reply"
+took = _t.time() - t0
+assert took < 0.2 * (6 + 2) + 0.5, took  # 6 levels + the all-withheld check + the confirming answer
+g.assist = _fake
+print(f"bisection runs halves in parallel: {took:.2f}s for 64 outputs OK")
+
+# a probe that is clearly answering (300+ chars, no block) passes at once instead of waiting PROBE_PASS
+def chatty(prompt, model=None, files=(), **kw):
+    yield "x" * 120
+    yield "y" * 200
+    _pause(5)  # never reached: the probe stops reading
+    yield "z"
+g.assist = chatty
+t0 = _t.time()
+assert g.probe("p", "m") is True and _t.time() - t0 < 1
+def blocked_late(prompt, model=None, files=(), **kw):
+    yield "Sorry, this reply was "
+    yield g.BLOCKED
+g.assist = blocked_late
+assert g.probe("p", "m") is False
+g.assist = _fake
+print("probe passes on a real answer without waiting OK")
+
+# the doctor has a time budget: past it, the step answers with a note instead of searching on
+reset(["POISON-A"])
+g.DOCTOR_BUDGET = -1
+assert g.doctor(body(["a"] * 8 + ["POISON-A"]), "m") is None and not g.BAD
+g.DOCTOR_BUDGET = 480
+print("doctor budget stops the search OK")
+
+# one network reset during the search is retried, not the end of the search (live 12/14: three false
+# "couldn't get past the filter" reports from a single Wi-Fi blip)
+reset(["POISON-A"])
+_fake2 = g.assist
+hiccup = [1]
+def blip(prompt, model=None, files=(), **kw):
+    if hiccup:
+        hiccup.pop()
+        raise ConnectionResetError(10054, "forcibly closed")
+    yield from _fake2(prompt, model, files, **kw)
+g.assist = blip
+info = {}
+assert g.doctor(body(["a"] * 6 + ["POISON-A"] + ["b"] * 6), "m", info=info) == "fine reply" and not info
+g.assist = _fake2
+# a search that does get cut short says so, so the handler answers RECOVERY_CUT without a report prompt
+def down(prompt, model=None, files=(), **kw):
+    raise ConnectionResetError(10054, "forcibly closed")
+    yield
+g.assist = down
+info = {}
+assert g.doctor(body(["a", "POISON-A"]), "m", info=info) is None and "10054" in info["error"]
+g.assist = _fake2
+print("network blip mid-search retried; cut-short search reported OK")
+
+# a background probe whose answer is no longer needed (the other half already passed) is stopped at its next frame,
+# not left running (it held a pool slot and an upstream chat for up to STALL)
+reset(["POISON-A"])
+alive = [0]
+def hang(prompt, model=None, files=(), **kw):
+    if "probe" in threading.current_thread().name and any(p in prompt for p in POISON):
+        alive[0] += 1
+        try:
+            for _ in range(200):  # 10 s of thinking frames unless stopped
+                _pause(0.05)
+                kw["tick"]()
+                yield ""
+        finally:
+            alive[0] -= 1
+        return
+    yield from _fake2(prompt, model, files, **kw)
+g.assist = hang
+t0 = _t.time()
+assert g.doctor(body(["POISON-A"] + ["a"] * 7), "m") == "fine reply"
+_pause(0.3)
+assert alive[0] == 0 and _t.time() - t0 < 3, (alive, _t.time() - t0)
+g.assist = _fake2
+print("abandoned probes stop at once OK")
+
+# the request's retry deadline ends the search as a deadline (DEADLINE_NOTE), not as a cut-short search
+def late(prompt, model=None, files=(), **kw):
+    raise g.RequestDeadline("over budget")
+    yield
+g.assist = late
+try:
+    g.doctor(body(["a", "POISON-A"]), "m", info={})
+    raise AssertionError("deadline swallowed")
+except g.RequestDeadline:
+    pass
+g.assist = _fake2
+# the connector's own notes are never asked again, and rate limits / gateway errors from call() are transient
+for n in g.NOTES:
+    assert g.redo_note(n, body(["a"])) is None
+assert g.TRANSIENT.search("widgetStreamAssist 429: quota") and g.TRANSIENT.search("widgetStreamAssist 504: x")
+assert not g.TRANSIENT.search("widgetStreamAssist 400: bad request")
+print("deadline re-raised, notes not redone, 429 transient OK")

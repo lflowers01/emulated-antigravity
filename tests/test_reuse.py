@@ -30,7 +30,8 @@ g.assist = fake_assist
 srv = ThreadingHTTPServer(("127.0.0.1", 0), g.H)
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 url = f"http://127.0.0.1:{srv.server_address[1]}/v1beta/models/gemini-4-carbon:generateContent"
-post = lambda b: json.load(urllib.request.urlopen(urllib.request.Request(url, json.dumps(b).encode(), {"content-type": "application/json"})))
+TOOLS = [{"functionDeclarations": [{"name": "read_file"}]}]  # agy declares its tools on every coding step
+post = lambda b: json.load(urllib.request.urlopen(urllib.request.Request(url, json.dumps({"tools": TOOLS, **b}).encode(), {"content-type": "application/json"})))
 
 u = {"role": "user", "parts": [{"text": "read a.txt please"}]}
 m = {"role": "model", "parts": [{"functionCall": {"name": "read_file", "args": {"Path": "C:/a.txt"}}}]}

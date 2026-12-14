@@ -13,7 +13,7 @@ as ```call code blocks, because the web backend has no function calling.
   python gemproxy.py agy [args]       # run the real agy against the proxy (what bin\agy.cmd does)
   python gemproxy.py shim <agy> ...   # internal: ACP model-list translator used by the launcher
 """
-import base64, codecs, functools, hashlib, mimetypes, json, os, re, shutil, sys, threading, time, queue, urllib.request, urllib.error
+import base64, codecs, functools, hashlib, mimetypes, json, os, re, select, shutil, socket, sys, threading, time, queue, urllib.request, urllib.error
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -386,13 +386,14 @@ def upload(session, name, data, mime):
     return json.loads(urllib.request.urlopen(put, timeout=600).read())["fileId"]
 
 
-def assist(prompt, model=None, files=(), session=None, keep=False, out=None, known_ids=(), tools=None):
+def assist(prompt, model=None, files=(), session=None, keep=False, out=None, known_ids=(), tools=None, tick=None):
     """Send one prompt (plus (name, bytes, mime) files) in `session`, or a fresh one; yield text deltas.
     known_ids: files already uploaded to this session, attached again (Gemini only sees files attached to the
     current message). The session is deleted afterwards unless keep=True; out["session"] receives its name
-    and out["file_ids"] the files attached this time."""
+    and out["file_ids"] the files attached this time. tick() runs on every streamed object (thinking included)."""
     timing = getattr(TIMING, "request", None)
     if timing is not None:
+        check_request(timing, again=timing["attempts"] > 0)
         timing["attempts"] += 1
         timing["input_chars"] += len(prompt)
     name = session or call("widgetCreateSession", {"configId": CID, "additionalParams": {"token": "-"},
@@ -442,7 +443,13 @@ def assist(prompt, model=None, files=(), session=None, keep=False, out=None, kno
     try:
         resp = call("widgetStreamAssist", {"configId": CID, "additionalParams": {"token": "-"},
                                            "streamAssistRequest": req}, stream=True)
+        checked = time.monotonic()
         for obj in iter_json_array(resp):
+            if tick:
+                tick()
+            if timing is not None and time.monotonic() - checked > 5:  # the user pressed Stop: quit generating
+                checked = time.monotonic()
+                check_request(timing)
             if out is not None and "raw" in out:  # /debug/raw with "full": the unprocessed stream
                 out["raw"].append(obj)
             if "error" in obj:
@@ -832,8 +839,10 @@ def reuse(body, model, keys=None):
         text = SECTION.sub("", "".join(assist(delta, model, files, session=e["session"], keep=True, out=o,
                                               known_ids=e.get("files", []))))
     except Exception as ex:  # network, auth, expired chat: the fresh path has its own retries
-        log(f"{model}: reused chat failed ({ex}); sending the full prompt")
         discard(e["session"])
+        if isinstance(ex, ClientGone):
+            raise
+        log(f"{model}: reused chat failed ({ex}); sending the full prompt")
         return None
     if BLOCKED in text:
         STATE["blocked"] += 1
@@ -843,11 +852,41 @@ def reuse(body, model, keys=None):
     return text, e["session"], len(delta), len(files), o.get("file_ids", [])
 
 
+class ClientGone(RuntimeError):
+    """The client (agy) hung up mid-request, e.g. the user pressed Stop: stop spending web requests on it."""
+
+
+class RequestDeadline(RuntimeError):
+    """A step has spent RETRY_BUDGET on retries, redos and filter recovery: answer with what there is."""
+
+
+RETRY_BUDGET = 600  # s: no new attempt starts after this; one that's streaming is never cut off
+
+
+def check_request(timing, again=False):
+    """Stop work nobody will read (client gone) and, before another attempt, retry chains past RETRY_BUDGET."""
+    gone = timing.get("gone")
+    if gone and gone():
+        raise ClientGone("client disconnected")
+    if again and time.monotonic() - timing.get("t0", time.monotonic()) > RETRY_BUDGET:
+        raise RequestDeadline(f"still no usable reply after {RETRY_BUDGET}s of retries")
+
+
+def client_gone(sock):
+    """True once the client closed its connection: readable with nothing to read is EOF."""
+    try:
+        return bool(select.select([sock], [], [], 0)[0]) and sock.recv(1, socket.MSG_PEEK) == b""
+    except (BlockingIOError, InterruptedError):  # a spurious wakeup, not a closed socket
+        return False
+    except OSError:
+        return True
+
+
 class Blocked(RuntimeError):
     """Every retry (and the fallback model) was blocked by the org content filter."""
 
 
-TRANSIENT = re.compile(r'"code": 50[03]\b|\b50[03]: |"status": "(?:INTERNAL|UNAVAILABLE)"|MODEL_DEADLINE_EXCEEDED')
+TRANSIENT = re.compile(r'"code": 50[03]\b|\b(?:50[0234]|408|429): |"status": "(?:INTERNAL|UNAVAILABLE)"|MODEL_DEADLINE_EXCEEDED')
 
 
 def complete(prompt, model, tries=3, files=(), out=None, fallback=True):
@@ -863,6 +902,8 @@ def complete(prompt, model, tries=3, files=(), out=None, fallback=True):
         except (OSError, http.client.HTTPException) as e:  # resets/timeouts/DNS; HTTP errors aren't OSError here
             if out is not None and o.get("session"):
                 discard(o["session"])
+            if isinstance(e, urllib.error.HTTPError) and 400 <= e.code < 500 and e.code not in (408, 429):
+                raise  # a 4xx is the request itself: six "network" retries only added ~80 s before the same failure
             net += 1
             if net > 6:
                 raise RuntimeError(f"Can't reach Gemini Enterprise (network): {e}")
@@ -908,9 +949,17 @@ GAVE_UP_TEXT = ("Gemini Enterprise's content filter blocked this step every time
                 "outputs: it still blocks with every one of them withheld. So the trigger is in the conversation text "
                 "itself (a message, a reply or an image). Continuing here will keep hitting it. Start a new chat with a "
                 "short summary of the task, leaving out whatever content may have tripped the filter.")
+RECOVERY_CUT = ("Gemini Enterprise's content filter blocked this step, and the connector's search for the output that "
+                "trips it was cut short (a network drop or its time limit). Nothing was lost. Say \"continue\" to try "
+                "again; if it keeps happening, skip or shorten the last tool output.")
+DEADLINE_NOTE = ("Gemini Enterprise didn't give a usable reply for this step within 10 minutes of retries (stalls, "
+                 "network drops or content-filter recovery), so the connector stopped here instead of hanging. Nothing "
+                 "was lost. Say \"continue\" to try this step again; if it keeps happening, skip or shorten the last "
+                 "tool output.")
 WEB_GAVE_UP = ("Gemini Enterprise's web app failed on this step every time (\"I couldn't complete this request\"), "
                "even in a fresh chat with the newest tool output withheld. This is the web app's error, not the "
                "task. Say \"continue\" to try again.")
+NOTES = (GAVE_UP, GAVE_UP_TEXT, RECOVERY_CUT, DEADLINE_NOTE, WEB_GAVE_UP)  # the connector's own replies, never redone or kept as a summary
 
 
 # Gemini Enterprise rejects prompts over its size limit ("exceeded the size limit"): ~380k chars of code-heavy
@@ -1040,34 +1089,91 @@ def strip_bad(body):
 
 
 PROBE_PASS = 45  # s: a block comes back in ~10-15 s as the whole reply; one still answering after this wasn't blocked
+PROBE_TEXT = 300  # chars: a block is one short sentence that arrives whole, so this much other text is an answer
+DOCTOR_BUDGET = 480  # s: past this the search stops and the step answers with a note (a turn must never sit for 15+ min)
 
 
-def probe(prompt, model):
+class ProbePassed(Exception):
+    """Raised from assist's tick: a probe has run PROBE_PASS seconds without a block."""
+
+
+class ProbeStopped(Exception):
+    """Raised from assist's tick: the doctor no longer needs this probe's answer."""
+
+
+def probe(prompt, model, stop=None):
     """One request, no retries or fallback model: True if not blocked. Stops reading once it's clearly an answer
-    (the doctor confirms its finding with one full request, so a probe never has to wait out a long reply)."""
+    (the doctor confirms its finding with one full request, so a probe never has to wait out a long reply).
+    Setting stop ends it at the next streamed frame (None: its answer isn't needed any more)."""
     t, text = time.time(), ""
-    gen = assist(prompt, model)
+    stop = stop or threading.Event()
+
+    def tick():  # thinking frames carry no text: without this a thinking probe waited for STALL, not PROBE_PASS
+        if stop.is_set():
+            raise ProbeStopped
+        if time.time() - t > PROBE_PASS:
+            raise ProbePassed
+
+    for net in range(3):
+        if stop.is_set():
+            return None  # a reset or DNS blip mid-search used to end the doctor and show a false "couldn't get past"
+        try:
+            return _probe_once(prompt, model, t, tick)
+        except (OSError, http.client.HTTPException) as e:
+            if isinstance(e, urllib.error.HTTPError) and 400 <= e.code < 500 and e.code not in (408, 429):
+                raise
+            if net == 2 or isinstance(e, TimeoutError):  # a 300 s stall isn't worth repeating mid-search
+                raise
+            log(f"{model}: doctor probe: network error, retrying ({net + 1}/2): {e}")
+            threading.Event().wait(2 * (net + 1))
+            t = time.time()
+
+
+def _probe_once(prompt, model, t, tick):
+    text = ""
+    gen = assist(prompt, model, tick=tick)
     try:
         for d in gen:
             text += d
             if BLOCKED in text:
                 return False
-            if time.time() - t > PROBE_PASS:
+            if len(text) >= PROBE_TEXT or time.time() - t > PROBE_PASS:
                 return True
+    except ProbePassed:
+        return True
+    except ProbeStopped:
+        return None
     finally:
-        gen.close()  # deletes the probe's chat
+        if hasattr(gen, "close"):
+            gen.close()  # deletes the probe's chat
     return BLOCKED not in text
 
 
-def doctor(body, model, rounds=3):
+def doctor(body, model, rounds=3, gone=lambda: False, info=None):
     """Every retry was blocked even with the newest output withheld: the trigger is older. Bisect the earlier tool
     outputs (one short request per probe, about 1.5*log2(n)) for the one that trips the filter, answer with it
     withheld, and remember it so later steps skip it. Returns the reply, GAVE_UP_TEXT if the filter still blocks
     with every tool output withheld (the trigger is in the conversation text), or None if it couldn't recover."""
+    import concurrent.futures
+    # this search's own pool. An abandoned probe is told to stop, but it can still be waiting on its first frame,
+    # so the pool has room for one per bisection level and a stale probe never holds up the next level's.
+    pool = concurrent.futures.ThreadPoolExecutor(16, "probe")
+    stops = []  # one per background probe; all set when the search ends
     spots, found, extra = result_spots(body), [], []
+    deadline = time.monotonic() + DOCTOR_BUDGET
     try:
-        for _ in range(rounds):
-            ok = lambda sub: probe(build_prompt(withhold(body, found + sub))[0], model)
+        for r in range(rounds):
+            def check():
+                if gone():
+                    raise ClientGone("client disconnected")
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"no answer within {DOCTOR_BUDGET}s")
+
+            def ok(sub, stop=None):
+                check()
+                return probe(build_prompt(withhold(body, found + sub))[0], model, stop)
+            log(f"{model}: doctor: round {r + 1}/{rounds}, bisecting {len(spots) - len(found)} tool outputs "
+                f"(one test request each, up to {PROBE_PASS}s)")
             if extra and ok(extra):  # last round's other bad half holds every remaining trigger: narrow just it
                 cand = extra
             else:
@@ -1077,9 +1183,12 @@ def doctor(body, model, rounds=3):
             extra = []  # withheld while narrowing: a half that also holds a bad output (found in a later round)
             while len(cand) > 1:
                 h1, h2 = cand[:len(cand) // 2], cand[len(cand) // 2:]
+                stops.append(threading.Event())
+                second = pool.submit(ok, extra + h2, stops[-1])  # same decisions as one at a time, in half the wait
                 if ok(extra + h1):
+                    stops[-1].set()  # h2's answer isn't needed: free its chat now
                     cand = h1
-                elif ok(extra + h2):
+                elif second.result():
                     cand = h2
                 else:  # both halves hold one: chase h1 with h2 out of the way
                     extra, cand = extra + h2, h1
@@ -1095,8 +1204,16 @@ def doctor(body, model, rounds=3):
                 BAD.update(out_hash(body["contents"][ci]["parts"][pi]) for ci, pi in found)
                 BAD_FILE.write_text(json.dumps(sorted(BAD)))
             return text
+    except (ClientGone, RequestDeadline):
+        raise
     except Exception as e:  # network or auth trouble mid-search: fall back to the usual note, don't fail the step
         log(f"{model}: doctor stopped: {e}")
+        if info is not None:
+            info["error"] = str(e)  # the search didn't finish: not a filter dead end, so no "report this" prompt
+    finally:
+        for s in stops:
+            s.set()  # a probe still running stops at its next frame and deletes its chat
+        pool.shutdown(wait=False, cancel_futures=True)
     return None
 
 
@@ -1260,12 +1377,15 @@ def trim_restatement(text, body):
 
 def redo_note(text, body):
     """Why this reply must be asked again (a note to add to the prompt, "" for none), or None if it's fine."""
-    if text in (GAVE_UP, GAVE_UP_TEXT):
+    if text in NOTES:
         return None
     if WEB_FAILURE.match(text):
         return ""
     if stale_checklist(text, body):  # live: every new message began with this in a reused chat; a fresh chat
         return ""  # answered directly (2/2), so ask again there
+    if not body.get("tools") and not any("functionCall" in p for c in body.get("contents") or []
+                                         for p in c.get("parts", [])):
+        return None  # agy's toolless side calls (titles etc.) can't call a tool; live: 291 useless flash-lite redos
     if set(re.findall(r"```call (\w+)", text)) - BOOKKEEPING:
         return None  # it called a real tool
     if same_reply(text, last_model_text(body)):
@@ -1418,6 +1538,61 @@ def reported_tokens(est, limit=None):
     return max(est, AGY_COMPACTS_AT) if est >= limit else min(est, AGY_NEVER_BELOW)
 
 
+# What each request would cost on the paid Gemini API (USD per 1M tokens: input, cached input, output), and how sure
+# that is. Calibrated 12/2026 against Google's own usage numbers from real Antigravity runs (444 Carbon calls):
+# - the API's implicit cache holds the whole previous prompt of a chat or none of it, missing 3.2% of eligible tokens
+#   (2-6% plausible);
+# - Carbon thinks 0.54 tokens per visible output token, billed as output (+-25%);
+# - chars/4 matches Gemini's tokenizer within 0.84-1.16x on this traffic.
+# Errors are combined in quadrature: they're independent.
+API_PRICES = {"gemini-4-carbon": (4, .2, 20), "gemini-4-argon": (4, .2, 20), "gemini-4-neon": (3, .15, 15),
+              "gemini-4-hydrogen": (1.5, .075, 7.5), "gemini-3.8-flash": (.75, .075, 3.75),
+              "gemini-3.7-flash": (.75, .075, 3.75), "gemini-3.5-flash": (1.5, .15, 9)}
+CACHE_MISS, THINK = .032, .54
+SPREAD = {"tokenizer": ({"k": .84}, {"k": 1.16}), "cache": ({"miss": .02}, {"miss": .06}),
+          "thinking": ({"think": THINK * .75}, {"think": THINK * 1.25})}
+PREFIX_TOKENS, PREFIX_LOCK = {}, threading.Lock()  # prefix digest -> prompt tokens of a request that ended there
+USAGE = {"est_usd": 0.0, "est_low": 0.0, "est_high": 0.0, "est_input": 0, "est_cached": 0, "est_output": 0}
+SPREAD_SUMS = {f: [0.0, 0.0] for f in SPREAD}
+
+
+def api_cost(model, tokens, cached, out, k=1.0, miss=CACHE_MISS, think=THINK):
+    # priced as the model that actually ran (flash-lite and the 3.7 slot run 3.5 Flash); Auto as Carbon
+    i, c, o = API_PRICES.get(web_model(model or "") or model, API_PRICES["gemini-4-carbon"])
+    cached *= 1 - miss
+    return (k * ((tokens - cached) * i + cached * c + out * (1 + think) * o)) / 1e6
+
+
+def cached_tokens(keys, tokens):
+    """Prompt tokens the API would have served from cache: the longest earlier prompt this one starts with."""
+    with PREFIX_LOCK:
+        hit = next((PREFIX_TOKENS[d] for _, d in reversed(keys) if d in PREFIX_TOKENS), 0)
+    return min(hit, tokens)
+
+
+def count_usage(model, keys, tokens, out):
+    """Add one request to the since-start API estimate; returns the expected cached tokens to report."""
+    cached = cached_tokens(keys, tokens)
+    with PREFIX_LOCK:
+        if keys:
+            PREFIX_TOKENS.pop(keys[-1][1], None)
+            PREFIX_TOKENS[keys[-1][1]] = tokens
+            while len(PREFIX_TOKENS) > 4096:  # oldest first (dicts keep insertion order)
+                del PREFIX_TOKENS[next(iter(PREFIX_TOKENS))]
+        for f, (lo, hi) in SPREAD.items():
+            SPREAD_SUMS[f][0] += api_cost(model, tokens, cached, out, **lo)
+            SPREAD_SUMS[f][1] += api_cost(model, tokens, cached, out, **hi)
+        total = USAGE["est_usd"] + api_cost(model, tokens, cached, out)
+        USAGE.update(  # one update, so /health never reads a total outside its own range
+            est_usd=total,
+            est_low=total - sum((total - s[0]) ** 2 for s in SPREAD_SUMS.values()) ** .5,
+            est_high=total + sum((s[1] - total) ** 2 for s in SPREAD_SUMS.values()) ** .5,
+            est_input=USAGE["est_input"] + tokens,
+            est_cached=USAGE["est_cached"] + round(cached * (1 - CACHE_MISS)),
+            est_output=USAGE["est_output"] + round(out * (1 + THINK)))
+    return round(cached * (1 - CACHE_MISS))
+
+
 # agy's own compaction request (its built-in prompt, extracted from agy.exe). Its reply becomes the agent's only
 # memory of everything before it, so the connector asks for an exact, complete summary and passes the reply through
 # untouched: no tool-call parsing, echo stripping or "asking again" notes, which could cut or replace parts of it.
@@ -1447,7 +1622,7 @@ def with_compact_note(body):
     return {**body, "contents": [*rest, {**last, "parts": parts}]}
 
 
-def gemini_response(text, model, prompt="", summary=False):
+def gemini_response(text, model, prompt="", summary=False, keys=()):
     text = fix_mermaid(THOUGHT.sub("", text))
     if not re.search(r"\b(?:who|what) are you\b|\byour name\b", prompt[prompt.rfind("[USER]"):], re.I):
         text = GREETING.sub(r"\1", text, count=1) or text  # kept when it's asked who it is
@@ -1456,6 +1631,8 @@ def gemini_response(text, model, prompt="", summary=False):
         text = strip_echo(text)
     parts = ([{"text": text}] if summary else to_parts(text)) or [{"text": ""}]
     est, limit = len(prompt) // 4, int(load_config()["context_tokens"])
+    out = len(text) // 4
+    cached = count_usage(model, keys, est, out) if prompt else 0
     if summary:
         log(f"{model}: wrote Antigravity's compaction summary ({len(text):,} chars)")
         est = 0  # the summary is the compaction; reporting the old size could start another one
@@ -1463,9 +1640,13 @@ def gemini_response(text, model, prompt="", summary=False):
         log(f"{model}: ~{est:,} tokens, over the {limit:,} compaction setting; telling Antigravity to compact")
     return {"candidates": [{"content": {"role": "model", "parts": parts},
                             "finishReason": "STOP", "index": 0}],
+            # T3 Code prices agy's usage records: cached input and thinking make them match the API estimate, and
+            # responseId lets T3 merge agy's three copies of each record (without it every call counted 3x).
             "usageMetadata": {"promptTokenCount": (used := reported_tokens(est)),
-                              "candidatesTokenCount": len(text) // 4, "totalTokenCount": used + len(text) // 4},
-            "modelVersion": model}
+                              "cachedContentTokenCount": round(cached * used / est) if est else 0,
+                              "candidatesTokenCount": out, "thoughtsTokenCount": (think := round(out * THINK)),
+                              "totalTokenCount": used + out},  # as before: agy's compaction steering reads usage
+            "modelVersion": model, "responseId": os.urandom(12).hex()}
 
 
 # ---------------------------------------------------------------- HTTP server
@@ -1506,7 +1687,7 @@ class H(BaseHTTPRequestHandler):
         if path.startswith("/inflight/"):
             return self.send_json(200, {"busy": INFLIGHT.get(path[10:], 0)})
         if path in ("", "/health"):
-            return self.send_json(200, {**STATE, "uptime": int(time.time() - STATE["started"]), "port": PORT,
+            return self.send_json(200, {**STATE, **USAGE, "uptime": int(time.time() - STATE["started"]), "port": PORT,
                                         "app_url": APP_URL, "dir": str(HERE)})
         info = lambda k: {"name": f"models/{k}", "displayName": MODELS[k], "baseModelId": k,
                           "inputTokenLimit": int(load_config()["context_tokens"]), "outputTokenLimit": 65536,
@@ -1546,12 +1727,16 @@ class H(BaseHTTPRequestHandler):
             return self.send_json(200, {"totalTokens": len(json.dumps(body)) // 4})
         if verb not in ("generateContent", "streamGenerateContent"):
             return self.send_json(400, {"error": {"code": 400, "message": f"unsupported {verb}", "status": "INVALID_ARGUMENT"}})
-        STATE.update(requests=STATE["requests"] + 1, last_request=time.time(), last_model=model, busy=STATE["busy"] + 1)
+        STATE.update(requests=STATE["requests"] + 1, last_request=time.time(), last_model=model)
+        with INFLIGHT_LOCK:  # handler threads overlap; an unlocked += can lose a count and pin "busy"
+            STATE["busy"] += 1
         tag = re.match(r"/s/([\w-]+)/", path)
         tag = tag[1] if tag else None
         inflight(tag, 1)
         kept = {}
-        timing = TIMING.request = {"attempts": 0, "input_chars": 0}
+        timing = TIMING.request = {"attempts": 0, "input_chars": 0, "t0": time.monotonic(),
+                                   "gone": lambda: client_gone(self.connection)}
+        fail = None
         try:
             incoming = body
             body = strip_bad(body)
@@ -1561,6 +1746,7 @@ class H(BaseHTTPRequestHandler):
             prompt, files = build_prompt(body)
             original = body
             keys = request_keys(body, model)
+            usage_keys = prefix_keys(body, model, range(1, len(body.get("contents", [])) + 1))
             limit = learned_limit(body, model, keys)
             fits = len(prompt) <= limit
             if not fits:
@@ -1608,7 +1794,11 @@ class H(BaseHTTPRequestHandler):
                         pass
                 if text is None:
                     log(f"{model}: still blocked with the newest output withheld; looking for an older output that trips it")
-                    text = doctor(body, model)
+                    info = {}
+                    text = doctor(body, model, gone=lambda: client_gone(self.connection), info=info)
+                    if text is None and info.get("error"):
+                        log(f"{model}: filter recovery cut short ({info['error']}); answered with a note")
+                        text = RECOVERY_CUT
                     if text == GAVE_UP_TEXT:
                         log(f"{model}: doctor: blocked with every tool output withheld; the trigger is in the conversation text")
                         STATE.update(gave_up=STATE["gave_up"] + 1, gave_up_model=model)
@@ -1635,8 +1825,8 @@ class H(BaseHTTPRequestHandler):
                 i = prompt.rfind("[ASSISTANT]")
                 try:
                     text = complete(prompt[:i] + note + prompt[i:] if i >= 0 else note + prompt, model, files=files)
-                except Blocked:
-                    pass  # keep the repeated reply rather than fail the step
+                except (Blocked, RequestDeadline):
+                    pass  # keep the first reply rather than fail the step
             if WEB_FAILURE.match(text):  # live: failed twice in fresh chats; the canned text ended the agent's turn
                 alt = without_last_results(body)
                 if alt is not None:
@@ -1644,28 +1834,40 @@ class H(BaseHTTPRequestHandler):
                     p, f = build_prompt(alt)
                     try:
                         text = complete(p, model, files=f)
-                    except Blocked:
+                    except (Blocked, RequestDeadline):
                         pass
                 if WEB_FAILURE.match(text):
                     log(f"{model}: web app's error every time; answered with a note instead")
                     text = WEB_GAVE_UP
             (HERE / "last_reply.txt").write_text(text, encoding="utf-8")
-            if summary and (text in (GAVE_UP, GAVE_UP_TEXT, WEB_GAVE_UP) or len(text.strip()) < 200):
+            if summary and (text in NOTES or len(text.strip()) < 200):
                 # Accepted as the summary, a note or a blank would wipe the agent's memory of the chat; an error keeps it.
                 raise RuntimeError(f"no usable compaction summary (got {len(text.strip())} chars); keeping the full chat")
-            out = gemini_response(text, model, prompt, summary=summary)
+            out = gemini_response(text, model, prompt, summary=summary, keys=usage_keys)
             if kept.get("session"):
                 remember(body, model, kept["session"], out["candidates"][0]["content"], kept.get("file_ids", []), keys)
         except Exception as e:
             if kept.get("session"):
                 discard(kept["session"])
-            STATE.update(errors=STATE["errors"] + 1, last_error=f"{time.strftime('%H:%M:%S')} {e}"[:300])
-            log(f"upstream error: {e}")
-            return self.send_json(502, {"error": {"code": 502, "message": str(e), "status": "UNAVAILABLE"}})
+            if isinstance(e, ClientGone):  # nobody to answer; not an error
+                log(f"{model}: client disconnected; stopped working on this request")
+                self.close_connection = True
+                return
+            if isinstance(e, RequestDeadline) and not summary:  # the turn goes on with an explanation, not an error
+                log(f"{model}: {e}; answered with a note instead")
+                text = DEADLINE_NOTE
+                out = gemini_response(text, model, prompt, keys=usage_keys)
+            else:
+                STATE.update(errors=STATE["errors"] + 1, last_error=f"{time.strftime('%H:%M:%S')} {e}"[:300])
+                log(f"upstream error: {e}")
+                fail = {"error": {"code": 502, "message": str(e), "status": "UNAVAILABLE"}}
         finally:
             TIMING.request = None
-            STATE["busy"] -= 1
-            inflight(tag, -1)
+            with INFLIGHT_LOCK:
+                STATE["busy"] -= 1
+            inflight(tag, -1)  # before replying, so the T3 shim's keepalive stops even if the reply write stalls
+        if fail:
+            return self.send_json(502, fail)
         parts = out["candidates"][0]["content"]["parts"]
         finished = time.perf_counter()
         first = f"{timing['first'] - started:.3f}" if "first" in timing else "none"

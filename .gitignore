@@ -26,5 +26,7 @@ bad_outputs.json
 !tests/test_long_chat.py
 !tests/test_browser_selection.ps1
 !tests/test_keepalive.py
+!tests/test_usage.py
+!tests/test_hang.py
 !docs/
 !docs/performance-audit.md

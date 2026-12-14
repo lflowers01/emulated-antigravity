@@ -5,6 +5,7 @@ using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Text.RegularExpressions;
@@ -41,14 +42,25 @@ class DarkColors : ProfessionalColorTable {
 class Health {
     public string Status = "offline", Account, LastModel, LastError, GaveUpModel, GaveUpFile;
     public int Requests, Errors, Blocked, Busy, Uptime, GaveUp;
-    public double LastRequest;
+    public double LastRequest, EstUsd, EstLow, EstHigh;
 
     static string S(string json, string key) {
-        var m = Regex.Match(json, "\"" + key + "\"\\s*:\\s*(null|\"((?:[^\"\\\\]|\\\\.)*)\"|[-\\d.]+)");
+        var m = Regex.Match(json, "\"" + key + "\"\\s*:\\s*(null|\"((?:[^\"\\\\]|\\\\.)*)\"|[-+\\d.eE]+)");
         if (!m.Success || m.Groups[1].Value == "null") return null;
         return m.Groups[2].Success ? Regex.Unescape(m.Groups[2].Value) : m.Groups[1].Value;
     }
     static int I(string json, string key) { double d; return double.TryParse(S(json, key), out d) ? (int)d : 0; }
+    static double D(string json, string key) {
+        double d;
+        return double.TryParse(S(json, key), NumberStyles.Float, CultureInfo.InvariantCulture, out d) ? d : 0;
+    }
+    // What this uptime's requests would have cost on the paid Gemini API (connector's estimate, with its range).
+    public string ApiCost {
+        get {
+            Func<double, string> f = v => "$" + v.ToString(v < 100 ? "N2" : "N0", CultureInfo.InvariantCulture);
+            return f(EstUsd) + " (" + f(EstLow) + " to " + f(EstHigh) + ")";
+        }
+    }
 
     public static Health Fetch(int port) {
         var h = new Health();
@@ -63,7 +75,8 @@ class Health {
                 h.Requests = I(j, "requests"); h.Errors = I(j, "errors"); h.Blocked = I(j, "blocked");
                 h.Busy = I(j, "busy"); h.Uptime = I(j, "uptime");
                 h.GaveUp = I(j, "gave_up"); h.GaveUpModel = S(j, "gave_up_model"); h.GaveUpFile = S(j, "gave_up_file");
-                double lr; h.LastRequest = double.TryParse(S(j, "last_request"), out lr) ? lr : 0;
+                h.LastRequest = D(j, "last_request");
+                h.EstUsd = D(j, "est_usd"); h.EstLow = D(j, "est_low"); h.EstHigh = D(j, "est_high");
             }
         } catch { }
         return h;
@@ -555,7 +568,7 @@ class StatusForm : Form {
         };
         dot.Tag = Theme.Dim;
         status = new Label { Location = new Point(42, 92), AutoSize = true, Font = new Font("Segoe UI Semibold", 12f) };
-        details = new Label { Location = new Point(22, 124), Size = new Size(400, 150), ForeColor = Theme.Dim, Font = new Font("Consolas", 9f) };
+        details = new Label { Location = new Point(22, 124), Size = new Size(400, 156), ForeColor = Theme.Dim, Font = new Font("Consolas", 9f) };
 
         var flow = new FlowLayoutPanel { Location = new Point(16, 280), Size = new Size(412, 160), BackColor = Theme.Bg };
         startStop = Btn("Stop connector", delegate { app.ToggleProxy(); });
@@ -708,8 +721,9 @@ class StatusForm : Form {
               "Policy blocks " + h.Blocked + "  (retried automatically)\n" +
               "Last model    " + (h.LastModel ?? "-") + "\n" +
               "Last request  " + h.Ago + "\n" +
+              "API cost est. " + h.ApiCost + "\n" +
               (h.LastError != null ? "Last error    " + (h.LastError.Length > 44 ? h.LastError.Substring(0, 44) + "..." : h.LastError) : "") +
-              (h.Status == "signed_out" ? "\n\nSession expired: click 'Sign in / switch account'." : "");
+              (h.Status == "signed_out" ? "\nSession expired: click 'Sign in / switch account'." : "");
         startStop.Text = h.Status == "offline" ? "Start connector" : "Stop connector";
         version.Text = "Version " + app.InstalledVersion + (app.Available != null ? "  \u2022  update available" : app.UpdateChecked ? "  \u2022  up to date" : "");
         history.Text = app.Available != null ? "\u2191 Update available" : "Version history";
@@ -754,8 +768,9 @@ class ReportForm : Form {
         var head = new Label { Text = "A step couldn't get past the content filter", Location = new Point(18, 14), AutoSize = true,
                                Font = new Font("Segoe UI Semibold", 11.5f), ForeColor = Theme.Gold };
         var body = new Label { Location = new Point(18, 44), Size = new Size(386, 110), ForeColor = Theme.Text,
-            Text = "Gemini Enterprise blocked " + (h.GaveUpModel ?? "the model") + " every time, even after switching to " +
-                   "Gemini 4 Carbon and hiding the newest tool output.\n\nSend a report to Lucas? This opens a GitHub issue " +
+            Text = "Gemini Enterprise blocked " + (h.GaveUpModel ?? "the model") + " every time, even after " +
+                   (h.GaveUpModel == "gemini-4-carbon" ? "" : "switching to Gemini 4 Carbon and ") +
+                   "hiding the newest tool output.\n\nSend a report to Lucas? This opens a GitHub issue " +
                    "you can read and edit before submitting. Your prompt isn't included; its folder opens so you can " +
                    "attach it yourself if you want." };
         var never = new CheckBox { Text = "Don't ask again", Location = new Point(18, 196), AutoSize = true, ForeColor = Theme.Dim };
