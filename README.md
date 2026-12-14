@@ -149,9 +149,9 @@ Everything runs on your computer. Your sign-in never leaves your PC except to ta
 
 ## Good to know
 
-- **Speed:** each agent step takes about 10–40 s, and writing a big file can take 2–3 minutes. Replies arrive
-  whole, not streamed. With *Reuse web chats* on, each step sends only what's new (in a test, 15k–47k chars
-  per step instead of 145k–337k).
+- **Speed:** each agent step takes about 10-40 s, and writing a big file can take 2-3 minutes. Replies arrive
+  whole, not streamed. With *Reuse web chats* on, each step sends only what's new (in a test, 15k-47k chars
+  per step instead of 145k-337k).
   Several sessions can run at once without waiting on each other.
 - **Context:** up to 1M tokens (see *Compact chats near*). Prompts of about 750k tokens were tested. If steps
   drag in a very long chat, lower the compaction size or start a new chat.
@@ -251,7 +251,7 @@ Follow these steps exactly. Never handle the user's credentials.
    | Key | Meaning |
    |---|---|
    | `port` | default 48765 |
-   | `cid` | Purdue's Gemini Enterprise config ID. Other schools: the `.../home/cid/<cid>` part of their URL. Model IDs may differ too (see `MODELS` in `gemproxy.py`) |
+   | `cid` | Purdue's Gemini Enterprise config ID. Other schools: the `cid/<cid>` part of their Gemini Enterprise URL. Model IDs may differ too (see `MODELS` in `gemproxy.py`) |
    | `app_url` | set by `login` |
    | `python`, `agy` | set by the installer |
    | `full_access` | auto-approve tools in the terminal, default `true` |
