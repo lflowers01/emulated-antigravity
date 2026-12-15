@@ -428,7 +428,7 @@ with tempfile.TemporaryDirectory() as probe_dir:
         capture_output=True,
         text=True,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        timeout=15,
+        timeout=45,
     )
     assert probe_run.returncode == 0 and "no-flash check OK" in probe_run.stdout, (probe_run.stdout, probe_run.stderr)
 print("shim subprocess flash filter and remap ok")

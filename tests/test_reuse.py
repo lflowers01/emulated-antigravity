@@ -1122,4 +1122,46 @@ with tempfile.TemporaryDirectory() as _st_tmp:
     assert g.load_sessions_state(_bad_path) == 0
     _bad_path.write_text(json.dumps({"version": 99, "sessions": []}), encoding="utf-8")
     assert g.load_sessions_state(_bad_path) == 0
+# 54. L5 & LIVE-THREADS regressions: delegated subagent summary replay, mixed bookkeeping BADCALL_NOTE, and async status poll
+_sub_prompt = {"role": "user", "parts": [{"text": "Act as the research sub-agent for this task.\n\nReturn ScoutBrief."}]}
+_sub_summary = ("### ScoutBrief\n" + ("Verified finding with exact file:line evidence. " * 8)).strip()
+_sub_body = {
+    "tools": TOOLS,
+    "contents": [
+        _sub_prompt,
+        {"role": "model", "parts": [{"text": _sub_summary}, _done_step]},
+        {"role": "user", "parts": [{"functionResponse": {"name": "update_steps", "response": {"output": "OK"}}}]},
+    ],
+}
+assert g.pre_short_circuit(_sub_body) is True
+_sub_resp = post({"contents": _sub_body["contents"]})
+assert _sub_resp["candidates"][0]["content"]["parts"][0]["text"] == _sub_summary
+_trans_body = {
+    "tools": TOOLS,
+    "contents": [
+        _sub_prompt,
+        {"role": "model", "parts": [{"text": ("Verified all checks passed cleanly. " * 10) + "Returning the final summary next."}, _done_step]},
+        {"role": "user", "parts": [{"functionResponse": {"name": "update_steps", "response": {"output": "OK"}}}]},
+    ],
+}
+assert g.pre_short_circuit(_trans_body) is False
+_mixed_bad = '```call update_steps\n{"steps": [{"title": "S", "status": "in_progress"}]}\n```\n```call write_file\n{"Path": "a.py", "Content": "cut'
+assert g.redo_note(_mixed_bad, {"tools": TOOLS, "contents": [user("write a.py")]}) == g.BADCALL_NOTE
+_async_poll_body = {
+    "tools": TOOLS,
+    "contents": [
+        user("launch and wait"),
+        {"role": "model", "parts": [{"functionCall": {"name": "manage_subagents", "args": {"Action": "list"}}}]},
+        {"role": "user", "parts": [{"functionResponse": {"name": "manage_subagents", "response": {"output": '[{"conversationId":"c1","state":"running"}]'}}}]},
+    ],
+}
+assert g.awaited_async_in_last_batch(_async_poll_body) is True
+_cp_body = {
+    "tools": TOOLS,
+    "contents": [{
+        "role": "user",
+        "parts": [{"text": "# Resuming from a compaction\n<summary>Previously read C:/repo/gemproxy.py and $brainstorming.</summary>\n\nWhat is left?"}],
+    }],
+}
+assert g.redo_note("I have read gemproxy.py earlier; one item remains.", _cp_body) is None
 print("reuse OK")

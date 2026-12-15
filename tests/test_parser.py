@@ -664,7 +664,29 @@ for bad_json in (
         raise AssertionError(f"should reject: {bad_json}")
     except json.JSONDecodeError:
         pass
-assert "20,000" in g.TOOL_RULES and "Append: true" in g.TOOL_RULES and "\\x60" in g.TOOL_RULES
+assert "15,000" in g.TOOL_RULES and "Append: true" in g.TOOL_RULES and "\\x60" in g.TOOL_RULES
+assert g.loads_lenient('{"Path": "a.py", "Content": "hi"') == {"Path": "a.py", "Content": "hi"}
+assert g.loads_lenient('{"Path": "a.py", "Content": "hi"}.') == {"Path": "a.py", "Content": "hi"}
+assert g.loads_lenient(
+    '{"Arguments": {"arguments": {"limit": 5}, "ServerName": "t3-code", "ToolName": "tool_call"}'
+) == {"ServerName": "t3-code", "ToolName": "tool_call", "Arguments": {"arguments": {"limit": 5}}}
+assert g._fix_paths([{"path": "C:\ttest\new"}]) == [{"path": "C:\\ttest\\new"}]
+_f_open = chr(96) * 3 + "call "
+_f_close = chr(96) * 3
+_sheared = _f_open + 'write_file\n{"Content": "unterminated\n' + _f_open + 'run_command\n{"CommandLine": "echo ok", "WaitMsBeforeAsync": 1000, "toolSummary": "Run echo"}\n' + _f_close
+_parts_sheared = g.to_parts(_sheared)
+assert any(p.get("functionCall", {}).get("name") == "run_command" for p in _parts_sheared), _parts_sheared
+_th_tag = "<" + "thought>keep inside call</" + "thought>"
+_resp_th = g.gemini_response(
+    "<" + "thought>drop outside</" + "thought>" + _f_open + 'write_file\n{"Path": "x.py", "Content": "' + _th_tag + r'\bword"}' + "\n" + _f_close,
+    "gemini-4-carbon",
+)
+_fc_args = _resp_th["candidates"][0]["content"]["parts"][0]["functionCall"]["args"]
+assert _fc_args["Content"] == _th_tag + r"\bword", _fc_args
+assert g._rename({"params": {"modelId": "gemini-3.8-FLASH", "rawInput": {"value": "gemini-3.8-flash"}}}, g.FROM_T3) == {
+    "params": {"modelId": "gemini-4-carbon", "rawInput": {"value": "gemini-3.8-flash"}}
+}
+assert g._rename({"params": {"modelId": "GEMINI-AUTO"}}, g.FROM_T3) == {"params": {"modelId": "gemini-3.1-pro"}}
 print("loads_lenient brace auto-close & TOOL_RULES ok")
 
 # V1-AUDIT-3: SANITIZE filter hardening

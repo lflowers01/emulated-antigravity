@@ -343,7 +343,7 @@ class TrayApp : ApplicationContext {
         try {
             var m = Regex.Match(File.ReadAllText(Path.Combine(dir, "config.json")),
                                 "\"" + key + "\"\\s*:\\s*(\"((?:[^\"\\\\]|\\\\.)*)\"|\\w+)");
-            if (!m.Success) return null;
+            if (!m.Success || (!m.Groups[2].Success && m.Groups[1].Value == "null")) return null;
             return m.Groups[2].Success ? Regex.Unescape(m.Groups[2].Value) : m.Groups[1].Value;
         } catch { return null; }
     }
@@ -578,7 +578,9 @@ class TrayApp : ApplicationContext {
     }
 
     public void OpenWeb() {
-        Process.Start(new ProcessStartInfo(ConfigValue("app_url") ?? "https://vertexaisearch.cloud.google.com/") { UseShellExecute = true });
+        try {
+            Process.Start(new ProcessStartInfo(ConfigValue("app_url") ?? "https://vertexaisearch.cloud.google.com/") { UseShellExecute = true });
+        } catch { }
     }
 
     public bool StartupEnabled() {

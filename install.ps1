@@ -206,7 +206,7 @@ try {
 $cfgScript = @'
 import json, sys, pathlib
 f = pathlib.Path(sys.argv[1])
-try: c = json.loads(f.read_text(encoding="utf-8"))
+try: c = json.loads(f.read_text(encoding="utf-8-sig"))
 except Exception: c = {}
 old = sys.argv[5] if len(sys.argv) > 5 and sys.argv[5] else c.get("browser")
 if old and old != sys.argv[4]:
