@@ -1164,4 +1164,78 @@ _cp_body = {
     }],
 }
 assert g.redo_note("I have read gemproxy.py earlier; one item remains.", _cp_body) is None
+
+# 55. v0.7.0-beta: SHA-1 prior_meta upload dedup, read_file basename alias stem match, 800k file-token rotation, transient 500 retry, EMPTY_NOTE
+_b64_chart = base64.b64encode(b"CHART_PNG_DATA_V070").decode()
+_alias_body = {
+    "tools": TOOLS,
+    "contents": [
+        user("inspect the chart"),
+        {"role": "model", "parts": [{"functionCall": {"name": "read_file", "args": {"Path": "C:/plots/latency_comparison.png"}}}]},
+        {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": "ok"},
+                                                         "parts": [{"inlineData": {"mimeType": "image/png", "data": _b64_chart}}]}}]},
+    ],
+}
+_, _afiles = g.build_prompt(_alias_body)
+assert len(_afiles) == 1 and g._get_file_alias(_afiles[0][0]) == "latency_comparison.png"
+assert g._needs_prior_files("compare latency_comparison values", [], [("fid-1", _afiles[0][0], "image/png")]) is True
+
+# SHA-1 upload dedup inside real assist()
+_real_up_count = [0]
+_sv_assist_deps = (g.upload, g.call, g.SESSION_POOL)
+def _cnt_up(sess, name, data, mime):
+    _real_up_count[0] += 1
+    return f"srv-{_real_up_count[0]}"
+def _ok_stream_call(method, body, stream=False, **kw):
+    if method == "widgetCreateSession":
+        return {"session": {"name": "s-dedup"}}
+    class _R:
+        _done = False
+        def read1(self, n=8192):
+            if self._done:
+                return b""
+            self._done = True
+            return json.dumps([{"streamAssistResponse": {"answer": {"replies": [{"groundedContent": {"content": {"text": "ok"}}}]}}}]).encode()
+        def close(self):
+            pass
+    return _R()
+g.upload, g.call, g.SESSION_POOL = _cnt_up, _ok_stream_call, None
+try:
+    _o_first = {}
+    list(g._REAL_ASSIST("first", "gemini-4-carbon", files=_afiles, keep=True, out=_o_first))
+    assert _real_up_count[0] == 1 and _o_first["new_file_tokens"] > 0
+    _o_reused = {"prior_meta": _o_first["file_meta"]}
+    list(g._REAL_ASSIST("second", "gemini-4-carbon", files=_afiles, session="s-dedup", keep=True, out=_o_reused))
+    assert _real_up_count[0] == 1 and _o_reused["new_file_tokens"] == 0 and _o_reused["file_ids"] == ["srv-1"]
+finally:
+    g.upload, g.call, g.SESSION_POOL = _sv_assist_deps
+
+# 800k session file-token rotation + transient 500 in-session retry + EMPTY_NOTE
+assert g.redo_note("<" + "thought>silent</" + "thought>", {"tools": TOOLS, "contents": [user("run check")]}) == g.EMPTY_NOTE
+assert "(tool: read_file)" in json.dumps(g.without_last_results({"contents": [r]}))
+_t500_tries = [0]
+_sv_a2 = g.assist
+def _flaky_500_assist(prompt, model=None, files=(), session=None, keep=False, out=None, known_ids=()):
+    _t500_tries[0] += 1
+    if session and _t500_tries[0] == 1:
+        raise RuntimeError('{"code": 500, "status": "INTERNAL"}')
+    if out is not None:
+        out.update(session=session or "S-500", file_ids=list(known_ids))
+    return ["recovered in warm chat"]
+g.assist = _flaky_500_assist
+g.save_config(reuse_sessions=True, reuse_idle_minutes=60)
+try:
+    _b500 = {"tools": TOOLS, "contents": [user("step a")]}
+    _r500_1 = g.gemini_response("ans a", "gemini-4-carbon")["candidates"][0]["content"]
+    g.remember(_b500, "gemini-4-carbon", "S-WARM-500", _r500_1, file_tokens=719_900)
+    _b500_next = {"tools": TOOLS, "contents": [user("step a"), _r500_1, user("step b")]}
+    _res_500 = g.reuse(_b500_next, "gemini-4-carbon")
+    assert _res_500 is not None and _res_500[0] == "recovered in warm chat" and _t500_tries[0] == 2
+
+    g.remember(_b500, "gemini-4-carbon", "S-NEAR-CAP", _r500_1, file_tokens=719_900)
+    _b_cap = {"tools": TOOLS, "contents": [user("step a"), _r500_1, pic]}
+    assert g.reuse(_b_cap, "gemini-4-carbon") is None
+    assert "S-NEAR-CAP" in deleted
+finally:
+    g.assist = _sv_a2
 print("reuse OK")

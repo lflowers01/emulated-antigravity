@@ -441,7 +441,7 @@ import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
 
-assert g.VERSION == "0.6.0-beta", g.VERSION
+assert g.VERSION == "0.7.0-beta", g.VERSION
 
 
 class _QueueServer(ThreadingHTTPServer):
@@ -461,7 +461,7 @@ with tempfile.TemporaryDirectory() as _td:
     try:
         # 1. /health exposes version
         _h = json.load(urllib.request.urlopen(f"{_base}/health"))
-        assert _h["version"] == "0.6.0-beta" == g.VERSION, _h
+        assert _h["version"] == "0.7.0-beta" == g.VERSION, _h
 
         # 2. short_circuit (0 upstream attempts): 0 est_usd / SPREAD_SUMS / PREFIX_TOKENS, identical compaction usageMetadata
         _snap_u = dict(g.USAGE)
@@ -648,6 +648,38 @@ with tempfile.TemporaryDirectory() as _td:
         finally:
             os.replace = _real_replace
         print("atomic save_config ok")
+
+        # 7. v0.7.0-beta: measured thought_chars billing, THINK_BY_MODEL ratios, and note zero-thought override
+        for _mod_id, _exp_ratio in (("gemini-4-carbon", 0.54), ("gemini-4-argon", 0.30),
+                                    ("gemini-4-neon", 0.20), ("gemini-4-hydrogen", 0.17)):
+            assert abs(g.think_ratio(_mod_id) - _exp_ratio) < 1e-9, (_mod_id, g.think_ratio(_mod_id))
+            _um_est = g.gemini_response("x" * 400, _mod_id, "p" * 4000, bill=True)["usageMetadata"]
+            assert _um_est["thoughtsTokenCount"] == round(100 * _exp_ratio), (_mod_id, _um_est)
+            assert _um_est["totalTokenCount"] == _um_est["promptTokenCount"] + _um_est["candidatesTokenCount"]
+
+        _u0 = dict(g.USAGE)
+        g.TIMING.request = {"attempts": 1, "thought_chars": 2000, "billed_model": "gemini-4-neon"}
+        try:
+            _um_meas = g.gemini_response("v" * 400, "gemini-4-neon", "p" * 8000, bill=True)["usageMetadata"]
+        finally:
+            g.TIMING.request = None
+        assert _um_meas["candidatesTokenCount"] == 100 and _um_meas["thoughtsTokenCount"] == 500, _um_meas
+        assert _um_meas["totalTokenCount"] == 2000 + 100
+        assert g.USAGE["est_output"] - _u0["est_output"] == 600
+        _exp_meas_usd = (2000 * 3 + 600 * 15) / 1e6
+        assert abs((g.USAGE["est_usd"] - _u0["est_usd"]) - _exp_meas_usd) < 1e-9
+        assert g.USAGE["est_low"] < g.USAGE["est_usd"] < g.USAGE["est_high"]
+
+        _u1 = dict(g.USAGE)
+        g.TIMING.request = {"attempts": 2, "thought_chars": 4800, "billed_model": "gemini-4-carbon"}
+        try:
+            _um_note = g.gemini_response(g.DEADLINE_NOTE, "gemini-4-carbon", "p" * 8000, bill=True)["usageMetadata"]
+        finally:
+            g.TIMING.request = None
+        assert _um_note["candidatesTokenCount"] == 0 and _um_note["thoughtsTokenCount"] == 0, _um_note
+        assert g.USAGE["est_output"] == _u1["est_output"]
+        assert g.USAGE["est_low"] < g.USAGE["est_usd"] < g.USAGE["est_high"]
+        print("measured thought_chars and THINK_BY_MODEL calibration ok")
     finally:
         _srv.shutdown()
         _srv.server_close()

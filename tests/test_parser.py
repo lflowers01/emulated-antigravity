@@ -712,3 +712,77 @@ assert "Workflow mode: thorough verification (active)" in san_prompt and "FULL Z
 assert "not actually sent by the user" not in san_prompt and "Keep this body." in san_prompt
 print("sanitize filter hardening ok")
 
+# v0.7.0-beta: render-time wrapper deduplication, schema key ordering, first-wave to_parts, spiral abort & refusal cache
+_t3_v1 = "<t3_code_instructions>\n## T3 Code interaction mode: Default\nRule body v1.\n</t3_code_instructions>\n"
+_t3_v2 = "<t3_code_instructions>\n## T3 Code interaction mode: Plan\nRule body v2.\n</t3_code_instructions>\n"
+_rt_v1 = "<runtime_info>\nRunning as gemini-4-carbon.\n</runtime_info>\n"
+_dedup_body = {
+    "tools": [{
+        "functionDeclarations": [{
+            "name": "write_file",
+            "description": "Write file",
+            "parameters": {
+                "type": "object",
+                "properties": {"Append": {"type": "boolean"}, "Content": {"type": "string"}, "Overwrite": {"type": "boolean"}, "Path": {"type": "string"}},
+                "required": ["Content", "Path"],
+            },
+        }]
+    }],
+    "contents": [
+        {"role": "user", "parts": [{"text": _t3_v1 + "first ask\n" + _rt_v1}]},
+        {"role": "model", "parts": [{"text": "ans 1"}]},
+        {"role": "user", "parts": [{"text": _t3_v1 + "second ask\n" + _rt_v1}]},
+        {"role": "model", "parts": [{"text": "ans 2"}]},
+        {"role": "user", "parts": [{"text": _t3_v2 + "third ask\n" + _rt_v1}]},
+    ],
+}
+_orig_props = list(_dedup_body["tools"][0]["functionDeclarations"][0]["parameters"]["properties"].keys())
+_pk_before = g.prefix_keys(_dedup_body, "gemini-4-carbon", [1, 3, 5])
+_dp, _ = g.build_prompt(_dedup_body)
+_pk_after = g.prefix_keys(_dedup_body, "gemini-4-carbon", [1, 3, 5])
+assert _pk_before == _pk_after
+assert list(_dedup_body["tools"][0]["functionDeclarations"][0]["parameters"]["properties"].keys()) == _orig_props
+assert _dp.count("Rule body v1.") == 1 and _dp.count("Rule body v2.") == 1 and _dp.count("Running as gemini-4-carbon.") == 1
+assert _dp.index('"Path":') < _dp.index('"Content":')
+_dd1, _ = g.build_delta(_dedup_body, 1)
+assert "Rule body v1." not in _dd1 and "Running as gemini-4-carbon." not in _dd1 and "Rule body v2." in _dd1
+
+# First-wave call boundary in to_parts: drop post-call hallucinated prose and second-wave calls
+_f_c = chr(96) * 3
+_wave_txt = (
+    "Checking git.\n"
+    + _f_c + 'call run_command\n{"CommandLine": "git status", "WaitMsBeforeAsync": 1000, "toolSummary": "Git status"}\n' + _f_c + "\n"
+    + _f_c + 'call read_file\n{"Path": "C:/a.py"}\n' + _f_c + "\n"
+    + "Output was clean on commit deadbeef.\n"
+    + _f_c + 'call update_steps\n{"steps": [{"title": "Done", "status": "done"}]}\n' + _f_c
+)
+_wave_parts = g.to_parts(_wave_txt)
+_wave_fcs = [p["functionCall"]["name"] for p in _wave_parts if "functionCall" in p]
+assert _wave_fcs == ["run_command", "read_file"], _wave_parts
+assert "deadbeef" not in json.dumps(_wave_parts)
+
+# Thought spiral detector: triggers on >=8x >=80-char paragraphs >30 KB, ignores tables and checklists
+_rep_p = "Let me double check every boundary invariant across the entire file before writing the JSON call block."
+assert len(_rep_p) >= 80
+assert g._has_thought_spiral(("\n\n".join([_rep_p] * 9)) + "\n\ntrailing") is True
+_tbl_p = "| Column A | Column B | Column C | Column D | Column E | Column F | Column G | Column H |"
+assert g._has_thought_spiral("\n\n".join([_tbl_p] * 12) + "\n\ntrailing") is False
+_chk_p = "- [x] Verify boundary condition across every handler path and check all return values carefully"
+assert g._has_thought_spiral("\n\n".join([_chk_p] * 12) + "\n\ntrailing") is False
+
+# Deterministic HTTP 400 upload refusal cache (excludes FILE_SIZE_TOO_LARGE)
+_up_calls = [0]
+_saved_up, _saved_call_p = g.upload, g.call
+def _refusing_upload(sess, name, data, mime):
+    _up_calls[0] += 1
+    raise urllib.error.HTTPError("http://u", 400, "Bad Request", {}, io.BytesIO(b"unsupported codec"))
+g.upload = _refusing_upload
+g.call = fake_call
+try:
+    list(g.assist("try 1", files=[("bad1.mp4", b"BAD_BYTES_77", "video/mp4")]))
+    list(g.assist("try 2", files=[("bad1.mp4", b"BAD_BYTES_77", "video/mp4")]))
+    assert _up_calls[0] == 1, _up_calls
+finally:
+    g.upload, g.call = _saved_up, _saved_call_p
+print("v0.7.0-beta parser, wrapper dedup, wave boundary, spiral & refusal cache ok")
+

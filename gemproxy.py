@@ -18,7 +18,7 @@ import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "0.6.0-beta"
+VERSION = "0.7.0-beta"
 HERE = Path(__file__).resolve().parent
 PROFILE_DIRS = {"firefox": "profile", "msedge": "profile-msedge", "chrome": "profile-chrome"}
 CONFIG = HERE / "config.json"
@@ -921,7 +921,42 @@ def _create_session_now():
     return name
 
 
-def assist(prompt, model=None, files=(), session=None, keep=False, out=None, known_ids=(), tools=None, tick=None):
+SESSION_FILE_TOKEN_LIMIT = 720_000  # rotate cleanly before Discovery Engine's 800,000-token session file ceiling
+_REFUSED_UPLOADS = collections.OrderedDict()  # (upload_fn_id, sha1_hex, mime) -> True
+_REFUSED_LOCK = threading.Lock()
+_FENCED_BLOCK_RE = re.compile(r"```.*?```", re.S)
+_CHECKLIST_LINE_RE = re.compile(r"^\s*(?:[-*+]|\d+\.)\s+\[[ xX]\]")
+
+
+def _estimate_file_tokens(data, mime):
+    kind = (mime or "").split("/")[0]
+    if kind == "image":
+        return max(512, len(data) // 300)
+    if kind in ("audio", "video"):
+        return max(2048, len(data) // 64)
+    return max(258, len(data) // 4)
+
+
+def _has_thought_spiral(raw):
+    cleaned = _FENCED_BLOCK_RE.sub("", raw)
+    paras = re.split(r"\n\s*\n", cleaned)
+    if len(paras) < 9:
+        return False
+    counts = {}
+    for p in paras[:-1]:
+        s = p.strip()
+        if not s or s.startswith("|") or _CHECKLIST_LINE_RE.match(s):
+            continue
+        norm = " ".join(s.split())
+        if len(norm) >= 80:
+            c = counts.get(norm, 0) + 1
+            if c >= 8:
+                return True
+            counts[norm] = c
+    return False
+
+
+def assist(prompt, model=None, files=(), session=None, keep=False, out=None, known_ids=(), tools=None, tick=None, prior_files=()):
     """Send one prompt (plus (name, bytes, mime) files) in `session`, or a fresh one; yield text deltas.
     known_ids: files already uploaded to this session, attached again (Gemini only sees files attached to the
     current message). The session is deleted afterwards unless keep=True; out["session"] receives its name
@@ -931,6 +966,7 @@ def assist(prompt, model=None, files=(), session=None, keep=False, out=None, kno
         check_request(timing, again=timing["attempts"] > 0)
         timing["attempts"] += 1
         timing["input_chars"] += len(prompt)
+        timing["thought_chars"] = 0
         if timing.get("on_attempt"):
             timing["on_attempt"]()
     if session:
@@ -943,12 +979,21 @@ def assist(prompt, model=None, files=(), session=None, keep=False, out=None, kno
         name = _create_session_now()
     if out is not None:
         out["session"] = name
-    ids, uploaded_meta = [], []
+    prior_meta = _normalize_files((out.get("prior_meta") if isinstance(out, dict) else None) or prior_files)
+    prior_by_name = {m[1]: m[0] for m in prior_meta if session and m[0] and m[1] and m[1] != m[0]}
+    ids, uploaded_meta, new_file_tokens = [], [], 0
     if files:
         from concurrent.futures import ThreadPoolExecutor
+        upload_fn = upload
         def up(f, again=True):
+            if f[0] in prior_by_name:
+                return prior_by_name[f[0]]
+            refusal_key = (id(upload_fn), hashlib.sha1(f[1]).hexdigest(), f[2])
+            with _REFUSED_LOCK:
+                if refusal_key in _REFUSED_UPLOADS:
+                    return None
             try:
-                return upload(name, *f)
+                return upload_fn(name, *f)
             except urllib.error.HTTPError as e:  # refused (type/size): skip this file, don't fail the step
                 if e.code in (401, 403):
                     if again:  # expired sign-in: reload it like call() does, then try once more
@@ -958,6 +1003,21 @@ def assist(prompt, model=None, files=(), session=None, keep=False, out=None, kno
                 if e.code >= 500 and again:  # transient server error: one more try
                     time.sleep(1)
                     return up(f, False)
+                err_body = ""
+                try:
+                    err_body = e.read().decode("utf-8", "replace")[:500] if hasattr(e, "read") else str(e)
+                except Exception:
+                    err_body = str(e)
+                if "FILE_SIZE_TOO_LARGE" in err_body:
+                    if session:
+                        raise RuntimeError("FILE_SIZE_TOO_LARGE") from e
+                    log(f"upload hit session file-token limit for {f[0]} ({f[2]}, {len(f[1]):,} bytes): HTTP {e.code}")
+                    return None
+                if 400 <= e.code < 500 and e.code not in (408, 429):
+                    with _REFUSED_LOCK:
+                        _REFUSED_UPLOADS[refusal_key] = True
+                        while len(_REFUSED_UPLOADS) > 256:
+                            _REFUSED_UPLOADS.popitem(last=False)
                 log(f"upload refused for {f[0]} ({f[2]}, {len(f[1]):,} bytes): HTTP {e.code}")
                 return None
         try:
@@ -969,6 +1029,9 @@ def assist(prompt, model=None, files=(), session=None, keep=False, out=None, kno
             raise
         ids = [i for i in got if i]
         uploaded_meta = [(i, f[0], f[2]) for f, i in zip(files, got) if i]
+        new_file_tokens = sum(
+            _estimate_file_tokens(f[1], f[2]) for f, i in zip(files, got) if i and f[0] not in prior_by_name
+        )
         refused = [f"[file {f[0]} ({f[2]}) could not be attached: Gemini Enterprise refused it (unsupported or too large)]"
                    for f, i in zip(files, got) if not i]
         if refused:
@@ -978,7 +1041,8 @@ def assist(prompt, model=None, files=(), session=None, keep=False, out=None, kno
     ids = ids[-MAX_FILES:]
     if out is not None:
         out["file_ids"] = ids
-        out["file_meta"] = _merge_files(known_ids, uploaded_meta)
+        out["file_meta"] = _merge_files(prior_meta or known_ids, uploaded_meta)
+        out["new_file_tokens"] = new_file_tokens
     req = {"session": name, "query": {"parts": [{"text": prompt}]},
            "filter": "", "fileIds": ids, "answerGenerationMode": "NORMAL", "agentsSpec": {},
            "toolsSpec": tools or {}, "languageCode": "en-US", "assistSkippingMode": "REQUEST_ASSIST"}
@@ -997,6 +1061,7 @@ def assist(prompt, model=None, files=(), session=None, keep=False, out=None, kno
     first_timeout = REUSE_TTFT_S if session else None
     got_first_frame = False
     got_visible = False
+    thought_buf, thought_len, next_spiral_check = [], 0, 30_720
     try:
         prev_timeout = getattr(TIMING, "stream_timeout", None)
         TIMING.stream_timeout = first_timeout
@@ -1027,12 +1092,26 @@ def assist(prompt, model=None, files=(), session=None, keep=False, out=None, kno
                     held.clear()  # the hand-off note, not the answer
                 c = r.get("groundedContent", {}).get("content", {})
                 if c.get("text") and c.get("thought"):
-                    if timing is not None and "first_thought" not in timing:
-                        timing["first_thought"] = time.perf_counter()
+                    tc = len(c["text"])
+                    if timing is not None:
+                        if "first_thought" not in timing:
+                            timing["first_thought"] = time.perf_counter()
+                        timing["thought_chars"] = timing.get("thought_chars", 0) + tc
+                        timing["attempted_thought_chars"] = timing.get("attempted_thought_chars", 0) + tc
+                    if not got_visible:
+                        thought_buf.append(c["text"])
+                        thought_len += tc
+                        if thought_len >= next_spiral_check:
+                            next_spiral_check = thought_len + 2048
+                            if _has_thought_spiral("".join(thought_buf)):
+                                log(f"{web_model(model)}: aborting degenerate thinking repetition spiral at {thought_len:,} thought chars")
+                                raise TimeoutError(f"degenerate thinking repetition spiral ({thought_len:,} chars)")
                     if on_thought is not None:
                         on_thought(c["text"])
                 elif c.get("text") and not c.get("thought"):
                     got_visible = True
+                    if thought_buf:
+                        thought_buf.clear()
                     if timing is not None and "first" not in timing:
                         timing["first"] = time.perf_counter()
                     if root:
@@ -1352,13 +1431,116 @@ def convert(data, kind):
         return open(dst, "rb").read() if r.returncode == 0 and os.path.exists(dst) else None
 
 
-def attach(d, files):
+_FILE_ALIASES = collections.OrderedDict()  # "file-<sha1>.<ext>" -> source basename from read_file
+_ALIAS_LOCK = threading.Lock()
+_PARAM_HEAD = ("Path", "Target", "ServerName", "ToolName", "CommandLine")
+_PARAM_TAIL = ("Content", "Replacement", "Edits", "Arguments")
+WRAPPER_BLOCK_RE = re.compile(r"<(t3_code_instructions|runtime_info)>.*?</\1>[ \t]*\r?\n?", re.S)
+
+
+def _record_file_alias(name, alias):
+    if not name or not alias:
+        return
+    clean = Path(str(alias).replace("\\", "/")).name.strip()
+    if not clean or clean == name:
+        return
+    with _ALIAS_LOCK:
+        _FILE_ALIASES.pop(name, None)
+        _FILE_ALIASES[name] = clean
+        while len(_FILE_ALIASES) > 512:
+            _FILE_ALIASES.popitem(last=False)
+
+
+def _get_file_alias(name):
+    with _ALIAS_LOCK:
+        return _FILE_ALIASES.get(name, "")
+
+
+@functools.lru_cache(maxsize=32)
+def _b64_and_sha1(b64_str):
+    raw = base64.b64decode(b64_str)
+    return raw, hashlib.sha1(raw).hexdigest()[:8]
+
+
+def _order_tool_schema(schema):
+    if not isinstance(schema, dict):
+        return schema or {}
+    out = dict(schema)
+    props = out.get("properties")
+    if isinstance(props, dict) and len(props) > 1:
+        head = [k for k in _PARAM_HEAD if k in props]
+        tail = [k for k in _PARAM_TAIL if k in props and k not in head]
+        mid = [k for k in props if k not in head and k not in tail]
+        out["properties"] = {k: props[k] for k in (*head, *mid, *tail)}
+    req = out.get("required")
+    if isinstance(req, list) and len(req) > 1:
+        head_r = [k for k in _PARAM_HEAD if k in req]
+        tail_r = [k for k in _PARAM_TAIL if k in req and k not in head_r]
+        mid_r = [k for k in req if k not in head_r and k not in tail_r]
+        out["required"] = [*head_r, *mid_r, *tail_r]
+    return out
+
+
+def _seed_wrapper_blocks(contents):
+    seen = {}
+    for c in contents:
+        for p in c.get("parts", ()):
+            if "text" in p and not p.get("thought") and isinstance(p["text"], str):
+                for m in WRAPPER_BLOCK_RE.finditer(p["text"]):
+                    seen[m.group(1)] = m.group(0).rstrip(" \t\r\n")
+    return seen
+
+
+def _dedup_turn_wrappers(txt, seen):
+    def _sub(m):
+        tag = m.group(1)
+        core = m.group(0).rstrip(" \t\r\n")
+        if seen.get(tag) == core:
+            return ""
+        seen[tag] = core
+        return m.group(0)
+    return WRAPPER_BLOCK_RE.sub(_sub, txt)
+
+
+def _seed_read_aliases(contents):
+    pending = []
+    for c in contents:
+        for p in c.get("parts", ()):
+            if "functionCall" in p:
+                fc = p["functionCall"]
+                if fc.get("name") == "read_file":
+                    args = fc.get("args") or {}
+                    rp = args.get("Path") or args.get("path") or ""
+                    pending.append(Path(str(rp).replace("\\", "/")).name if isinstance(rp, str) and rp else "")
+            elif "functionResponse" in p:
+                fr = p["functionResponse"]
+                if fr.get("name") == "read_file":
+                    alias = pending.pop(0) if pending else ""
+                    if alias:
+                        for x in fr.get("parts", ()):
+                            if "inlineData" in x:
+                                d = x["inlineData"]
+                                mime = (d.get("mimeType") or "application/octet-stream").split(";")[0].strip().lower()
+                                mime = {"image/jpg": "image/jpeg", "audio/mp3": "audio/mpeg"}.get(mime, mime)
+                                b64 = d.get("data", "")
+                                if mime in UPLOADABLE and isinstance(b64, str) and len(b64) <= 4_000_000:
+                                    _, h8 = _b64_and_sha1(b64)
+                                    _record_file_alias(f"file-{h8}{UPLOADABLE[mime]}", alias)
+    return pending
+
+
+def attach(d, files, alias=None):
     """Queue an inlineData attachment for upload; the transcript names it where it appeared.
     Types the web app doesn't accept are converted (images to png, audio to mp3, video to mp4) or sent as text."""
     mime = (d.get("mimeType") or "application/octet-stream").split(";")[0].strip().lower()
     mime = {"image/jpg": "image/jpeg", "audio/mp3": "audio/mpeg", "application/x-javascript": "text/javascript",
             "text/x-markdown": "text/markdown"}.get(mime, mime)
-    data = base64.b64decode(d.get("data", ""))
+    b64 = d.get("data", "")
+    if isinstance(b64, str) and len(b64) <= 4_000_000:
+        data, h8 = _b64_and_sha1(b64)
+    else:
+        data = base64.b64decode(b64)
+        h8 = None
     kind = mime.split("/")[0]
     if mime not in UPLOADABLE and (kind == "text" or mime in ("image/svg+xml", "application/xml")):
         return f"[file ({mime})]\n{data.decode('utf-8', 'replace')[:500000]}"  # text-like: just inline it
@@ -1366,24 +1548,33 @@ def attach(d, files):
         out = convert(data, kind)
         if not out:
             return f"[a {mime} file was not attached: couldn't convert it to a type Gemini Enterprise accepts]"
-        mime, data = CONVERT[kind][0], out
+        mime, data, h8 = CONVERT[kind][0], out, None
     if mime not in UPLOADABLE:
         return f"[a {mime} file was not attached: Gemini Enterprise doesn't accept that type]"
-    name = f"file-{hashlib.sha1(data).hexdigest()[:8]}{UPLOADABLE[mime]}"  # unique across steps of a reused chat
+    if h8 is None:
+        h8 = hashlib.sha1(data).hexdigest()[:8]
+    name = f"file-{h8}{UPLOADABLE[mime]}"  # unique across steps of a reused chat
+    if alias:
+        _record_file_alias(name, alias)
     if all(f[0] != name for f in files):  # same file twice: upload it once
         files.append((name, data, mime))
     return f"[attached file {name} ({mime})]"
 
 
-def part_text(p, files):
+def part_text(p, files, pending_reads=None):
     if "text" in p and not p.get("thought"):
         return p["text"]
     if "functionCall" in p:
         fc = p["functionCall"]
+        if pending_reads is not None and fc.get("name") == "read_file":
+            args = fc.get("args") or {}
+            rp = args.get("Path") or args.get("path") or ""
+            pending_reads.append(Path(str(rp).replace("\\", "/")).name if isinstance(rp, str) and rp else "")
         return f'```call {fc["name"]}\n{json.dumps(fc.get("args", {}))}\n```'
     if "functionResponse" in p:
         fr = p["functionResponse"]
-        extra = "".join("\n" + attach(x["inlineData"], files) for x in fr.get("parts", []) if "inlineData" in x)
+        alias = pending_reads.pop(0) if (pending_reads and fr.get("name") == "read_file") else None
+        extra = "".join("\n" + attach(x["inlineData"], files, alias=alias) for x in fr.get("parts", []) if "inlineData" in x)
         return f'```result {fr["name"]}\n{json.dumps(fr.get("response", {}))[:500000]}\n```{extra}'
     if "inlineData" in p:
         return attach(p["inlineData"], files)
@@ -1403,7 +1594,7 @@ def speaker(c):
 
 def build_prompt(body):
     """Returns (prompt, files): the transcript as text, and the newest MAX_FILES attachments to upload."""
-    files = []
+    files, pending_reads, wrapper_seen = [], [], {}
     decls = [d for t in body.get("tools", []) for d in t.get("functionDeclarations", [])]
     out = [HEADER]
     sys_parts = (body.get("systemInstruction") or {}).get("parts", [])
@@ -1412,12 +1603,14 @@ def build_prompt(body):
     if decls:
         out.append(TOOL_RULES + "\n".join(
             f"- {d['name']}: {d.get('description', '')}\n  parameters: "
-            f"{json.dumps(d.get('parameters') or d.get('parametersJsonSchema') or {}, separators=(',', ':'))}"
+            f"{json.dumps(_order_tool_schema(d.get('parameters') or d.get('parametersJsonSchema') or {}), separators=(',', ':'))}"
             for d in decls))
     out.append("TRANSCRIPT")
     for c in body.get("contents", []):
         role = speaker(c)
-        txt = "\n".join(part_text(p, files) for p in c.get("parts", []))
+        txt = "\n".join(part_text(p, files, pending_reads) for p in c.get("parts", []))
+        if role == "USER":
+            txt = _dedup_turn_wrappers(txt, wrapper_seen)
         out.append(f"[{role}] {txt}")
     out.append("[ASSISTANT] ")
     prompt = "\n\n".join(out)
@@ -1648,11 +1841,12 @@ def _needs_prior_files(delta, new_files, prior_files):
         return True
     low = delta.lower()
     for _fid, name, _mime in prior_files:
-        if name:
-            nl = name.lower()
-            stem = Path(nl).stem
-            if nl in low or (len(stem) >= 3 and stem in low):
-                return True
+        for cand in (name, _get_file_alias(name)):
+            if cand:
+                nl = cand.lower()
+                stem = Path(nl).stem
+                if nl in low or (len(stem) >= 3 and stem in low):
+                    return True
     return bool(VISUAL_REF.search(delta))
 
 
@@ -1686,7 +1880,7 @@ def claim_compact_session(body, model):
     return None
 
 
-def remember(body, model, session, reply, file_ids=(), keys=None, synced_n=None):
+def remember(body, model, session, reply, file_ids=(), keys=None, synced_n=None, file_tokens=0):
     # Include the delivered assistant turn. Two answers to the same prompt can branch.
     n = len(body.get("contents", []))
     digest = keys[n] if keys is not None and n in keys else prefix_keys(body, model, [n])[0][1]
@@ -1695,7 +1889,7 @@ def remember(body, model, session, reply, file_ids=(), keys=None, synced_n=None)
     ckey = compact_prefix_keys(body, model, [n])[0]
     stored_n = n if synced_n is None else synced_n
     entry = {"session": session, "n": stored_n, "used": time.time(), "files": _normalize_files(file_ids),
-             "key": key, "compact_key": ckey, "reply_digest": rdig}
+             "file_tokens": int(file_tokens or 0), "key": key, "compact_key": ckey, "reply_digest": rdig}
     with SESS_LOCK:
         olds = [SESSIONS.pop(key, None)]
         SESSIONS[key] = entry
@@ -1737,6 +1931,7 @@ def save_sessions_state(path=None):
             "session": e["session"],
             "used": float(e["used"]),
             "files": [list(m) for m in _normalize_files(e.get("files", ()))],
+            "file_tokens": int(e.get("file_tokens", 0) or 0),
         }
         ck = e.get("compact_key")
         if isinstance(ck, (tuple, list)) and len(ck) == 2 and isinstance(ck[1], (bytes, bytearray)):
@@ -1817,6 +2012,7 @@ def load_sessions_state(path=None):
                 "n": synced_n,
                 "used": used,
                 "files": _normalize_files(entry.get("files") or ()),
+                "file_tokens": int(entry.get("file_tokens", 0) or 0),
                 "key": key,
                 "reply_digest": rdig,
             }
@@ -1877,12 +2073,17 @@ FOLLOWUP_HEADER = (
 
 def build_delta(body, n):
     """Only the turns after the kept chat's own reply (contents[n]), in the transcript format."""
+    contents = body.get("contents", [])
+    wrapper_seen = _seed_wrapper_blocks(contents[:n + 1])
+    pending_reads = _seed_read_aliases(contents[:n + 1])
     files, out = [], [FOLLOWUP_HEADER]
-    for c in body.get("contents", [])[n + 1:]:
+    for c in contents[n + 1:]:
         role = speaker(c)
-        txt = "\n".join(part_text(p, files) for p in c.get("parts", []))
+        txt = "\n".join(part_text(p, files, pending_reads) for p in c.get("parts", []))
         if role == "ASSISTANT" and txt.strip() in ("", END_TURN):
             continue
+        if role == "USER":
+            txt = _dedup_turn_wrappers(txt, wrapper_seen)
         out.append(f"[{role}] {txt}")
     out.append("[ASSISTANT] ")
     delta = "\n\n".join(out)
@@ -1907,12 +2108,23 @@ def reuse(body, model, keys=None, summary=None):
     preserved = False
     o = {}
     prior_meta = _normalize_files(e.get("files", []))
+    prior_names = {m[1] for m in prior_meta if m[1]}
+    prior_file_tokens = int(e.get("file_tokens", 0) or 0)
     all_known_ids = [_file_id(m) for m in prior_meta]
     try:
         delta, files = build_delta(body, e["n"])
+        delta_file_tokens = sum(_estimate_file_tokens(f[1], f[2]) for f in files if f[0] not in prior_names)
+        if files and prior_file_tokens + delta_file_tokens >= SESSION_FILE_TOKEN_LIMIT:
+            log(f"{model}: rotating session before 800k file-token cap ({prior_file_tokens + delta_file_tokens:,} est file tokens)")
+            set_fresh_reason("file_limit_rotate", overwrite=True)
+            if keep_session:
+                discard(e["session"])
+            return None
         use_known = all_known_ids if _needs_prior_files(delta, files, prior_meta) else []
-        for net in range(1, 5):  # 3 retries (2+4+8 s); a longer outage goes to complete()'s own backoff
+        net, srv_retried = 0, False
+        while True:  # 3 pre-send network retries (2+4+8 s) + 1 transient 500 in-session retry
             try:
+                o = {"prior_meta": prior_meta}
                 text = strip_web_artifacts("".join(assist(delta, model, files, session=e["session"], keep=keep_session, out=o,
                                                           known_ids=use_known)))
                 break
@@ -1920,7 +2132,15 @@ def reuse(body, model, keys=None, summary=None):
                 # urlopen raises URLError (not HTTPError) only while sending: the request never reached Google, so
                 # the kept chat is unchanged and retrying it is exact. Errors after that (reset mid-reply, 500,
                 # stall) may have added the turn to the chat, so those still go to a fresh chat.
-                if isinstance(ex, urllib.error.HTTPError) or net == 4:
+                if isinstance(ex, urllib.error.HTTPError):
+                    if not srv_retried and TRANSIENT.search(f"{ex.code}: {ex}"):
+                        srv_retried = True
+                        log(f"{model}: transient HTTP {ex.code} in reused chat, retrying once in-session")
+                        time.sleep(2)
+                        continue
+                    raise
+                net += 1
+                if net > 3:
                     raise
                 log(f"{model}: couldn't send to the reused chat, retrying it ({net}/3): {ex}")
                 timing = getattr(TIMING, "request", None)
@@ -1951,6 +2171,13 @@ def reuse(body, model, keys=None, summary=None):
                                     discard(ov["session"])
                         raise
                 time.sleep(2 ** net)
+            except RuntimeError as ex:
+                if not srv_retried and TRANSIENT.search(str(ex)):
+                    srv_retried = True
+                    log(f"{model}: transient server error in reused chat, retrying once in-session: {str(ex)[:160]}")
+                    time.sleep(2)
+                    continue
+                raise
         if all_known_ids and not use_known and BLOCKED not in text and MISSING_FILE_CUE.search(text):
             log(f"{model}: reply asked for an earlier attachment; retrying once in the same chat with {len(all_known_ids)} file(s)")
             o2 = {}
@@ -1981,6 +2208,10 @@ def reuse(body, model, keys=None, summary=None):
             discard(e["session"])
         return None
     merged_meta = _merge_files(prior_meta, o.get("file_meta") or o.get("file_ids", []))
+    total_file_tokens = prior_file_tokens + int(o.get("new_file_tokens", 0) or 0)
+    timing = getattr(TIMING, "request", None)
+    if timing is not None:
+        timing["session_file_tokens"] = total_file_tokens
     return text, (e["session"] if keep_session else None), len(delta), len(o.get("file_ids", [])), merged_meta
 
 
@@ -2068,7 +2299,7 @@ def complete(prompt, model, tries=3, files=(), out=None, fallback=True, fallback
             if out is not None:
                 fids = o.get("file_ids", [])
                 out.update(session=o["session"], file_ids=o.get("file_meta") or _normalize_files(fids),
-                           attached_ids=list(fids))
+                           attached_ids=list(fids), file_tokens=int(o.get("new_file_tokens", 0) or 0))
             return text
         if out is not None and o.get("session"):
             discard(o["session"])
@@ -2153,14 +2384,15 @@ CUT = ("\n[cut by the connector: {n:,} more characters omitted to fit Gemini Ent
        "Read a smaller part (a line range) if you need the rest.]")
 
 
-def shrink(body, limit):
+def shrink(body, limit, initial_len=None):
     """A copy of body whose prompt fits in `limit` chars. Tool outputs from earlier turns are cut first (117 file
     dumps buried the conversation and it re-asked a question already answered, live), then this turn's if needed.
     Within each pass the biggest outputs are cut first, all to one cap."""
     contents = body.get("contents") or []
     last_user = max((i for i, c in enumerate(contents) if speaker(c) == "USER"
                      and not any("functionResponse" in p for p in c.get("parts", []))), default=0)
-    return _shrink(_shrink(body, limit, last_user), limit, len(contents))
+    first = _shrink(body, limit, last_user, first_len=initial_len)
+    return _shrink(first, limit, len(contents))
 
 
 def _even_cap(lens, left):
@@ -2187,10 +2419,11 @@ def _cut_to(s, budget):
     return s[:lo] + CUT.format(n=len(s) - lo)
 
 
-def _shrink(body, limit, before):
+def _shrink(body, limit, before, first_len=None):
     stuck = set()
-    for _ in range(12):
-        over = len(build_prompt(body)[0]) - limit
+    for step_idx in range(12):
+        cur_len = first_len if (step_idx == 0 and first_len is not None) else len(build_prompt(body)[0])
+        over = cur_len - limit
         if over <= 0:
             return body
         found = [(ci, pi) for ci, c in enumerate(body.get("contents") or []) for pi, p in enumerate(c.get("parts", []))
@@ -2245,7 +2478,8 @@ def without_last_results(body):
     last = (body.get("contents") or [{}])[-1]
     if not any("functionResponse" in p for p in last.get("parts", [])):
         return None
-    parts = [{"functionResponse": {"name": p["functionResponse"]["name"], "response": {"output": WITHHELD}}}
+    parts = [{"functionResponse": {"name": p["functionResponse"]["name"],
+                                   "response": {"output": f"{WITHHELD} (tool: {p['functionResponse']['name']})"}}}
              if "functionResponse" in p else p for p in last["parts"] if "inlineData" not in p]
     return {**body, "contents": [*body["contents"][:-1], {**last, "parts": parts}]}
 
@@ -2269,7 +2503,8 @@ def withhold(body, spots):
     spots = set(spots)
     contents = []
     for ci, c in enumerate(body.get("contents") or []):
-        parts = [{"functionResponse": {"name": p["functionResponse"]["name"], "response": {"output": WITHHELD}}}
+        parts = [{"functionResponse": {"name": p["functionResponse"]["name"],
+                                       "response": {"output": f"{WITHHELD} (tool: {p['functionResponse']['name']})"}}}
                  if (ci, pi) in spots else p for pi, p in enumerate(c.get("parts", []))]
         contents.append({**c, "parts": parts})
     return {**body, "contents": contents}
@@ -2762,10 +2997,30 @@ RESPONSE_LIMIT_FOOTER = re.compile(
 )
 
 
+_CONNECTOR_NOTE_RE = re.compile(r"\(Connector note:.*?\)", re.S)
+
+
+def _clean_inter_call_gap(seg):
+    if not seg or not seg.strip():
+        return ""
+    s = SUGGESTIONS.sub("", SECTION.sub("", seg))
+    s = _CONNECTOR_NOTE_RE.sub("", RESPONSE_LIMIT_FOOTER.sub("", s))
+    return s.strip()
+
+
 def to_parts(text):
     calls, cut, bad, bad_names, hit_limit = [], [], 0, [], False
-    for start, end, name, args in find_calls(text):
+    seen_valid, wave_end, truncated_at = False, None, None
+    for start, end, name, args in sorted(find_calls(text), key=lambda x: x[0]):
+        if seen_valid:
+            if _clean_inter_call_gap(text[wave_end:start]):
+                truncated_at = wave_end
+                break
+            wave_end = max(wave_end, end)
         if isinstance(args, dict):
+            if not seen_valid:
+                seen_valid = True
+                wave_end = end
             calls.append({"functionCall": {"name": name, "args": _fix_call_args(name, args)}})
             cut.append((start, end))
         else:
@@ -2784,7 +3039,9 @@ def to_parts(text):
                     old.unlink(missing_ok=True)
             except OSError:
                 pass
-    prose = text
+    if seen_valid and truncated_at is None and _clean_inter_call_gap(text[wave_end:]):
+        truncated_at = wave_end
+    prose = text[:truncated_at] if truncated_at is not None else text
     for start, end in sorted(cut, reverse=True):  # drop only blocks that became real calls
         prose = prose[:start] + prose[end:]
     prose = RESPONSE_LIMIT_FOOTER.sub("", prose).strip()
@@ -2965,7 +3222,9 @@ def trim_restatement(text, body):
 BADCALL_NOTE = ("(Note from the connector: the assistant's tool call was cut off or had invalid JSON arguments and "
                 "could not be run. Resend the tool call in <= 15,000-character chunks (use Overwrite: true for chunk 1 "
                 "and Append: true for remaining chunks) and escape any inner backticks as \\x60.)\n\n")
-IN_CHAT_NOTES = (UNFINISHED_NOTE[:60], INTENT_NOTE[:60], BADCALL_NOTE[:60])
+EMPTY_NOTE = ("(Note from the connector: the assistant's draft reply had no visible text and no tool calls. "
+              "Reply with the needed tool call(s) or answer now.)\n\n")
+IN_CHAT_NOTES = (UNFINISHED_NOTE[:60], INTENT_NOTE[:60], BADCALL_NOTE[:60], EMPTY_NOTE[:60])
 
 
 FALLBACK_BANNER = re.compile(r"^\(Your organization's security policy blocked .*?\)\s*", re.S)
@@ -2984,7 +3243,7 @@ def ask_in_chat(note, model, kept, body):
     else None (the kept chat is then dropped and the caller asks in a fresh chat, as before)."""
     if not kept.get("session"):
         return None
-    o = {}
+    o = {"prior_meta": _normalize_files(kept.get("file_ids", []))}
     known_ids = list(kept["attached_ids"]) if "attached_ids" in kept else [_file_id(m) for m in kept.get("file_ids", [])]
     try:
         text = strip_web_artifacts("".join(assist(note.strip(), model, session=kept["session"], keep=True, out=o,
@@ -2997,12 +3256,13 @@ def ask_in_chat(note, model, kept, body):
     if not THOUGHT.sub("", text).strip() or BLOCKED in text or WEB_FAILURE.match(text) or redo_note(text, body) is not None:
         return None
     kept["file_ids"] = _merge_files(kept.get("file_ids", []), o.get("file_meta") or o.get("file_ids", []))
+    kept["file_tokens"] = int(kept.get("file_tokens", 0) or 0) + int(o.get("new_file_tokens", 0) or 0)
     return text
 
 
 def redo_note(text, body):
     """Why this reply must be asked again (a note to add to the prompt, "" for none), or None if it's fine."""
-    if text in NOTES:
+    if text in NOTES or text == END_TURN:
         return None
     if WEB_FAILURE.match(text):
         return ""
@@ -3046,6 +3306,8 @@ def redo_note(text, body):
         return None  # a question means it's waiting for the user
     if awaited_async_in_last_batch(body):
         return None  # yielded for reactive wakeup after launching async work in the last batch
+    if not parsed and not strip_echo(strip_routing(strip_web_artifacts(prose))).strip():
+        return EMPTY_NOTE
     if has_unexecuted_intent(prose):
         return INTENT_NOTE  # announced its next step but didn't take it
     turn = this_turn(body)
@@ -3413,18 +3675,25 @@ def reported_tokens(est, limit=None):
 API_PRICES = {"gemini-4-carbon": (4, .2, 20), "gemini-4-argon": (4, .2, 20), "gemini-4-neon": (3, .15, 15),
               "gemini-4-hydrogen": (1.5, .075, 7.5)}
 CACHE_MISS, THINK = .032, .54
+THINK_BY_MODEL = {"gemini-4-carbon": THINK, "gemini-4-argon": .30, "gemini-4-neon": .20, "gemini-4-hydrogen": .17}
 SPREAD = {"tokenizer": ({"k": .84}, {"k": 1.16}), "cache": ({"miss": .02}, {"miss": .06}),
-          "thinking": ({"think": THINK * .75}, {"think": THINK * 1.25})}
+          "thinking": ({"think_scale": .75}, {"think_scale": 1.25})}
 PREFIX_TOKENS, PREFIX_LOCK = {}, threading.Lock()  # prefix digest -> prompt tokens of a request that ended there
 USAGE = {"est_usd": 0.0, "est_low": 0.0, "est_high": 0.0, "est_input": 0, "est_cached": 0, "est_output": 0}
 SPREAD_SUMS = {f: [0.0, 0.0] for f in SPREAD}
 
 
-def api_cost(model, tokens, cached, out, k=1.0, miss=CACHE_MISS, think=THINK):
+def think_ratio(model):
+    return THINK_BY_MODEL.get(web_model(model), THINK)
+
+
+def api_cost(model, tokens, cached, out, k=1.0, miss=CACHE_MISS, think=None, thought_tokens=None, think_scale=1.0):
     # priced as the model that actually ran (Flash, flash-lite, and Auto remap to Carbon)
     i, c, o = API_PRICES.get(web_model(model), API_PRICES[FALLBACK])
     cached *= 1 - miss
-    return (k * ((tokens - cached) * i + cached * c + out * (1 + think) * o)) / 1e6
+    ratio = think_ratio(model) if think is None else think
+    billed_out = (out + thought_tokens) if thought_tokens is not None else out * (1 + ratio * think_scale)
+    return (k * ((tokens - cached) * i + cached * c + billed_out * o)) / 1e6
 
 
 def cached_tokens(keys, tokens):
@@ -3434,9 +3703,10 @@ def cached_tokens(keys, tokens):
     return min(hit, tokens)
 
 
-def count_usage(model, keys, tokens, out):
+def count_usage(model, keys, tokens, out, thought_tokens=None):
     """Add one request to the since-start API estimate; returns the expected cached tokens to report."""
     cached = cached_tokens(keys, tokens)
+    est_out = (out + thought_tokens) if thought_tokens is not None else round(out * (1 + think_ratio(model)))
     with PREFIX_LOCK:
         if keys:
             PREFIX_TOKENS.pop(keys[-1][1], None)
@@ -3444,16 +3714,16 @@ def count_usage(model, keys, tokens, out):
             while len(PREFIX_TOKENS) > 4096:  # oldest first (dicts keep insertion order)
                 del PREFIX_TOKENS[next(iter(PREFIX_TOKENS))]
         for f, (lo, hi) in SPREAD.items():
-            SPREAD_SUMS[f][0] += api_cost(model, tokens, cached, out, **lo)
-            SPREAD_SUMS[f][1] += api_cost(model, tokens, cached, out, **hi)
-        total = USAGE["est_usd"] + api_cost(model, tokens, cached, out)
+            SPREAD_SUMS[f][0] += api_cost(model, tokens, cached, out, thought_tokens=thought_tokens, **lo)
+            SPREAD_SUMS[f][1] += api_cost(model, tokens, cached, out, thought_tokens=thought_tokens, **hi)
+        total = USAGE["est_usd"] + api_cost(model, tokens, cached, out, thought_tokens=thought_tokens)
         USAGE.update(  # one update, so /health never reads a total outside its own range
             est_usd=total,
             est_low=total - sum((total - s[0]) ** 2 for s in SPREAD_SUMS.values()) ** .5,
             est_high=total + sum((s[1] - total) ** 2 for s in SPREAD_SUMS.values()) ** .5,
             est_input=USAGE["est_input"] + tokens,
             est_cached=USAGE["est_cached"] + round(cached * (1 - CACHE_MISS)),
-            est_output=USAGE["est_output"] + round(out * (1 + THINK)))
+            est_output=USAGE["est_output"] + est_out)
     return round(cached * (1 - CACHE_MISS))
 
 
@@ -3515,10 +3785,13 @@ def gemini_response(text, model, prompt="", summary=False, keys=(), bill=None):
     out = 0 if is_note else len(text) // 4
     timing = getattr(TIMING, "request", None)
     billed_model = (timing.get("billed_model") if timing is not None else None) or model
+    thought_chars = timing.get("thought_chars", 0) if timing is not None else 0
+    measured_think = round(thought_chars / 4) if (not is_note and thought_chars > 0) else None
+    think = 0 if is_note else (measured_think if measured_think is not None else round(out * think_ratio(billed_model)))
     if bill is None:
         bill = timing is None or timing.get("attempts", 0) > 0
     if prompt and bill:
-        cached = count_usage(billed_model, keys, est, out)
+        cached = count_usage(billed_model, keys, est, out, thought_tokens=(0 if is_note else measured_think))
     else:
         cached = round(cached_tokens(keys, est) * (1 - CACHE_MISS)) if prompt else 0
     if summary:
@@ -3532,7 +3805,7 @@ def gemini_response(text, model, prompt="", summary=False, keys=(), bill=None):
             # responseId lets T3 merge agy's three copies of each record (without it every call counted 3x).
             "usageMetadata": {"promptTokenCount": (used := reported_tokens(est)),
                               "cachedContentTokenCount": round(cached * used / est) if est else 0,
-                              "candidatesTokenCount": out, "thoughtsTokenCount": (think := round(out * THINK)),
+                              "candidatesTokenCount": out, "thoughtsTokenCount": think,
                               "totalTokenCount": used + out},  # as before: agy's compaction steering reads usage
             "modelVersion": model, "responseId": os.urandom(12).hex()}
 
@@ -3795,7 +4068,8 @@ class H(BaseHTTPRequestHandler):
         full, usage_keys = "", ()
         t0 = stream_end = started
         main_step, sent = False, None
-        timing = TIMING.request = {"attempts": 0, "input_chars": 0, "t0": time.monotonic(), "fresh_reason": None,
+        timing = TIMING.request = {"attempts": 0, "input_chars": 0, "thought_chars": 0, "attempted_thought_chars": 0,
+                                   "t0": time.monotonic(), "fresh_reason": None,
                                    "gone": lambda: client_gone(self.connection)}
         fail = None
         try:
@@ -3842,7 +4116,8 @@ class H(BaseHTTPRequestHandler):
                 keys = request_keys(original, model) if keep else {}
                 e = claim_session(original, model, keys) if keep else None
                 if e:
-                    kept.update(session=e["session"], file_ids=e.get("files", []), synced_n=e["n"])
+                    kept.update(session=e["session"], file_ids=e.get("files", []), synced_n=e["n"],
+                                file_tokens=e.get("file_tokens", 0))
                 text = _closing_turn_token(body)
                 stream_end = time.perf_counter()
             else:
@@ -3859,7 +4134,7 @@ class H(BaseHTTPRequestHandler):
                         if len(p) > limit:
                             log(f"{model}: {len(p):,} chars is over Gemini Enterprise's size limit; "
                                 f"cut the largest tool outputs to fit {limit:,}")
-                            b = shrink(b, limit)
+                            b = shrink(b, limit, initial_len=len(p))
                             p, f = build_prompt(b)
                         cut = b  # what was sent, even if it then raises (a block's recovery must not resend more)
                         _write_debug(HERE / "last_prompt.txt", p)
@@ -3902,6 +4177,7 @@ class H(BaseHTTPRequestHandler):
                     if r:
                         text, kept["session"], sent, sent_files, kept["file_ids"] = r
                         kept["attached_ids"] = [_file_id(m) for m in kept["file_ids"]] if sent_files else []
+                        kept["file_tokens"] = timing.get("session_file_tokens", 0)
                     else:  # a cut chat is kept too: the next fresh step would cut the same outputs again
                         text, body, prompt = fresh(body, out=kept if keep else None, built=(prompt, files))
                 except Blocked:  # never end the user's session on a block: withhold the newest output, else explain
@@ -3950,7 +4226,8 @@ class H(BaseHTTPRequestHandler):
             if note is not None:  # copied its last answer, claimed actions without a tool call, or the web app failed
                 why = {REPEAT_NOTE: "repeated the previous one", CLAIM_NOTE: "claimed actions without a tool call",
                        INTENT_NOTE: "announced a step without a tool call",
-                       BADCALL_NOTE: "had a truncated or invalid tool call"}.get(note) or (
+                       BADCALL_NOTE: "had a truncated or invalid tool call",
+                       EMPTY_NOTE: "was empty with no tool call"}.get(note) or (
                     "stopped before reading all the files" if note.startswith(READ_ALL_NOTE[:60]) else
                     "ended with checklist steps unfinished" if note.startswith(UNFINISHED_NOTE[:60]) else
                     "was the web app's error")
@@ -4022,7 +4299,7 @@ class H(BaseHTTPRequestHandler):
                 discard(kept.pop("session"))
             if kept.get("session"):
                 remember(original, model, kept["session"], out["candidates"][0]["content"], kept.get("file_ids", []), keys,
-                         synced_n=kept.get("synced_n"))
+                         synced_n=kept.get("synced_n"), file_tokens=kept.get("file_tokens", 0))
         except Exception as e:
             if kept.get("session"):
                 discard(kept["session"])
@@ -4073,7 +4350,7 @@ class H(BaseHTTPRequestHandler):
             f"{sum('functionCall' in p for p in parts)} tool calls, {finished - t0:.1f}s"
             f" prep_s={prep_s:.3f} post_s={post_stream_s:.3f} proxy_ms={lat['proxy_overhead_ms']:.1f}"
             f" first_upstream_text_s={first} ready_s={finished - started:.3f}"
-            f" attempts={timing['attempts']} attempted_chars={timing['input_chars']}"
+            f" attempts={timing['attempts']} attempted_chars={timing['input_chars']} thought_chars={timing.get('thought_chars', 0)}"
             + (f" fresh_reason={timing['fresh_reason']}" if not sent and timing.get("fresh_reason") else ""))
         if verb == "generateContent":
             return self.send_json(200, out)
