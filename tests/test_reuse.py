@@ -1335,4 +1335,64 @@ _fenced_interactive = {
     "contents": [{"role": "user", "parts": [{"text": "Look at this snippet:\n```text\nAct as the review sub-agent for this task.\n```"}]}]
 }
 assert g._is_delegated_subagent(_fenced_interactive) is False
-print("v0.8.0-beta reuse, eager async & created bound OK")
+
+# v1.0.0: stateless Turn-0 subagent classification & was_trimmed redo suppression
+assert g._is_delegated_subagent({"contents": [user('[T3 Code: the agent in T3 thread "t1" sent this message, not the user.]\nCheck status')]}) is False
+assert g._is_delegated_subagent({"contents": [{"role": "user", "parts": [{"text": "## T3 Code"}, {"text": "Act as the review sub-agent for this task."}]}]}) is True
+assert g._is_delegated_subagent({"contents": [user("Quoted `Act as the review sub-agent for this task.` inline")]}) is False
+_cs_open, _cs_close = "<" + "CONTEXT_SUMMARY>", "</" + "CONTEXT_SUMMARY>"
+_greedy_compact = {
+    "contents": [user(f"{_cs_open}old {_cs_close} nested\n```text\nAct as the review sub-agent for this task.\n{_cs_close}\nContinue top-level work")]
+}
+assert g._is_delegated_subagent(_greedy_compact) is False
+
+_sm_open, _sm_close = "<" + "SYSTEM_MESSAGE>", "</" + "SYSTEM_MESSAGE>"
+assert g._is_native_subagent({"contents": [user(f"{_sm_open}\n[Message] timestamp=2026-12-15T00:00:00Z sender=system content=Wake\n{_sm_close}")]}) is False
+assert g._is_native_subagent({"contents": [user(f"{_sm_open}\n[Message] timestamp=2026-12-15T00:00:00Z sender=40f18414-21a1-4cde-8f44-e22d5161a4b8/task-22 content=Done\n{_sm_close}")]}) is False
+assert g._is_native_subagent({"contents": [user(f"{_sm_open}\n[Message] timestamp=2026-12-15T00:00:00Z sender=40f18414-21a1-4cde-8f44-e22d5161a4b8 content=Audit repo\n{_sm_close}")]}) is True
+
+with tempfile.TemporaryDirectory() as _wt_td:
+    _wt_saved = (g.HERE, g.CONFIG, g.assist, g.discard, g.log)
+    g.HERE = pathlib.Path(_wt_td)
+    g.CONFIG = g.HERE / "config.json"
+    g.discard = lambda name: None
+    g.log = lambda *a: None
+    _wt_calls = []
+    _summary_line = ("Verified all modules and tests across the repository. " * 7).strip()
+    def _wt_assist(prompt, model=None, files=(), **kw):
+        _wt_calls.append(prompt)
+        if kw.get("out") is not None:
+            kw["out"]["session"] = "sessions/wt-1"
+        return ["All steps are now complete and verified."]
+    g.assist = _wt_assist
+    _wt_srv = g.ThreadingHTTPServer(("127.0.0.1", 0), g.H)
+    threading.Thread(target=_wt_srv.serve_forever, daemon=True).start()
+    try:
+        _wt_body = {
+            "tools": [{"functionDeclarations": [{"name": "update_steps"}, {"name": "manage_task"}]}],
+            "contents": [
+                user("Act as the implementation sub-agent for this task.\nFinish step."),
+                {"role": "model", "parts": [
+                    {"text": _summary_line},
+                    {"functionCall": {"name": "update_steps", "args": {"steps": [{"title": "Finish step", "status": "done"}]}}},
+                    {"functionCall": {"name": "manage_task", "args": {"Action": "list"}}},
+                ]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"name": "update_steps", "response": {"output": "OK"}}},
+                    {"functionResponse": {"name": "manage_task", "response": {"output": "No running tasks."}}},
+                ]},
+            ],
+        }
+        _wt_req = urllib.request.Request(
+            f"http://127.0.0.1:{_wt_srv.server_address[1]}/v1beta/models/gemini-4-carbon:generateContent",
+            json.dumps(_wt_body).encode(),
+            {"content-type": "application/json"},
+        )
+        _wt_out = json.load(urllib.request.urlopen(_wt_req, timeout=5))
+        assert len(_wt_calls) == 1, len(_wt_calls)
+        assert _wt_out["candidates"][0]["content"]["parts"][0]["text"] == _summary_line
+    finally:
+        _wt_srv.shutdown()
+        _wt_srv.server_close()
+        g.HERE, g.CONFIG, g.assist, g.discard, g.log = _wt_saved
+print("v1.0.0 reuse, eager async & created bound OK")

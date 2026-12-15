@@ -7,13 +7,13 @@
 **Use your Purdue Gemini Enterprise models inside Google Antigravity, the coding agent.**<br>
 Gemini 4 Neon, Carbon, Hydrogen and Argon read your code, edit files and run commands from a terminal or T3 Code.
 
-[![Release](https://img.shields.io/github/v/release/lflowers01/emulated-antigravity?include_prereleases&label=release&color=CFB991)](https://github.com/lflowers01/emulated-antigravity/releases)
+[![Release](https://img.shields.io/github/v/release/lflowers01/emulated-antigravity?label=release&color=CFB991)](https://github.com/lflowers01/emulated-antigravity/releases)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-black)
 [![License](https://img.shields.io/badge/license-MIT-black)](LICENSE)
 
 [Quick start](#quick-start) · [Updating](#updating) · [How it works](#how-it-works) · [Using it](#using-it) · [Troubleshooting](#troubleshooting) · [For AI agents](#for-ai-agents-installing-or-debugging-this)
 
-<sub>Made by <img src="assets/flower.png" height="14" alt=""> <a href="https://www.lucasflowers.com">Lucas</a> · Unofficial student project, in beta. Not affiliated with, endorsed by, or supported by Purdue University or Google.</sub>
+<sub>Made by <img src="assets/flower.png" height="14" alt=""> <a href="https://www.lucasflowers.com">Lucas</a> · Unofficial student project. Not affiliated with, endorsed by, or supported by Purdue University or Google.</sub>
 
 </div>
 
@@ -120,18 +120,12 @@ Everything runs on your computer. Your sign-in never leaves your PC except to ta
 - **Permissions:** the terminal agent has full access by default, so it edits files and runs commands without
   asking. Antigravity still blocks the commands on its own denylist. To be asked first, set
   `"full_access": false` in `config.json`. In T3 Code, choose *Full access* in a thread's mode menu.
-- **Status window** (click the tray icon) shows the account, uptime, requests, errors, the last model, and **Avg delay** (rolling local connector overhead in ms plus median first-token wait compared to direct Gemini API).
-  It also shows what the work since the connector started would have cost on the paid Gemini API, with a low to
-  high range. Gemini Enterprise doesn't report tokens, so this is an estimate: about 4 characters per token,
-  prompt caching from the shared start of each prompt, and thinking tokens at about half the visible output.
-  Its buttons can: start or stop the connector, open the terminal, sign in or switch account, sign out, open the
-  log, open the last prompt, open Gemini Enterprise on the web, and add the provider to T3 Code.
-  Below the buttons: *Start with Windows* (on by default), *Reuse web chats (faster)* (on by default: each
+- **Status window** (click the tray icon) groups live state into an account card (signed-in account, active browser, uptime, and **Start** / **Stop**) and 4 metric cards: **Requests** (total count, active badge, errors, and filter blocks), **Warm sessions** (kept chats and reuse rate), **Latency (p50)** (median local connector overhead in ms plus median first-token wait compared to direct Gemini API), and **API cost est.** (what the work since startup would have cost on the paid Gemini API, with a low to high range, estimated at about 4 characters per token with shared-prefix caching and thinking tokens).
+  Action buttons open the terminal, sign in or switch account, open the log, open the last prompt, open Gemini Enterprise on the web, and add the provider to T3 Code.
+  A **Browser** card (**Chrome**, **Edge**, or **Firefox**, also in the tray right-click menu) runs `browser-check` first, switches to that browser's separate profile when idle, and opens sign-in if needed, alongside **Sign out**.
+  The settings card has *Start with Windows* (on by default), *Reuse web chats (faster)* (on by default: each
   step continues the previous step's web chat and sends only what's new; off resends the whole chat every step),
-  *Drop idle chats after* (default 60 min: a kept chat unused that long is deleted, and the next step starts a fresh
-  one, which is slower), and *Compact chats near*: a slider or number box
-  (10k to 1000k tokens, default 1000k = 1M). Antigravity summarizes a long chat as it gets close to this size, so a lower
-  value keeps long chats faster but summarizes older detail. It applies to new chats.
+  *Compact chats near* (slider or number box, 10k to 1000k tokens, default 1000k = 1M; lower values keep long chats faster by summarizing older detail sooner, for new chats), and *Drop idle chats after* (1 to 1440 min, default 60 min: a kept chat unused that long is deleted, and the next step starts a fresh one, which is slower).
   **Debug settings** (collapsed by default):
   - *Expose browser window*: off by default. Shows the selected connector browser. Turning it on or off doesn't
     interrupt running requests.
@@ -208,8 +202,7 @@ from the same source directory. Use `chrome` for installed Google Chrome or
 fallback. If no approved browser starts, ask your administrator for help.
 
 ```powershell
-$env:EMULATED_ANTIGRAVITY_BROWSER = 'msedge'
-try { .\install.ps1 } finally { Remove-Item Env:EMULATED_ANTIGRAVITY_BROWSER }
+.\install.ps1 -Browser msedge
 ```
 
 A browser change uses a separate connector profile and requires sign-in again.
@@ -231,15 +224,14 @@ management policies and the actual account still require a sign-in test.
 Follow these steps exactly. Never handle the user's credentials.
 
 1. **Install:** `irm https://raw.githubusercontent.com/lflowers01/emulated-antigravity/main/install.ps1 | iex`.
-   It's idempotent. The install root is `%LOCALAPPDATA%\EmulatedAntigravity`, or `$env:EMULATED_ANTIGRAVITY_DIR` if set.
+   It's idempotent. From a local checkout, `.\install.ps1` accepts `-Dir <path>` (install root, default `%LOCALAPPDATA%\EmulatedAntigravity`), `-Browser <chrome|msedge|firefox>` (explicit browser choice), `-Update` (pull latest from GitHub instead of copying the local folder), and `-NonInteractive` (skip launching the interactive `login` browser window so unattended runs don't block). When piping `irm ... | iex`, the matching env vars are `EMULATED_ANTIGRAVITY_DIR`, `EMULATED_ANTIGRAVITY_BROWSER`, `EMULATED_ANTIGRAVITY_UPDATE=1`, and `EMULATED_ANTIGRAVITY_NONINTERACTIVE=1`.
 2. **Sign-in needs the human.** `python gemproxy.py login` opens a visible browser, where the human signs in with
    Purdue SSO and 2FA. Never type credentials yourself. The command exits 0 once a session is captured, and saves
    `app_url` (including the `/u/N` account slot) to `config.json`.
-3. **Health:** `GET http://127.0.0.1:48765/health` returns `status` (`starting`, `ready`, `signed_out` or `error`), `version`,
-   `account`, `requests`, `errors`, `blocked`, `last_model`, `last_error`, and rolling latency metrics (`proxy_ms_avg`, `proxy_ms_p50`, `ttft_ms_p50`, `ttft_ms_avg`, `web_extra_ms_p50`, `reuse_pct`). If the request fails, the proxy isn't running.
+3. **Health and in-flight checks:** `GET http://127.0.0.1:48765/health` returns `status` (`starting`, `ready`, `signed_out` or `error`), `version`,
+   `account`, `requests`, `errors`, `blocked`, `busy`, `busy_subagents`, `warm_sessions`, `last_model`, `last_error`, `inflight_tags`, `tag_conversations`, `inflight_conversations`, `recent_conversations`, and rolling latency metrics (`prep_ms_avg`, `prep_ms_p50`, `prep_s_avg`, `prep_s_p50`, `proxy_ms_avg`, `proxy_ms_p50`, `ttft_ms_p50`, `ttft_ms_avg`, `web_extra_ms_p50`, `reuse_pct`). `GET /inflight/<id>` inspects a single conversation UUID or `/s/<tag>` session tag (`busy`, `tag_busy`, `subagent`, `last_stop_kind`, `tool_calls`, `last_activity_ts`, `conversations`). If `/health` fails, the proxy isn't running.
 4. **Start and stop:** `pythonw gemproxy.py serve` starts it. The tray and `bin\agy.cmd` start it automatically.
-   `POST /shutdown` stops it. Only one copy can run, and a second one exits right away. Stop the proxy before
-   `login` or `tests\test_session_cleanup.py`.
+   `POST /shutdown` stops it when idle and returns HTTP `409` if any request, subagent, session tag, or recent `tool_call` (within 600 s) is still active; pass `POST /shutdown?force=1` to stop immediately anyway. Only one copy can run, and a second one exits right away. Stop the proxy before `login` or `tests\test_session_cleanup.py`.
 5. **T3 Code:** `python gemproxy.py setup-t3` writes `providerInstances.emulated_antigravity` to
    `~/.t3/userdata/settings.json`, with driver `antigravity`, authMethod `gemini-api-key` and binaryPath
    `<root>\bin\agy.cmd`. It replaces older entries and keeps a `.bak-emulated-antigravity` backup.

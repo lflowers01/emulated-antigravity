@@ -40,4 +40,41 @@ Test-Selection $null '' chrome 'chrome'
 Test-Selection $null '' msedge 'chrome,msedge'
 Test-Selection $null '' firefox 'chrome,msedge,firefox'
 Test-Selection $null '' '' 'chrome,msedge,firefox'
-Write-Output 'Eleven browser selection cases passed.'
+
+function Test-PinnedSelection($oldBrowser, $requested, $available, $expected, [bool]$expectFail) {
+    $pinExisting = $true
+    $script:tested = @()
+    $failed = $false
+    try {
+        $picked = Select-ConnectorBrowser
+        if ($expectFail -or !$available -or $picked -ne $available) { throw "Wrong pinned selection: $picked" }
+    } catch {
+        $failed = $true
+        if (-not $expectFail) { throw }
+        if ($_.Exception.Message -notlike 'Existing signed-in browser*' -and $_.Exception.Message -notlike 'No compatible*') { throw }
+    }
+    if ($expectFail -and -not $failed) { throw "Expected pinned failure for $oldBrowser" }
+    if (($script:tested -join ',') -ne $expected) { throw "Unexpected pinned probes: $script:tested" }
+}
+Test-PinnedSelection chrome '' chrome 'chrome' $false
+Test-PinnedSelection chrome '' msedge 'chrome' $true
+Test-PinnedSelection firefox '' chrome 'firefox' $true
+Test-PinnedSelection msedge '' '' 'msedge' $true
+Test-PinnedSelection chrome msedge msedge 'msedge' $false
+Test-PinnedSelection $null '' msedge 'chrome,msedge' $false
+
+if (-not $ast.ParamBlock) { throw "Missing top-level param block" }
+$paramBlockText = $ast.ParamBlock.Extent.Text
+$iexOut = & { Invoke-Expression "$paramBlockText`n`$Browser" }
+if ($iexOut -ne '') { throw "irm | iex param block failed empty Browser default: '$iexOut'" }
+$validOut = & ([scriptblock]::Create("$paramBlockText`n`$Browser")) -Browser 'msedge'
+if ($validOut -ne 'msedge') { throw "Explicit -Browser binding failed: '$validOut'" }
+$rejectedInvalid = $false
+try {
+    $null = & ([scriptblock]::Create("$paramBlockText`n`$Browser")) -Browser 'safari'
+} catch {
+    $rejectedInvalid = $true
+}
+if (-not $rejectedInvalid) { throw "Invalid -Browser value was not rejected" }
+
+Write-Output 'Seventeen browser selection cases passed (11 default + 6 pinned).'

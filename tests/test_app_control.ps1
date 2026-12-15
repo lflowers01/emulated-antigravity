@@ -35,10 +35,22 @@ $id = ((Set-CIPolicyIdInfo -FilePath $xml -ResetPolicyID -PolicyName 'EmulatedAn
 $cip = Join-Path $Out "$id.cip"
 ConvertFrom-CIPolicy -XmlFilePath $xml -BinaryFilePath $cip | Out-Null
 
-$py = (Get-Content (Join-Path $Dir 'config.json') -Raw | ConvertFrom-Json).python
+$cfgRaw = (Get-Content (Join-Path $Dir 'config.json') -Raw -Encoding UTF8).TrimStart([char]0xFEFF)
+$cfg = $cfgRaw | ConvertFrom-Json
+$py = $cfg.python
 $agy = Join-Path $Dir 'bin\agy.cmd'
-$port = 48765
+$port = if ($cfg.port) { [int]$cfg.port } else { 48765 }
 function Ready { try { (Invoke-RestMethod "http://127.0.0.1:$port/health" -TimeoutSec 3).status -eq 'ready' } catch { $false } }
+function Start-DetachedProcess([string]$CommandLine, [string]$WorkingDirectory, [switch]$Hidden) {
+    $startup = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]$(if ($Hidden) { 0 } else { 1 }) } -ClientOnly
+    $res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+        CommandLine = $CommandLine
+        CurrentDirectory = $WorkingDirectory
+        ProcessStartupInformation = $startup
+    }
+    if ($res.ReturnValue -ne 0) { throw "Win32_Process.Create failed ($($res.ReturnValue))" }
+    return [int]$res.ProcessId
+}
 
 CiTool.exe --update-policy $cip -json | Out-Null
 Say "Audit policy $id loaded $(Get-Date -Format s)"
@@ -52,10 +64,14 @@ try {
     & $canary
 
     # 2. restart the connector so the browser and Python add-ons load under the policy
-    try { Invoke-WebRequest -Method Post "http://127.0.0.1:$port/shutdown" -UseBasicParsing -TimeoutSec 5 | Out-Null } catch {}
+    try { Invoke-WebRequest -Method Post "http://127.0.0.1:$port/shutdown?force=1" -UseBasicParsing -TimeoutSec 5 | Out-Null } catch {}
     Start-Sleep 4
     for ($i = 0; $i -lt 20 -and -not (Ready); $i++) { Start-Sleep 1 }  # the tray restarts it if running
-    if (-not (Ready)) { Start-Process (Join-Path (Split-Path $py) 'pythonw.exe') -ArgumentList "`"$Dir\gemproxy.py`"", 'serve' -WorkingDirectory $Dir }
+    if (-not (Ready)) {
+        $pyw = Join-Path (Split-Path $py) 'pythonw.exe'
+        if (-not (Test-Path $pyw)) { $pyw = $py }
+        $null = Start-DetachedProcess -CommandLine "`"$pyw`" `"$Dir\gemproxy.py`" serve" -WorkingDirectory $Dir -Hidden
+    }
     for ($i = 0; $i -lt 120 -and -not (Ready); $i++) { Start-Sleep 1 }
     Check (Ready) 'connector starts and signs in (headless browser + Python add-ons)'
 

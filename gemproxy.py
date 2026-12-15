@@ -18,7 +18,7 @@ import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "0.8.0-beta"
+VERSION = "1.0.0"
 HERE = Path(__file__).resolve().parent
 PROFILE_DIRS = {"firefox": "profile", "msedge": "profile-msedge", "chrome": "profile-chrome"}
 CONFIG = HERE / "config.json"
@@ -328,7 +328,7 @@ def _track_conv_end(cid, tag, model, is_sub, stop_kind, tool_calls=0, is_side_ca
                     _CONV_PRIOR_TOOL.popitem(last=False)
             else:
                 _CONV_PRIOR_TOOL.pop(cid, None)
-        elif final_kind == "end_turn":
+        elif final_kind != "tool_call":
             prior_tc = _CONV_PRIOR_TOOL.get(cid)
             if prior_tc and (now - prior_tc[0]) < TOOL_CALL_TTL_S:
                 final_kind = "tool_call"
@@ -356,10 +356,14 @@ def inflight_detail(target):
     now = time.time()
     locked = INFLIGHT_LOCK.acquire(timeout=0.02)
     try:
-        ic_src = INFLIGHT_CONVS if locked else _LAST_HEALTH_CONVS["inflight_conversations"]
-        rc_src = RECENT_CONVS if locked else _LAST_HEALTH_CONVS["recent_conversations"]
-        if_src = INFLIGHT if locked else _LAST_HEALTH_CONVS["inflight_tags"]
-        tc_src = TAG_CONVS if locked else _LAST_HEALTH_CONVS["tag_conversations"]
+        if locked:
+            ic_src, rc_src, if_src, tc_src = INFLIGHT_CONVS, RECENT_CONVS, INFLIGHT, TAG_CONVS
+        else:
+            snap = _LAST_HEALTH_CONVS
+            ic_src = snap["inflight_conversations"]
+            rc_src = snap["recent_conversations"]
+            if_src = snap["inflight_tags"]
+            tc_src = snap["tag_conversations"]
         conv = ic_src.get(low) or rc_src.get(low)
         if conv is not None:
             t = conv.get("tag")
@@ -495,19 +499,39 @@ def browser_check(browser):
     from tempfile import TemporaryDirectory
     if browser not in PROFILE_DIRS:
         sys.exit("Choose firefox, msedge or chrome.")
+    extra = {"args": list(CHROMIUM_HEADLESS_ARGS)} if browser != "firefox" else {}
     try:
         from playwright.sync_api import sync_playwright
-        with TemporaryDirectory(prefix="ea-browser-") as folder, sync_playwright() as p:
-            ctx = launch_browser(p, browser, folder, True, timeout=15000)
-            try:
-                page = ctx.pages[0] if ctx.pages else ctx.new_page()
-                page.goto("about:blank", timeout=5000)
-                if page.evaluate("() => document.readyState") != "complete":
-                    raise RuntimeError("Renderer unavailable")
-            finally:
-                ctx.close()
+        with sync_playwright() as p:
+            for attempt in range(2):
+                try:
+                    with TemporaryDirectory(prefix="ea-browser-") as folder:
+                        ctx = launch_browser(p, browser, folder, True, timeout=15000, **extra)
+                        try:
+                            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+                            page.goto("about:blank", timeout=5000)
+                            if page.evaluate("() => document.readyState") != "complete":
+                                raise RuntimeError("Renderer unavailable")
+                            break
+                        finally:
+                            ctx.close()
+                except Exception as exc:
+                    low = str(exc).lower()
+                    if attempt == 1 or any(s in low for s in ("xpcom", "lgpllibs.dll", "executable doesn't exist")):
+                        raise
+                    time.sleep(0.5)
     except Exception as exc:
-        sys.exit(f"{browser} startup check failed ({type(exc).__name__}). Check browser installation "
+        msg = (str(exc).splitlines() or [type(exc).__name__])[0].strip()[:180]
+        low = str(exc).lower()
+        if "timeout" in type(exc).__name__.lower() or "timeout" in low:
+            cat = "timeout"
+        elif any(s in low for s in ("xpcom", "lgpllibs.dll", "access is denied", "blocked", "code integrity", "0xc000")):
+            cat = "policy_or_dll_block"
+        elif any(s in low for s in ("executable doesn't exist", "failed to launch", "cannot find", "not found")):
+            cat = "missing_browser"
+        else:
+            cat = "launch_error"
+        sys.exit(f"{browser} startup check failed [{cat}: {type(exc).__name__}]: {msg}. Check browser installation "
                  "and Windows Code Integrity events. Keep security policies enabled.")
     print(f"{browser} launched and rendered a blank page.")
 
@@ -1586,7 +1610,7 @@ SANITIZE = [
                 r"them into account when you generate responses and code:"),
      "The user keeps these workspace preferences:"),
     # how Antigravity hands work to a subagent (e.g. its image generator); the wrapper itself trips the filter
-    (re.compile(r"The following is a(?:[ \t]+\w+)?[ \t]+not actually sent by the user\. It is provided by the system as "
+    (re.compile(r"The following is an?(?:[ \t]+(?:</?[\w:.-]+>|[\w-]+))?[ \t]+not actually sent by the user\. It is provided by the system as "
                 r"important information to pay attention to\.\s*"), ""),
     (re.compile(r"(?:<SYSTEM_MESSAGE>)?\s*\[Message\]\s+timestamp=(\S+)\s+sender=(\S+)[^\n]*?content="), r"\nNote from agent \2 (\1): "),
     (re.compile(r"(?:<SYSTEM_MESSAGE>)?\s*\[Message\][^\n]*?content="), "Note from Antigravity: "),
@@ -1757,7 +1781,7 @@ T3_HARNESS_FOOTER_RE = re.compile(
 WRAPPER_BLOCK_RE = re.compile(
     r"<(t3_code_instructions|runtime_info)>.*?</\1>[ \t]*\r?\n?"
     r"|(?:^|(?<=\n))(## T3 Code interaction mode:)[^\n]*\n.*?\bwriting non-ASCII characters as `\\uXXXX` escapes\.[ \t]*\r?\n?"
-    r"|(?:^|\r?\n)(In case you're asked: you are running in T3 Code through the Antigravity harness)[^\n]*",
+    r"|(?:^|(?<=\n)|\r?\n)(In case you're asked: you are running in T3 Code through the Antigravity harness)[^\n]*",
     re.S | re.I,
 )
 
@@ -1839,15 +1863,11 @@ def _seed_wrapper_blocks(contents):
         for p in c.get("parts", ()):
             if "text" in p and not p.get("thought") and isinstance(p["text"], str):
                 t = p["text"]
-                if ("<t3_code_instructions>" not in t and "<runtime_info>" not in t
-                        and "## T3 Code interaction mode:" not in t and "In case you're asked:" not in t
-                        and "in case you're asked:" not in t.lower() if "asked:" in t else True):
-                    pass
                 if ("<" not in t and "## T3 Code" not in t and "asked:" not in t.lower()):
                     continue
                 for m in WRAPPER_BLOCK_RE.finditer(t):
                     key = (m.group(1) or m.group(2) or m.group(3) or "").lower()
-                    seen[key] = m.group(0).rstrip(" \t\r\n")
+                    seen[key] = m.group(0).strip(" \t\r\n").replace("\r\n", "\n")
     return seen
 
 
@@ -1856,7 +1876,7 @@ def _dedup_turn_wrappers(txt, seen):
         return txt
     def _sub(m):
         tag = (m.group(1) or m.group(2) or m.group(3) or "").lower()
-        core = m.group(0).rstrip(" \t\r\n")
+        core = m.group(0).strip(" \t\r\n").replace("\r\n", "\n")
         if seen.get(tag) == core:
             return ""
         seen[tag] = core
@@ -1962,7 +1982,10 @@ def _is_title_side_call(decls, contents, sys_txt):
     if "conversation title generator" in s_low or "untrusted data from a past chat" in s_low:
         return True
     u0 = "\n".join(p.get("text", "") for p in contents[0].get("parts", ()) if isinstance(p.get("text"), str))
-    return "<conversation>" in u0 and ("untrusted data from a past chat" in u0.lower() or "title" in s_low)
+    u_low = u0.lower()
+    if "conversation title generator" in u_low:
+        return True
+    return "<conversation>" in u_low and ("untrusted data from a past chat" in u_low or "title" in s_low)
 
 
 def build_prompt(body, need_files=True):
@@ -2037,7 +2060,11 @@ def save_blocked(prompt, model, keep=20):
         if t is not None:
             t["blocked_file"] = str(f)
         protected = STATE.get("gave_up_file")
-        candidates = [x for x in sorted(d.glob("*.txt")) if str(x) != protected]
+        prot_norm = os.path.normcase(os.path.realpath(str(protected))) if protected else None
+        candidates = [
+            x for x in sorted(d.glob("*.txt"))
+            if prot_norm is None or os.path.normcase(os.path.realpath(str(x))) != prot_norm
+        ]
         for old in candidates[:-keep]:
             try:
                 old.unlink(missing_ok=True)
@@ -3602,29 +3629,35 @@ def _last_assistant_prose(body):
 
 
 _DELEGATED_TURN0 = re.compile(
-    r"(?:^|\n)\s*Act as the [^\n]{1,120}\bsub-agent for this task\b"
-    r'|\[T3 Code: the agent in T3 thread "[^"]*" sent this message, not the user\.\]',
+    r"(?:^|\n)\s*Act as the [^\n]{1,120}\bsub-agent for this task\b",
 )
 _NATIVE_SUBAGENT_TURN0 = re.compile(
     r"<SYSTEM_MESSAGE>\s*\[Message\]|\[Message\]\s+timestamp=\S+\s+sender=\S+",
     re.I,
 )
+_TASK_MSG_RE = re.compile(
+    r"(?:<SYSTEM_MESSAGE>\s*)?\[Message\][^\n]*?\bsender=(?:system\b|(?:\S+/)?task-[\w-]+\b)[^\n]*(?:\n</SYSTEM_MESSAGE>)?",
+    re.I,
+)
+
+
+def _clean_turn0_text(contents):
+    first = "\n".join(p.get("text", "") for p in contents[0].get("parts", []) if isinstance(p.get("text"), str))
+    return INLINE_CODE.sub("", _FENCED_BLOCK_RE.sub("", CONTEXT_SUMMARY_TAG.sub("", first)))
 
 
 def _is_delegated_subagent(body):
     contents = body.get("contents") or []
     if not contents:
         return False
-    first = "".join(p.get("text", "") for p in contents[0].get("parts", []) if isinstance(p.get("text"), str))
-    return bool(_DELEGATED_TURN0.search(_FENCED_BLOCK_RE.sub("", first)))
+    return bool(_DELEGATED_TURN0.search(_clean_turn0_text(contents)))
 
 
 def _is_native_subagent(body):
     contents = body.get("contents") or []
     if not contents:
         return False
-    first = "".join(p.get("text", "") for p in contents[0].get("parts", []) if isinstance(p.get("text"), str))
-    return bool(_NATIVE_SUBAGENT_TURN0.search(_FENCED_BLOCK_RE.sub("", first)))
+    return bool(_NATIVE_SUBAGENT_TURN0.search(_TASK_MSG_RE.sub("", _clean_turn0_text(contents))))
 
 
 def _closing_turn_token(body):
@@ -4116,7 +4149,7 @@ def stale_checklist(text, body):
 
 
 CONTEXT_SUMMARY_TAG = re.compile(
-    r"<CONTEXT_SUMMARY>.*?</CONTEXT_SUMMARY>|# Resuming from a compaction\b.*?(?:</summary>|\Z)",
+    r"<CONTEXT_SUMMARY>.*</CONTEXT_SUMMARY>|# Resuming from a compaction\b.*?(?:</summary>|\Z)",
     re.S,
 )
 
@@ -4551,8 +4584,33 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.from_browser():
             return
-        path = self.path.split("?")[0]
+        path, _, query = self.path.partition("?")
         if path == "/shutdown":
+            qs = urllib.parse.parse_qs(query)
+            force = (qs.get("force") or [""])[0].lower() in ("1", "true", "yes")
+            if not force:
+                now_ts = time.time()
+                with INFLIGHT_LOCK:
+                    busy_n = int(STATE.get("busy", 0) or 0)
+                    busy_sub = int(BUSY_SUBAGENTS or 0)
+                    active_tags = list(INFLIGHT.keys())
+                    active_convs = list(INFLIGHT_CONVS.keys())
+                    active_tc = [
+                        cid for cid, rc in RECENT_CONVS.items()
+                        if rc.get("last_stop_kind") == "tool_call"
+                        and rc.get("last_activity_ts") is not None
+                        and (now_ts - rc["last_activity_ts"]) < TOOL_CALL_TTL_S
+                    ]
+                if busy_n > 0 or busy_sub > 0 or active_tags or active_convs or active_tc:
+                    return self.send_json(409, {
+                        "ok": False,
+                        "error": "connector is busy",
+                        "busy": busy_n,
+                        "busy_subagents": busy_sub,
+                        "inflight_tags": active_tags,
+                        "inflight_conversations": active_convs,
+                        "active_tool_calls": active_tc,
+                    })
             self.send_json(200, {"ok": True})
             def _stop():
                 time.sleep(0.15)
@@ -4805,12 +4863,13 @@ class H(BaseHTTPRequestHandler):
                 _write_debug(HERE / "last_body.json", raw_snapshot if raw_snapshot is not None else json.dumps(body).encode())
             del raw_snapshot
             trimmed = text if (summary or short_circuit or text == END_TURN) else trim_restatement(text, body)
-            if trimmed != text:
+            was_trimmed = trimmed != text
+            if was_trimmed:
                 log(f"{model}: dropped a restatement of this turn's answer after a checklist update")
                 text = trimmed
                 if kept.get("session"):
                     kept.setdefault("synced_n", len(original.get("contents", [])))
-            note = None if (short_circuit or trimmed != text or text == END_TURN or summary or prose_streamer.emitted_text) else redo_note(text, body)
+            note = None if (short_circuit or was_trimmed or text == END_TURN or summary or prose_streamer.emitted_text) else redo_note(text, body)
             if note is not None:  # copied its last answer, claimed actions without a tool call, or the web app failed
                 snap_redo = (timing.get("thought_chars", 0), timing.get("billed_model"))
                 why = {REPEAT_NOTE: "repeated the previous one", CLAIM_NOTE: "claimed actions without a tool call",
@@ -5119,6 +5178,21 @@ def shim(argv, tag=None):
     sys.exit(p.wait())
 
 
+def _spawn_detached_daemon(here_dir=None):
+    import subprocess
+    root = Path(here_dir if here_dir is not None else HERE)
+    pyw = Path(sys.executable).with_name("pythonw.exe")
+    exe = str(pyw if pyw.exists() else sys.executable)
+    cmd = [exe, str(root / "gemproxy.py"), "serve"]
+    if os.name == "nt":
+        for flags in (0x01000000 | 0x08000008, 0x08000008):  # CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS | CREATE_NO_WINDOW
+            try:
+                return subprocess.Popen(cmd, cwd=str(root), creationflags=flags)
+            except OSError:
+                continue
+    return subprocess.Popen(cmd, cwd=str(root))
+
+
 def agy(args):
     """bin\\agy.cmd: run the real Antigravity CLI against this proxy (T3 Code's binary, or a terminal).
 
@@ -5142,9 +5216,7 @@ def agy(args):
             return False
 
     if not probe and not up():
-        pyw = Path(sys.executable).with_name("pythonw.exe")
-        subprocess.Popen([str(pyw if pyw.exists() else sys.executable), str(HERE / "gemproxy.py"), "serve"], cwd=HERE,
-                         creationflags=0x08000008)  # DETACHED_PROCESS | CREATE_NO_WINDOW: outlives this launcher
+        _spawn_detached_daemon()
         for _ in range(60):
             if up():
                 break
@@ -5170,27 +5242,46 @@ def agy(args):
 # ------------------------------------------------------------------- commands
 def login():
     """Visible browser; finishes by itself once the app has loaded with a signed-in session."""
+    if PROFILE.exists():
+        lf = PROFILE / ("parent.lock" if BROWSER == "firefox" else "lockfile")
+        if lf.exists():
+            try:
+                with open(lf, "r+b"):
+                    pass
+            except PermissionError:
+                sys.exit(f"Browser profile {PROFILE} is already in use. Stop the connector first.")
     from playwright.sync_api import sync_playwright
     start = f"https://vertexaisearch.cloud.google.com/us/home/cid/{CID}?hl=en_US"
     with sync_playwright() as p:
         ctx = launch_browser(p, BROWSER, PROFILE, False, viewport={"width": 1200, "height": 850})
-        page = ctx.pages[0] if ctx.pages else ctx.new_page()
-        ok = threading.Event()
-        page.on("request", lambda r: "discoveryengine" in r.url and "authorization" in r.headers and ok.set())
-        page.goto(start)
-        print(f"Sign in with your Purdue account in the {BROWSER} window (up to 10 minutes)...", flush=True)
-        deadline = time.time() + 600
-        while time.time() < deadline and not (ok.is_set() and page.url.startswith(APP_HOST)):
+        try:
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            ok = threading.Event()
+            page.on("request", lambda r: "discoveryengine" in r.url and "authorization" in r.headers and ok.set())
             try:
-                page.wait_for_timeout(1000)
-            except Exception:  # window closed by the user
+                page.goto(start)
+            except Exception:
                 sys.exit("Sign-in window closed before finishing.")
-        if not ok.is_set() or not page.url.startswith(APP_HOST):
-            sys.exit("Timed out waiting for sign-in.")
-        page.wait_for_timeout(3000)
-        save_config(app_url=page.url.split("#")[0])
-        print("Signed in. App URL saved.", flush=True)
-        ctx.close()
+            print(f"Sign in with your Purdue account in the {BROWSER} window (up to 10 minutes)...", flush=True)
+            deadline = time.time() + 600
+            while time.time() < deadline and not (ok.is_set() and page.url.startswith(APP_HOST)):
+                try:
+                    page.wait_for_timeout(1000)
+                except Exception:  # window closed by the user
+                    sys.exit("Sign-in window closed before finishing.")
+            if not ok.is_set() or not page.url.startswith(APP_HOST):
+                sys.exit("Timed out waiting for sign-in.")
+            try:
+                page.wait_for_timeout(3000)
+            except Exception:
+                pass
+            save_config(app_url=page.url.split("#")[0])
+            print("Signed in. App URL saved.", flush=True)
+        finally:
+            try:
+                ctx.close()
+            except Exception:
+                pass
 
 
 def setup_t3():
@@ -5199,7 +5290,7 @@ def setup_t3():
     if not f.exists():
         sys.exit(f"T3 Code settings not found at {f}. Install/open T3 Code once, then rerun: python gemproxy.py setup-t3")
     shutil.copy(f, f.with_name("settings.json.bak-emulated-antigravity"))
-    s = json.loads(f.read_text(encoding="utf-8"))
+    s = json.loads(f.read_text(encoding="utf-8-sig"))
     inst = s.setdefault("providerInstances", {})
     for k in [k for k, v in inst.items() if v.get("displayName") == "Emulated Antigravity"
               or str(v.get("config", {}).get("binaryPath", "")).endswith("agy-gemini.exe")]:
@@ -5208,7 +5299,20 @@ def setup_t3():
     inst["emulated_antigravity"] = {
         "driver": "antigravity", "displayName": "Emulated Antigravity", "enabled": True,
         "config": {"authMethod": "gemini-api-key", "apiKey": "local-proxy", "binaryPath": str(HERE / "bin" / "agy.cmd")}}
-    f.write_text(json.dumps(s, indent=2), encoding="utf-8")
+    data = json.dumps(s, indent=2)
+    tmp = f.parent / f".{f.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        tmp.write_text(data, encoding="utf-8")
+        for attempt in range(20):
+            try:
+                os.replace(tmp, f)
+                break
+            except PermissionError:
+                if attempt == 19:
+                    raise
+                time.sleep(0.005 * (attempt + 1))
+    finally:
+        tmp.unlink(missing_ok=True)
     print(f"Added 'Emulated Antigravity' to T3 Code ({f}). Backup: settings.json.bak-emulated-antigravity")
 
 
@@ -5226,10 +5330,24 @@ def main():
     if cmd == "login":
         return login()
     if cmd == "logout":
+        if PROFILE.exists():
+            lf = PROFILE / ("parent.lock" if BROWSER == "firefox" else "lockfile")
+            if lf.exists():
+                try:
+                    with open(lf, "r+b"):
+                        pass
+                except PermissionError:
+                    sys.exit(f"Could not sign out: {PROFILE} is locked by a running browser or connector.")
         with SESS_LOCK:
             SESSIONS.clear()
             COMPACT_SESSIONS.clear()
-        shutil.rmtree(PROFILE, ignore_errors=True)
+        for attempt in range(3):
+            shutil.rmtree(PROFILE, ignore_errors=True)
+            if not PROFILE.exists():
+                break
+            time.sleep(0.1 * (attempt + 1))
+        if PROFILE.exists():
+            sys.exit(f"Could not sign out: {PROFILE} is still in use. Stop the connector and close {BROWSER} first.")
         save_config(app_url=None)
         try:
             (HERE / "sessions_state.json").unlink(missing_ok=True)

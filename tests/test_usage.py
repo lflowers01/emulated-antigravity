@@ -450,7 +450,7 @@ import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
 
-assert g.VERSION == "0.8.0-beta", g.VERSION
+assert g.VERSION == "1.0.0", g.VERSION
 
 
 class _QueueServer(ThreadingHTTPServer):
@@ -470,7 +470,7 @@ with tempfile.TemporaryDirectory() as _td:
     try:
         # 1. /health exposes version
         _h = json.load(urllib.request.urlopen(f"{_base}/health"))
-        assert _h["version"] == "0.8.0-beta" == g.VERSION, _h
+        assert _h["version"] == "1.0.0" == g.VERSION, _h
 
         # 2. short_circuit (0 upstream attempts): 0 est_usd / SPREAD_SUMS / PREFIX_TOKENS, identical compaction usageMetadata
         _snap_u = dict(g.USAGE)
@@ -762,6 +762,28 @@ with tempfile.TemporaryDirectory() as _td:
             json.dumps(_side_body).encode(), {"content-type": "application/json"}), timeout=5))
         _if_after_side = json.load(urllib.request.urlopen(f"{_base}/inflight/{_cid}", timeout=5))
         assert _if_after_side["last_stop_kind"] == "tool_call" and _if_after_side["tool_calls"] == 1, _if_after_side
+        # Side-call ending in error also preserves active tool_call state
+        _prev_a = g.assist
+        def _err_side_assist(*a, **kw):
+            raise RuntimeError("side call failed")
+        g.assist = _err_side_assist
+        try:
+            urllib.request.urlopen(urllib.request.Request(
+                f"{_base}/s/tagabc123456/v1beta/models/gemini-4-carbon:generateContent",
+                json.dumps(_side_body).encode(), {"content-type": "application/json"}), timeout=5)
+        except urllib.error.HTTPError as _e500:
+            assert _e500.code >= 500
+        finally:
+            g.assist = _prev_a
+        assert g.inflight_detail(_cid)["last_stop_kind"] == "tool_call"
+        # /shutdown without ?force=1 returns 409 while tool_call (<600s) is active
+        try:
+            urllib.request.urlopen(urllib.request.Request(f"{_base}/shutdown", b"", method="POST"), timeout=5)
+            raise AssertionError("expected 409 on active tool_call")
+        except urllib.error.HTTPError as _e409:
+            assert _e409.code == 409
+            _j409 = json.loads(_e409.read().decode("utf-8"))
+            assert _j409["ok"] is False and _cid in _j409["active_tool_calls"], _j409
         # Final plain-text main turn transitions last_stop_kind -> end_turn
         _end_body = {**_sub_body, "contents": [_sub_body["contents"][0],
                                                {"role": "model", "parts": [{"functionCall": {"name": "read_file", "args": {"Path": "C:/x.py"}}}]},
@@ -792,6 +814,148 @@ with tempfile.TemporaryDirectory() as _td:
         for _bt in _b_threads:
             _bt.join(timeout=10)
         assert _h_burst["busy"] >= 36 and _hp_ms < 250.0, (_h_burst["busy"], _hp_ms)
+        # /shutdown returns 409 on active inflight tag, 200 on ?force=1
+        g.inflight("taghold99", 1)
+        try:
+            try:
+                urllib.request.urlopen(urllib.request.Request(f"{_base}/shutdown", b"", method="POST"), timeout=5)
+                raise AssertionError("expected 409 on inflight tag")
+            except urllib.error.HTTPError as _e_busy:
+                assert _e_busy.code == 409
+            _orig_exit = g.os._exit
+            _exit_ev = threading.Event()
+            g.os._exit = lambda code: _exit_ev.set()
+            try:
+                _sh_ok = json.load(urllib.request.urlopen(
+                    urllib.request.Request(f"{_base}/shutdown?force=1", b"", method="POST"), timeout=5))
+                assert _sh_ok == {"ok": True} and _exit_ev.wait(timeout=2)
+            finally:
+                g.os._exit = _orig_exit
+        finally:
+            g.inflight("taghold99", -1)
+        # Zero-slop invariant + installer helpers (save_blocked normcase, _spawn_detached_daemon, setup_t3 BOM, logout lock)
+        for _slop in ("drain_until_idle", "revive_daemon", "_SUBAGENT_ROLES", "UNRUN_SCRIPT_NOTE", "_LAST_HEALTH_USAGE"):
+            assert not hasattr(g, _slop), _slop
+        _first_blk = g.save_blocked("blocked-0", "gemini-4-carbon", keep=2)
+        g.STATE["gave_up_file"] = str(_first_blk).swapcase()
+        try:
+            for _bi in range(1, 5):
+                g.save_blocked(f"blocked-{_bi}", "gemini-4-carbon", keep=2)
+            assert _first_blk.exists()
+        finally:
+            g.STATE["gave_up_file"] = None
+        _popen_flags = []
+        _orig_popen = subprocess.Popen
+        def _fake_popen(cmd, **kw):
+            _popen_flags.append(kw.get("creationflags"))
+            if len(_popen_flags) == 1:
+                raise OSError("breakaway denied")
+            return "ok-proc"
+        subprocess.Popen = _fake_popen
+        try:
+            assert g._spawn_detached_daemon(_td) == "ok-proc"
+            assert _popen_flags == [0x01000000 | 0x08000008, 0x08000008], _popen_flags
+        finally:
+            subprocess.Popen = _orig_popen
+        _old_up = os.environ.get("USERPROFILE")
+        os.environ["USERPROFILE"] = _td
+        try:
+            if pathlib.Path.home() == pathlib.Path(_td):
+                _t3_set = pathlib.Path(_td) / ".t3" / "userdata" / "settings.json"
+                _t3_set.parent.mkdir(parents=True, exist_ok=True)
+                _t3_set.write_bytes(b"\xef\xbb\xbf{\"providerInstances\": {}}")
+                g.setup_t3()
+                _t3_parsed = json.loads(_t3_set.read_text(encoding="utf-8"))
+                assert "emulated_antigravity" in _t3_parsed["providerInstances"]
+                assert not _t3_set.read_bytes().startswith(b"\xef\xbb\xbf")
+        finally:
+            if _old_up is None:
+                os.environ.pop("USERPROFILE", None)
+            else:
+                os.environ["USERPROFILE"] = _old_up
+        _orig_prof, _orig_rmtree, _orig_argv = g.PROFILE, g.shutil.rmtree, sys.argv[:]
+        g.PROFILE = pathlib.Path(_td) / "locked-profile"
+        g.PROFILE.mkdir(parents=True, exist_ok=True)
+        g.save_config(app_url="https://vertexaisearch.cloud.google.com/u/0/")
+        g.shutil.rmtree = lambda *a, **k: None
+        sys.argv = ["gemproxy.py", "logout"]
+        try:
+            try:
+                g.main()
+                raise AssertionError("expected non-zero SystemExit when PROFILE remains")
+            except SystemExit as _se:
+                assert _se.code not in (0, None)
+            assert g.load_config()["app_url"] is not None
+        finally:
+            g.PROFILE, g.shutil.rmtree, sys.argv = _orig_prof, _orig_rmtree, _orig_argv
+        # browser_check 2-try + CHROMIUM_HEADLESS_ARGS + category, login try/finally ctx.close, inflight_detail snap
+        import types
+        _orig_pw_mod = sys.modules.get("playwright.sync_api")
+        _orig_lb = g.launch_browser
+        _orig_prof2 = g.PROFILE
+        class _FakeCM:
+            def __enter__(self): return "pw"
+            def __exit__(self, *a): return False
+        sys.modules["playwright.sync_api"] = types.SimpleNamespace(sync_playwright=lambda: _FakeCM())
+        _bc_calls, _ctx_closed = [], []
+        class _FakePage:
+            url = "about:blank"
+            def on(self, *a): pass
+            def goto(self, u, **kw):
+                if "vertexaisearch" in u:
+                    raise RuntimeError("window closed")
+            def evaluate(self, js): return "complete"
+        class _FakeCtx:
+            pages = [_FakePage()]
+            def close(self): _ctx_closed.append(True)
+        def _stub_lb(p, br, folder, headless, **opts):
+            _bc_calls.append((br, headless, opts))
+            if len(_bc_calls) == 1:
+                raise TimeoutError("cold launch timed out")
+            return _FakeCtx()
+        g.launch_browser = _stub_lb
+        g.PROFILE = pathlib.Path(_td) / "login-prof"
+        try:
+            g.browser_check("chrome")
+            assert len(_bc_calls) == 2 and _bc_calls[0][2].get("args") == list(g.CHROMIUM_HEADLESS_ARGS)
+            _xp_calls = []
+            def _xp_lb(p, br, folder, headless, **opts):
+                _xp_calls.append(1)
+                raise RuntimeError("Couldn't load XPCOM lgpllibs.dll")
+            g.launch_browser = _xp_lb
+            try:
+                g.browser_check("firefox")
+                raise AssertionError("expected browser_check exit")
+            except SystemExit as _bse:
+                assert len(_xp_calls) == 1 and "[policy_or_dll_block: RuntimeError]" in str(_bse.code), _bse.code
+            _ctx_closed.clear()
+            g.launch_browser = lambda *a, **kw: _FakeCtx()
+            try:
+                g.login()
+                raise AssertionError("expected login exit on closed window")
+            except SystemExit:
+                assert _ctx_closed == [True]
+        finally:
+            g.launch_browser = _orig_lb
+            g.PROFILE = _orig_prof2
+            if _orig_pw_mod is None:
+                sys.modules.pop("playwright.sync_api", None)
+            else:
+                sys.modules["playwright.sync_api"] = _orig_pw_mod
+        _lk_acq, _lk_rel = threading.Event(), threading.Event()
+        def _hold_inflight():
+            with g.INFLIGHT_LOCK:
+                _lk_acq.set()
+                _lk_rel.wait(timeout=2)
+        _lkt = threading.Thread(target=_hold_inflight)
+        _lkt.start()
+        assert _lk_acq.wait(timeout=2)
+        try:
+            _snap_det = g.inflight_detail(_cid)
+            assert _snap_det["last_stop_kind"] == "end_turn"
+        finally:
+            _lk_rel.set()
+            _lkt.join(timeout=2)
         print("measured thought_chars, THINK_BY_MODEL, and settle-safety /health telemetry ok")
     finally:
         _srv.shutdown()
