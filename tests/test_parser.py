@@ -289,7 +289,7 @@ class GzHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self, *a): pass
     def do_POST(self):
-        gz_conns.append(id(self.connection))
+        gz_conns.append(self.client_address)
         _ = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         assert "gzip" in (self.headers.get("Accept-Encoding") or "")
         payload = json.dumps([{"ok": self.path}]).encode()
@@ -784,5 +784,47 @@ try:
     assert _up_calls[0] == 1, _up_calls
 finally:
     g.upload, g.call = _saved_up, _saved_call_p
+# L5-NEON & L5-CARBON regressions: assistant-quoted wrappers, functionResponse wrapper preservation, unclosed/tilde fences, EMPTY_NOTE artifact-only
+_t3_tag_open = "<" + "t3_code_instructions>"
+_t3_tag_close = "</" + "t3_code_instructions>"
+_w_u1 = f"{_t3_tag_open}Mode: Default{_t3_tag_close}"
+_w_a_quote = f"Quoted in assistant: {_t3_tag_open}Mode: Plan{_t3_tag_close}"
+_b_asst_quote = {
+    "contents": [
+        {"role": "user", "parts": [{"text": _w_u1 + "\nstep 1"}]},
+        {"role": "model", "parts": [{"text": _w_a_quote}]},
+        {"role": "user", "parts": [{"text": _w_u1 + "\nstep 2"}]},
+    ],
+}
+_d_aq, _ = g.build_delta(_b_asst_quote, 1)
+assert "Mode: Default" not in _d_aq and "step 2" in _d_aq, _d_aq
+_b_fr_wrap = {
+    "contents": [
+        {"role": "user", "parts": [{"text": _w_u1 + "\nread fixture"}]},
+        {"role": "model", "parts": [{"functionCall": {"name": "read_file", "args": {"Path": "fix.txt"}}}]},
+        {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": f"has {_w_u1} literal"}}}]},
+    ],
+}
+_p_fr, _ = g.build_prompt(_b_fr_wrap)
+_d_fr, _ = g.build_delta(_b_fr_wrap, 1)
+assert _p_fr.count("Mode: Default") == 2 and "Mode: Default" in _d_fr, (_p_fr, _d_fr)
+
+_code_rep = "def verify_sample_record_entry():\n    assert check_row_bounds({'idx': 1, 'valid': True}) is True"
+assert g._has_thought_spiral("p" * 31_000 + "\n\n" + _f_c + "python\n" + "\n\n".join([_code_rep] * 10) + "\n\n# streaming") is False
+assert g._has_thought_spiral("p" * 31_000 + "\n\n~~~python\n" + "\n\n".join([_code_rep] * 10) + "\n~~~\n\nDone") is False
+assert g._has_thought_spiral("\n".join([_rep_p] * 9) + "\ntrailing") is True
+
+_t_body = {"tools": [{"functionDeclarations": [{"name": "read_file"}]}], "contents": [{"role": "user", "parts": [{"text": "inspect repo"}]}]}
+for _art_only in (
+    "I will transfer the coding session and files to the file and coding agent.",
+    f"[USER]\n{_f_c}result read_file\n{{\"output\": \"ok\"}}\n{_f_c}\n[ASSISTANT] ",
+    "<" + "start_of_user_uploaded_file: diagram.png>",
+    "Hello! I'm Antigravity.",
+):
+    assert g.redo_note(_art_only, _t_body) == g.EMPTY_NOTE, _art_only
+_who_body = {"tools": _t_body["tools"], "contents": [{"role": "user", "parts": [{"text": "Who are you?"}]}]}
+assert g.redo_note("I'm Antigravity.", _who_body) is None
+_hi_body = {"tools": _t_body["tools"], "contents": [{"role": "user", "parts": [{"text": "hi"}]}]}
+assert g.redo_note("Hello there, I am Antigravity and ready to help you.", _hi_body) is None
 print("v0.7.0-beta parser, wrapper dedup, wave boundary, spiral & refusal cache ok")
 

@@ -679,6 +679,29 @@ with tempfile.TemporaryDirectory() as _td:
         assert _um_note["candidatesTokenCount"] == 0 and _um_note["thoughtsTokenCount"] == 0, _um_note
         assert g.USAGE["est_output"] == _u1["est_output"]
         assert g.USAGE["est_low"] < g.USAGE["est_usd"] < g.USAGE["est_high"]
+        # L5-CARBON regression: speculative redo/missing-file fallback restores Attempt 1's thought_chars
+        _redo_calls = [0]
+        def _redo_block_assist(prompt, model=None, files=(), session=None, keep=False, out=None, known_ids=(), **kw):
+            _redo_calls[0] += 1
+            t_r = getattr(g.TIMING, "request", None)
+            if _redo_calls[0] == 1:
+                if t_r is not None:
+                    t_r["thought_chars"] = 1600
+                    t_r["attempts"] = 1
+                if out is not None:
+                    out["session"] = "s-redo-snap"
+                return ["I will check the config next."]
+            if t_r is not None:
+                t_r["thought_chars"] = 8000
+                t_r["attempts"] += 1
+            return [g.BLOCKED]
+        g.assist = _redo_block_assist
+        _b_rs = {"tools": [{"functionDeclarations": [{"name": "read_file"}]}],
+                 "contents": [{"role": "user", "parts": [{"text": "fix bug"}]}]}
+        _req_rs = urllib.request.Request(f"{_base}/v1beta/models/gemini-4-carbon:generateContent",
+                                         json.dumps(_b_rs).encode(), {"content-type": "application/json"})
+        _resp_rs = json.load(urllib.request.urlopen(_req_rs, timeout=10))
+        assert _resp_rs["usageMetadata"]["thoughtsTokenCount"] == 400, _resp_rs["usageMetadata"]
         print("measured thought_chars and THINK_BY_MODEL calibration ok")
     finally:
         _srv.shutdown()

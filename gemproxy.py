@@ -536,6 +536,7 @@ AUTH = None
 
 STALL = 300  # a stream silent this long is stuck (T3 drops a turn after 15 min of nothing): drop it, complete() retries
 REUSE_TTFT_S = 90  # s: first-frame socket timeout on a reused session so silent hung chats fail over fast
+REUSE_MAX_ATTEMPT_S = 210  # s: tighter visible-output cap on reused chats so fresh retry keeps >=390s of RETRY_BUDGET
 MAX_ATTEMPT_S = 360  # s: cap a single attempt with no visible text so RETRY_BUDGET still has >=240s to recover
 POOL_IDLE = 55.0  # s: evict pooled upstream sockets before Google's idle close (~60-300 s)
 
@@ -924,7 +925,7 @@ def _create_session_now():
 SESSION_FILE_TOKEN_LIMIT = 720_000  # rotate cleanly before Discovery Engine's 800,000-token session file ceiling
 _REFUSED_UPLOADS = collections.OrderedDict()  # (upload_fn_id, sha1_hex, mime) -> True
 _REFUSED_LOCK = threading.Lock()
-_FENCED_BLOCK_RE = re.compile(r"```.*?```", re.S)
+_FENCED_BLOCK_RE = re.compile(r"```.*?(?:```|\Z)|~~~.*?(?:~~~|\Z)", re.S)
 _CHECKLIST_LINE_RE = re.compile(r"^\s*(?:[-*+]|\d+\.)\s+\[[ xX]\]")
 
 
@@ -937,14 +938,12 @@ def _estimate_file_tokens(data, mime):
     return max(258, len(data) // 4)
 
 
-def _has_thought_spiral(raw):
-    cleaned = _FENCED_BLOCK_RE.sub("", raw)
-    paras = re.split(r"\n\s*\n", cleaned)
-    if len(paras) < 9:
+def _has_repeated_units(units):
+    if len(units) < 9:
         return False
     counts = {}
-    for p in paras[:-1]:
-        s = p.strip()
+    for u in units[:-1]:
+        s = u.strip()
         if not s or s.startswith("|") or _CHECKLIST_LINE_RE.match(s):
             continue
         norm = " ".join(s.split())
@@ -954,6 +953,13 @@ def _has_thought_spiral(raw):
                 return True
             counts[norm] = c
     return False
+
+
+def _has_thought_spiral(raw):
+    cleaned = _FENCED_BLOCK_RE.sub("", raw)
+    if _has_repeated_units(re.split(r"\n\s*\n", cleaned)):
+        return True
+    return _has_repeated_units(cleaned.splitlines())
 
 
 def assist(prompt, model=None, files=(), session=None, keep=False, out=None, known_ids=(), tools=None, tick=None, prior_files=()):
@@ -1125,8 +1131,9 @@ def assist(prompt, model=None, files=(), session=None, keep=False, out=None, kno
                     if on_delta is not None:
                         on_delta(c["text"])
                     yield c["text"]
-            if timing is not None and not got_visible and time.monotonic() - attempt_t0 > MAX_ATTEMPT_S:
-                raise TimeoutError(f"attempt exceeded {MAX_ATTEMPT_S}s without visible output")
+            attempt_cap = min(MAX_ATTEMPT_S, REUSE_MAX_ATTEMPT_S) if session else MAX_ATTEMPT_S
+            if timing is not None and not got_visible and time.monotonic() - attempt_t0 > attempt_cap:
+                raise TimeoutError(f"attempt exceeded {attempt_cap}s without visible output")
         for h in held:  # no hand-off: the root agent's text was the answer
             if on_delta is not None:
                 on_delta(h)
@@ -1343,11 +1350,11 @@ ROUTING = re.compile(r"^((?:\[ASSISTANT\] )?)[ \t]*(?=\w)[^\n.!?]{0,300}?"
                      r"\bfile and coding (?:agent|specialist)\b[^\n]{0,300}?[.!](?=\s|$)[ \t]*\n*", re.I | re.M)
 
 
-def strip_routing(text):
+def strip_routing(text, allow_empty=False):
     if not load_config()["hide_routing"]:  # read per call so the tray toggle applies immediately
         return text
     cut = strip_outside_calls(text, lambda s: ROUTING.sub(r"\1", s))
-    return cut if cut.strip() else text  # never turn a reply into nothing
+    return cut if (allow_empty or cut.strip()) else text  # never turn a reply into nothing unless checking emptiness
 
 
 # The prompt is one flattened transcript, so a reply sometimes opens by re-typing the last [USER] turn (its tool
@@ -1364,10 +1371,10 @@ UPLOAD_NOTE = re.compile(r"<start_of_user_uploaded_file: [^>\n]*>(?:File \S+ is 
                          r"directory for the code interpreter\.)?[ \t]*\n?")
 
 
-def strip_echo(text):
+def strip_echo(text, allow_empty=False):
     cut = UPLOAD_NOTE.sub("", ECHO_SPAN.sub("", ECHO.sub("", text)))
     cut = re.sub(r"(?:\r?\n)+\[(?:ASSISTANT|USER)\][ \t]*$", "", cut)
-    return cut if cut.strip() else text
+    return cut if (allow_empty or cut.strip()) else text
 
 
 BLOCKED = "blocked by your organization's content policy"
@@ -1484,6 +1491,8 @@ def _order_tool_schema(schema):
 def _seed_wrapper_blocks(contents):
     seen = {}
     for c in contents:
+        if speaker(c) != "USER":
+            continue
         for p in c.get("parts", ()):
             if "text" in p and not p.get("thought") and isinstance(p["text"], str):
                 for m in WRAPPER_BLOCK_RE.finditer(p["text"]):
@@ -1561,9 +1570,10 @@ def attach(d, files, alias=None):
     return f"[attached file {name} ({mime})]"
 
 
-def part_text(p, files, pending_reads=None):
+def part_text(p, files, pending_reads=None, wrapper_seen=None):
     if "text" in p and not p.get("thought"):
-        return p["text"]
+        t = p["text"]
+        return _dedup_turn_wrappers(t, wrapper_seen) if (wrapper_seen is not None and isinstance(t, str)) else t
     if "functionCall" in p:
         fc = p["functionCall"]
         if pending_reads is not None and fc.get("name") == "read_file":
@@ -1608,9 +1618,8 @@ def build_prompt(body):
     out.append("TRANSCRIPT")
     for c in body.get("contents", []):
         role = speaker(c)
-        txt = "\n".join(part_text(p, files, pending_reads) for p in c.get("parts", []))
-        if role == "USER":
-            txt = _dedup_turn_wrappers(txt, wrapper_seen)
+        w_seen = wrapper_seen if role == "USER" else None
+        txt = "\n".join(part_text(p, files, pending_reads, w_seen) for p in c.get("parts", []))
         out.append(f"[{role}] {txt}")
     out.append("[ASSISTANT] ")
     prompt = "\n\n".join(out)
@@ -1645,7 +1654,9 @@ def save_blocked(prompt, model, keep=20):
         d = HERE / "blocked"
         d.mkdir(exist_ok=True)
         f = d / f"{time.strftime('%Y%m%d-%H%M%S')}-{_BLOCKED_SEQ:06d}-{threading.get_ident()}-{web_model(model or '')}.txt"
-        f.write_text(prompt, encoding="utf-8")
+        snap = (prompt if len(prompt) <= 524_288 else
+                f"{prompt[:262_144]}\n\n[... {len(prompt) - 524_288:,} middle chars omitted ...]\n\n{prompt[-262_144:]}")
+        f.write_text(snap, encoding="utf-8")
         with INFLIGHT_LOCK:
             STATE["gave_up_file"] = str(f)
         for old in sorted(d.glob("*.txt"))[:-keep]:
@@ -2079,11 +2090,10 @@ def build_delta(body, n):
     files, out = [], [FOLLOWUP_HEADER]
     for c in contents[n + 1:]:
         role = speaker(c)
-        txt = "\n".join(part_text(p, files, pending_reads) for p in c.get("parts", []))
+        w_seen = wrapper_seen if role == "USER" else None
+        txt = "\n".join(part_text(p, files, pending_reads, w_seen) for p in c.get("parts", []))
         if role == "ASSISTANT" and txt.strip() in ("", END_TURN):
             continue
-        if role == "USER":
-            txt = _dedup_turn_wrappers(txt, wrapper_seen)
         out.append(f"[{role}] {txt}")
     out.append("[ASSISTANT] ")
     delta = "\n\n".join(out)
@@ -2180,16 +2190,22 @@ def reuse(body, model, keys=None, summary=None):
                 raise
         if all_known_ids and not use_known and BLOCKED not in text and MISSING_FILE_CUE.search(text):
             log(f"{model}: reply asked for an earlier attachment; retrying once in the same chat with {len(all_known_ids)} file(s)")
-            o2 = {}
+            o2 = {"prior_meta": prior_meta}
+            t_req = getattr(TIMING, "request", None)
+            snap_th = (t_req.get("thought_chars", 0), t_req.get("billed_model")) if t_req is not None else None
             retry_note = "(Note from the connector: the earlier attachment(s) are now re-attached to this message. Answer the previous turn directly.)"
             try:
                 text2 = strip_web_artifacts("".join(assist(retry_note, model, session=e["session"], keep=keep_session, out=o2,
                                                            known_ids=all_known_ids)))
                 if text2.strip() and BLOCKED not in text2:
                     text, o = text2, o2
+                elif t_req is not None and snap_th is not None:
+                    t_req["thought_chars"], t_req["billed_model"] = snap_th
             except (ClientGone, RequestDeadline):
                 raise
             except Exception as ex:
+                if t_req is not None and snap_th is not None:
+                    t_req["thought_chars"], t_req["billed_model"] = snap_th
                 log(f"{model}: missing-file retry in reused chat failed ({ex}); keeping first reply")
     except Exception as ex:  # network, auth, expired chat: the fresh path has its own retries
         if keep_session and not preserved:
@@ -3306,11 +3322,20 @@ def redo_note(text, body):
         return None  # a question means it's waiting for the user
     if awaited_async_in_last_batch(body):
         return None  # yielded for reactive wakeup after launching async work in the last batch
-    if not parsed and not strip_echo(strip_routing(strip_web_artifacts(prose))).strip():
-        return EMPTY_NOTE
+    turn = this_turn(body)
+    if not parsed:
+        vis = strip_echo(strip_routing(strip_web_artifacts(prose), allow_empty=True), allow_empty=True)
+        req_txt = turn["request"]
+        is_greet_or_who = (
+            re.search(r"\b(?:who|what) are you\b|\byour name\b", req_txt, re.I)
+            or re.match(r"^\s*(?:hi|hello|hey|yo|sup|good\s+(?:morning|afternoon|evening))[\s!,.?]*$", req_txt, re.I)
+        )
+        if not is_greet_or_who:
+            vis = GREETING.sub(r"\1", vis, count=1)
+        if not vis.strip():
+            return EMPTY_NOTE
     if has_unexecuted_intent(prose):
         return INTENT_NOTE  # announced its next step but didn't take it
-    turn = this_turn(body)
     if READ_ALL.search(turn["request"]):
         listed = [r for c, r in turn["calls"] if c["name"] == "run_command" and LISTING.search(str(c["args"]))]
         reads = {str(c["args"].get("Path", c["args"])) for c, _ in turn["calls"] if c["name"] == "read_file"}
@@ -4224,6 +4249,7 @@ class H(BaseHTTPRequestHandler):
                     kept.setdefault("synced_n", len(original.get("contents", [])))
             note = None if (short_circuit or trimmed != text or text == END_TURN or summary) else redo_note(text, body)
             if note is not None:  # copied its last answer, claimed actions without a tool call, or the web app failed
+                snap_redo = (timing.get("thought_chars", 0), timing.get("billed_model"))
                 why = {REPEAT_NOTE: "repeated the previous one", CLAIM_NOTE: "claimed actions without a tool call",
                        INTENT_NOTE: "announced a step without a tool call",
                        BADCALL_NOTE: "had a truncated or invalid tool call",
@@ -4234,6 +4260,7 @@ class H(BaseHTTPRequestHandler):
                 try:
                     again = ask_in_chat(note, model, kept, body) if note.startswith(IN_CHAT_NOTES) else None
                 except RequestDeadline:  # nothing was sent: the first reply and its chat stand
+                    timing["thought_chars"], timing["billed_model"] = snap_redo
                     log(f"{model}: reply {why}; out of time to ask again, kept it")
                     note = again = None
                 if note is None or again is not None:
@@ -4255,10 +4282,11 @@ class H(BaseHTTPRequestHandler):
                             set_fresh_reason("redo_fresh", overwrite=True)
                         sent = None  # the answer came from the fresh chat: don't log it as a reused one
                     except (Blocked, RequestDeadline):
-                        pass  # keep the first reply rather than fail the step
+                        timing["thought_chars"], timing["billed_model"] = snap_redo  # keep first reply + its billing
                     except RuntimeError as e:  # still over the size limit after 4 cuts: same
                         if TOO_BIG not in str(e):
                             raise
+                        timing["thought_chars"], timing["billed_model"] = snap_redo
                     stream_end = time.perf_counter()
             if summary and text not in NOTES and bad_summary(text):  # one more try in a fresh chat (an error keeps the chat); a note already tried everything
                 log(f"{model}: no usable compaction summary; writing it again in a fresh chat")
