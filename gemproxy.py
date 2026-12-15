@@ -183,8 +183,54 @@ def set_fresh_reason(reason, overwrite=False):
         t["fresh_reason"] = reason
 
 
+LOG_LOCK = threading.Lock()
+LOG_MAX_BYTES = 10 * 1024 * 1024
+
+
+def _rotate_log(log_path=None):
+    p = Path(log_path) if log_path is not None else (HERE / "proxy.log")
+    try:
+        if not p.exists() or p.stat().st_size <= LOG_MAX_BYTES:
+            return
+        reopen = False
+        try:
+            err_name = getattr(sys.stderr, "name", None)
+            reopen = bool(err_name and Path(err_name).resolve() == p.resolve())
+        except OSError:
+            reopen = False
+        if reopen:
+            try:
+                sys.stderr.flush()
+                if sys.stdout is sys.stderr:
+                    sys.stdout = None
+                sys.stderr.close()
+            except OSError:
+                pass
+        try:
+            b2 = p.with_name(p.name + ".2")
+            b1 = p.with_name(p.name + ".1")
+            if b1.exists():
+                os.replace(b1, b2)
+            os.replace(p, b1)
+        finally:
+            if reopen:
+                try:
+                    f = open(p, "a", buffering=1, encoding="utf-8")
+                    sys.stderr = f
+                    if sys.stdout is None:
+                        sys.stdout = f
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
 def log(msg):
-    sys.stderr.write(f"[gemproxy {time.strftime('%H:%M:%S')}] {msg}\n")
+    line = f"[gemproxy {time.strftime('%H:%M:%S')}] {msg}\n"
+    with LOG_LOCK:
+        _rotate_log()
+        if sys.stderr is not None:
+            sys.stderr.write(line)
 
 
 # ---------------------------------------------------------------- browser auth
@@ -509,12 +555,21 @@ class HTTPPool:
                 except queue.Empty:
                     break
                 if conn.sock is not None and now - ts <= POOL_IDLE:
-                    conn.timeout = timeout
+                    dead = False
                     try:
-                        conn.sock.settimeout(timeout)
-                        return conn, True
-                    except OSError:
+                        readable, _, _ = select.select([conn.sock], [], [], 0)
+                        dead = bool(readable)
+                    except (OSError, ValueError):
+                        dead = True
+                    except Exception:
                         pass
+                    if not dead:
+                        conn.timeout = timeout
+                        try:
+                            conn.sock.settimeout(timeout)
+                            return conn, True
+                        except OSError:
+                            pass
                 self._close_quiet(conn)
         if scheme == "https":
             return http.client.HTTPSConnection(host, port, timeout=timeout, context=self._ssl), False
@@ -906,8 +961,9 @@ def delete_session(name):
 class SessionPool:
     """Pre-warms temporary web sessions in the background so fresh steps skip widgetCreateSession RTT."""
 
-    def __init__(self, target=3, ttl=600.0):
+    def __init__(self, target=3, ttl=600.0, adaptive=None):
         self.target, self.ttl = target, ttl
+        self.adaptive = (target == 3) if adaptive is None else bool(adaptive)
         self._q = collections.deque()
         self._lock = threading.Lock()
         self._wake = threading.Event()
@@ -940,6 +996,11 @@ class SessionPool:
         for name in expired:
             discard(name)
 
+    def _effective_target(self):
+        if not self.adaptive:
+            return self.target
+        return min(12, max(self.target, (STATE.get("busy", 0) + 1) // 3))
+
     def _filler(self):
         while not self._stop.is_set():
             if not self._ready():
@@ -951,7 +1012,7 @@ class SessionPool:
             filled = False
             while not self._stop.is_set() and self._ready():
                 with self._lock:
-                    if self._stop.is_set() or len(self._q) + self._inflight >= self.target:
+                    if self._stop.is_set() or len(self._q) + self._inflight >= self._effective_target():
                         break
                     self._inflight += 1
                 try:
@@ -1237,6 +1298,7 @@ def save_blocked(prompt, model, keep=20):
 MAX_SESSIONS = 256  # live: up to 93 requests in flight; at 30, swarms evicted chats still in use (105 misses)
 SESSIONS = {}  # prefix hash -> {"session", "n": turns covered, "used": time, "files": ids attached last step}
 SESS_LOCK = threading.Lock()
+SESSIONS_FILE = None  # set to HERE / "sessions_state.json" in serve() so offline tests never cross-contaminate
 
 
 def prefix_keys(body, model, lengths):
@@ -1410,6 +1472,82 @@ def idle_seconds():
     return float(load_config()["reuse_idle_minutes"]) * 60  # read per call so the tray setting applies immediately
 
 
+def save_sessions_state(path=None):
+    p = Path(path) if path is not None else SESSIONS_FILE
+    if p is None:
+        return
+    idle = idle_seconds()
+    now = time.time()
+    with SESS_LOCK:
+        items = [(k, dict(e)) for k, e in SESSIONS.items() if now - e.get("used", 0) <= idle]
+    with CREATED_LOCK:
+        created = sorted(CREATED)
+    entries = []
+    for (n, pd, rd), e in items:
+        entries.append({
+            "n": int(n),
+            "prefix": pd.hex(),
+            "reply": rd.hex(),
+            "session": e["session"],
+            "used": float(e["used"]),
+            "files": list(e.get("files", ())),
+        })
+    payload = {"version": 1, "saved_at": now, "sessions": entries, "created": created}
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        os.replace(tmp, p)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def load_sessions_state(path=None):
+    p = Path(path) if path is not None else SESSIONS_FILE
+    if p is None or not p.exists():
+        return 0
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return 0
+    except (OSError, ValueError):
+        return 0
+    idle = idle_seconds()
+    now = time.time()
+    restored = []
+    for entry in data.get("sessions", ()):
+        try:
+            used = float(entry["used"])
+            if now - used > idle:
+                continue
+            key = (int(entry["n"]), bytes.fromhex(entry["prefix"]), bytes.fromhex(entry["reply"]))
+            val = {
+                "session": str(entry["session"]),
+                "n": int(entry["n"]),
+                "used": used,
+                "files": list(entry.get("files") or ()),
+            }
+            restored.append((key, val))
+        except (KeyError, TypeError, ValueError):
+            continue
+    created_ids = [str(s) for s in data.get("created", ()) if isinstance(s, str)]
+    if created_ids or restored:
+        with CREATED_LOCK:
+            CREATED.update(created_ids)
+            for _, val in restored:
+                CREATED.add(val["session"])
+    if restored:
+        with SESS_LOCK:
+            for key, val in restored:
+                SESSIONS.pop(key, None)
+                SESSIONS[key] = val
+            while len(SESSIONS) > MAX_SESSIONS:
+                SESSIONS.pop(next(iter(SESSIONS)))
+    return len(restored)
+
+
 def reap_sessions():
     while True:
         time.sleep(30)
@@ -1417,6 +1555,7 @@ def reap_sessions():
         with SESS_LOCK:
             for k in [k for k, e in SESSIONS.items() if time.time() - e["used"] > idle]:
                 discard(SESSIONS.pop(k)["session"])
+        save_sessions_state()
 
 
 FOLLOWUP_HEADER = (
@@ -3044,6 +3183,7 @@ class H(BaseHTTPRequestHandler):
             self.send_json(200, {"ok": True})
             def _stop():
                 time.sleep(0.15)
+                save_sessions_state()
                 if SESSION_POOL is not None:
                     SESSION_POOL.shutdown(timeout=1.5)
                 HTTP_POOL.clear()
@@ -3585,7 +3725,7 @@ def setup_t3():
 
 
 def main():
-    global AUTH, SESSION_POOL
+    global AUTH, SESSION_POOL, SESSIONS_FILE
     cmd = sys.argv[1] if len(sys.argv) > 1 else "serve"
     if cmd == "shim":
         return shim(sys.argv[2:])
@@ -3600,6 +3740,10 @@ def main():
     if cmd == "logout":
         shutil.rmtree(PROFILE, ignore_errors=True)
         save_config(app_url=None)
+        try:
+            (HERE / "sessions_state.json").unlink(missing_ok=True)
+        except OSError:
+            pass
         return print("Signed out: saved browser session deleted.")
     if cmd == "set":  # python gemproxy.py set show_browser true   (value is JSON)
         try:
@@ -3619,6 +3763,10 @@ def main():
         server = ThreadingHTTPServer(("127.0.0.1", PORT), H)
     except OSError:
         return log(f"port {PORT} is already in use (connector already running?); exiting")
+    SESSIONS_FILE = HERE / "sessions_state.json"
+    restored = load_sessions_state()
+    if restored:
+        log(f"restored {restored} warm session(s)")
     AUTH = Auth(headless=not CFG["show_browser"])
     SESSION_POOL = SessionPool()
     SESSION_POOL.start()
@@ -3627,6 +3775,7 @@ def main():
     try:
         server.serve_forever()
     finally:
+        save_sessions_state()
         SESSION_POOL.shutdown()
 
 

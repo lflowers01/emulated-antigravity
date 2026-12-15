@@ -874,4 +874,103 @@ try:
     assert _os_r["candidates"][0]["content"]["parts"][0]["text"] == "Still works despite unwritable HERE."
 finally:
     g.HERE = _orig_here
+
+# 48. sessions_state.json persistence: no-op when SESSIONS_FILE is None; round-trips non-expired SESSIONS + CREATED
+assert g.SESSIONS_FILE is None and g.load_sessions_state() == 0
+g.save_sessions_state()
+assert not (g.HERE / "sessions_state.json").exists()
+g.SESSIONS.clear()
+with g.CREATED_LOCK:
+    g.CREATED.clear()
+p_u1 = user("persist warm session")
+replies[:] = ["Persisted step 1."]
+p_m1 = post({"contents": [p_u1]})["candidates"][0]["content"]
+p_sess = sent[-1][0]
+with g.CREATED_LOCK:
+    g.CREATED.add(p_sess)
+    g.CREATED.add("projects/p/locations/us/sessions/extra-created")
+# Add an expired entry alongside the live one
+exp_key = (2, b"\x01" * 32, b"\x02" * 32)
+g.SESSIONS[exp_key] = {"session": "expired-sess", "n": 2, "used": g.time.time() - 99999, "files": []}
+g.SESSIONS_FILE = g.HERE / "sessions_state.json"
+g.save_sessions_state()
+assert g.SESSIONS_FILE.exists()
+g.SESSIONS.clear()
+with g.CREATED_LOCK:
+    g.CREATED.clear()
+restored_n = g.load_sessions_state()
+assert restored_n == 1, restored_n
+assert exp_key not in g.SESSIONS
+with g.CREATED_LOCK:
+    assert p_sess in g.CREATED and "projects/p/locations/us/sessions/extra-created" in g.CREATED
+p_r1 = {"role": "user", "parts": [{"text": "continue after restart"}]}
+replies[:] = ["Persisted step 2."]
+n_before = len(sent)
+post({"contents": [p_u1, p_m1, p_r1]})
+assert len(sent) == n_before + 1 and sent[-1][0] == p_sess and "persist warm session" not in sent[-1][1], sent[-1]
+g.SESSIONS_FILE = None
+# 49. Adaptive SessionPool target (3..12) scales with STATE['busy'] and respects adaptive=False / non-3 targets
+old_busy = g.STATE["busy"]
+try:
+    pool_a = g.SessionPool(target=3)
+    pool_f = g.SessionPool(target=3, adaptive=False)
+    pool_2 = g.SessionPool(target=2)
+    g.STATE["busy"] = 0
+    assert pool_a._effective_target() == 3 and pool_f._effective_target() == 3 and pool_2._effective_target() == 2
+    g.STATE["busy"] = 12
+    assert pool_a._effective_target() == 4
+    g.STATE["busy"] = 24
+    assert pool_a._effective_target() == 8
+    g.STATE["busy"] = 45
+    assert pool_a._effective_target() == 12 and pool_f._effective_target() == 3 and pool_2._effective_target() == 2
+finally:
+    g.STATE["busy"] = old_busy
+# 50. HTTPPool._acquire evicts half-closed/readable keep-alive sockets via select, while tolerating mock sockets without fileno()
+import socket as _sock
+hpool = g.HTTPPool()
+s_cli, s_srv = _sock.socketpair()
+try:
+    class _DummyConn:
+        def __init__(self, s): self.sock = s; self.timeout = None; self.closed = False
+        def close(self): self.closed = True; self.sock.close() if hasattr(self.sock, "close") else None
+    dead_conn = _DummyConn(s_cli)
+    hpool._put(("http", "127.0.0.1", 1), dead_conn)
+    s_srv.close()  # peer sends FIN -> s_cli becomes readable
+    got_conn, reused_flag = hpool._acquire("http", "127.0.0.1", 1, 5)
+    assert dead_conn.closed and not reused_flag and got_conn is not dead_conn
+finally:
+    try: s_cli.close()
+    except OSError: pass
+    try: s_srv.close()
+    except OSError: pass
+class _MockSock:
+    def settimeout(self, t): pass
+class _MockConn:
+    def __init__(self): self.sock = _MockSock(); self.timeout = None
+    def close(self): pass
+mock_c = _MockConn()
+hpool._put(("http", "127.0.0.1", 2), mock_c)
+got_mock, reused_mock = hpool._acquire("http", "127.0.0.1", 2, 5)
+assert got_mock is mock_c and reused_mock is True
+# 51. proxy.log size rotation (10 MB x 3) under LOG_LOCK, including when sys.stderr holds the open log file
+log_p = g.HERE / "proxy.log"
+orig_stderr, orig_stdout = sys.stderr, sys.stdout
+try:
+    log_p.write_bytes(b"x" * (g.LOG_MAX_BYTES + 10))
+    f_err = open(log_p, "a", buffering=1, encoding="utf-8")
+    sys.stderr = sys.stdout = f_err
+    g.log("after first rotation")
+    assert (g.HERE / "proxy.log.1").exists() and log_p.exists()
+    assert "after first rotation" in log_p.read_text(encoding="utf-8")
+    assert log_p.stat().st_size < 1024
+    sys.stderr.close()
+    log_p.write_bytes(b"y" * (g.LOG_MAX_BYTES + 10))
+    f_err2 = open(log_p, "a", buffering=1, encoding="utf-8")
+    sys.stderr = sys.stdout = f_err2
+    g.log("after second rotation")
+    assert (g.HERE / "proxy.log.2").exists() and (g.HERE / "proxy.log.1").exists()
+    assert "after second rotation" in log_p.read_text(encoding="utf-8")
+    sys.stderr.close()
+finally:
+    sys.stderr, sys.stdout = orig_stderr, orig_stdout
 print("reuse OK")
