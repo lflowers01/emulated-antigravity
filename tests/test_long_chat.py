@@ -108,6 +108,70 @@ def check_sessions():
     assert g.learned_limit(follow(model("a")), name) == 340000
     assert g.learned_limit({"contents": [user("different")]}, name) > 340000
     assert g.learned_limit(b, "gemini-4-argon") > 340000
+    assert g.MAX_SESSIONS == 512
+    assert len(g.COMPACT_SESSIONS) <= g.MAX_SESSIONS
+
+
+def check_timeouts():
+    # V1-AUDIT-3: REUSE_TTFT_S first-frame timeout + STALL restoration + MAX_ATTEMPT_S runaway-thought cap
+    seen_timeouts = []
+    restored_timeouts = []
+
+    class FakeResp:
+        def __init__(self, payload):
+            self._bio = io.BytesIO(payload)
+        def read1(self, n=8192):
+            return self._bio.read(n)
+        def settimeout(self, t):
+            restored_timeouts.append(t)
+        def close(self):
+            pass
+
+    payload = json.dumps([{"streamAssistResponse": {"answer": {"replies": [
+        {"groundedContent": {"content": {"text": "ok"}}}]}}}]).encode()
+
+    def fake_call_ttft(method, body, stream=False):
+        seen_timeouts.append(getattr(g.TIMING, "stream_timeout", None))
+        return FakeResp(payload)
+
+    old_call = g.call
+    try:
+        g.call = fake_call_ttft
+        out = "".join(g.assist("delta", "gemini-4-carbon", session="s-ttft", keep=True))
+        assert out == "ok" and seen_timeouts == [g.REUSE_TTFT_S], seen_timeouts
+        assert restored_timeouts == [g.STALL], restored_timeouts
+        seen_timeouts.clear()
+        restored_timeouts.clear()
+        g.call = lambda m, b, stream=False: ({"session": {"name": "s-fresh"}} if m == "widgetCreateSession" else fake_call_ttft(m, b, stream=stream))
+        out2 = "".join(g.assist("full", "gemini-4-carbon", keep=True))
+        assert out2 == "ok" and seen_timeouts == [None] and not restored_timeouts
+    finally:
+        g.call = old_call
+        g.CREATED.discard("s-ttft")
+        g.CREATED.discard("s-fresh")
+
+    # MAX_ATTEMPT_S: runaway thought-only stream aborts with TimeoutError so reuse() falls back to fresh()
+    thought_frames = json.dumps([
+        {"streamAssistResponse": {"answer": {"replies": [
+            {"groundedContent": {"content": {"text": f"thinking {i}", "thought": True}}}]}}}
+        for i in range(4)
+    ]).encode()
+    old_max = g.MAX_ATTEMPT_S
+    try:
+        g.MAX_ATTEMPT_S = -1
+        g.call = lambda m, b, stream=False: FakeResp(thought_frames)
+        g.TIMING.request = {"attempts": 0, "input_chars": 0, "t0": 0.0}
+        try:
+            list(g.assist("delta", "gemini-4-carbon", session="s-think", keep=True))
+            raise AssertionError("expected TimeoutError on runaway thought stream")
+        except TimeoutError as exc:
+            assert "without visible output" in str(exc), exc
+    finally:
+        g.MAX_ATTEMPT_S = old_max
+        g.call = old_call
+        g.TIMING.request = None
+        g.CREATED.discard("s-think")
+
 
 
 def check_turns():
@@ -237,6 +301,7 @@ if __name__ == "__main__":
         g.discard = lambda _: None
         check_stream()
         check_sessions()
+        check_timeouts()
         check_turns()
         check_http(tmp)
         check_browser()

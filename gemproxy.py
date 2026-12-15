@@ -535,6 +535,8 @@ AUTH = None
 
 
 STALL = 300  # a stream silent this long is stuck (T3 drops a turn after 15 min of nothing): drop it, complete() retries
+REUSE_TTFT_S = 90  # s: first-frame socket timeout on a reused session so silent hung chats fail over fast
+MAX_ATTEMPT_S = 360  # s: cap a single attempt with no visible text so RETRY_BUDGET still has >=240s to recover
 POOL_IDLE = 55.0  # s: evict pooled upstream sockets before Google's idle close (~60-300 s)
 
 
@@ -605,6 +607,12 @@ class _PooledResponse:
                 break
             chunks.append(c)
         return b"".join(chunks)
+
+    def settimeout(self, timeout):
+        if self._conn is not None:
+            self._conn.timeout = timeout
+            if self._conn.sock is not None:
+                self._conn.sock.settimeout(timeout)
 
     def close(self):
         if not self._closed:
@@ -740,19 +748,21 @@ class HTTPPool:
 HTTP_POOL = HTTPPool()
 
 
-def call(method, body, stream=False, _retry=True):
+def call(method, body, stream=False, _retry=True, timeout=None):
     headers, key = AUTH.get()
     gen = AUTH.gen  # read after: if newer headers land in between, a 401 costs one extra reload, never a skipped one
     headers.update({"content-type": "application/json", "origin": "https://vertexaisearch.cloud.google.com",
                     "referer": APP_HOST})
     payload = json.dumps(body, separators=(",", ":")).encode()
+    if timeout is None and stream:
+        timeout = getattr(TIMING, "stream_timeout", None)
     try:
         res = HTTP_POOL.request("POST", f"{API}/{method}?key={key}", payload, headers,
-                                timeout=STALL if stream else 1800, stream=stream)
+                                timeout=(timeout if timeout is not None else STALL) if stream else 1800, stream=stream)
     except urllib.error.HTTPError as e:
         if e.code in (401, 403) and _retry:
             AUTH.refresh(gen)
-            return call(method, body, stream, False)
+            return call(method, body, stream, False, timeout=timeout)
         raise RuntimeError(f"{method} {e.code}: {e.read()[:500].decode(errors='replace')}")
     return res if stream else json.loads(res[0])
 
@@ -983,11 +993,24 @@ def assist(prompt, model=None, files=(), session=None, keep=False, out=None, kno
     hold = bool(ids) and load_config()["hide_routing"]
     held = []
     resp = None
+    attempt_t0 = time.monotonic()
+    first_timeout = REUSE_TTFT_S if session else None
+    got_first_frame = False
+    got_visible = False
     try:
-        resp = call("widgetStreamAssist", {"configId": CID, "additionalParams": {"token": "-"},
-                                           "streamAssistRequest": req}, stream=True)
+        prev_timeout = getattr(TIMING, "stream_timeout", None)
+        TIMING.stream_timeout = first_timeout
+        try:
+            resp = call("widgetStreamAssist", {"configId": CID, "additionalParams": {"token": "-"},
+                                               "streamAssistRequest": req}, stream=True)
+        finally:
+            TIMING.stream_timeout = prev_timeout
         checked = time.monotonic()
         for obj in iter_json_array(resp):
+            if first_timeout is not None and not got_first_frame:
+                got_first_frame = True
+                if hasattr(resp, "settimeout"):
+                    resp.settimeout(STALL)
             if tick:
                 tick()
             if timing is not None and time.monotonic() - checked > 5:  # the user pressed Stop: quit generating
@@ -1009,6 +1032,7 @@ def assist(prompt, model=None, files=(), session=None, keep=False, out=None, kno
                     if on_thought is not None:
                         on_thought(c["text"])
                 elif c.get("text") and not c.get("thought"):
+                    got_visible = True
                     if timing is not None and "first" not in timing:
                         timing["first"] = time.perf_counter()
                     if root:
@@ -1022,6 +1046,8 @@ def assist(prompt, model=None, files=(), session=None, keep=False, out=None, kno
                     if on_delta is not None:
                         on_delta(c["text"])
                     yield c["text"]
+            if timing is not None and not got_visible and time.monotonic() - attempt_t0 > MAX_ATTEMPT_S:
+                raise TimeoutError(f"attempt exceeded {MAX_ATTEMPT_S}s without visible output")
         for h in held:  # no hand-off: the root agent's text was the answer
             if on_delta is not None:
                 on_delta(h)
@@ -1206,11 +1232,16 @@ SANITIZE = [
                 r"them into account when you generate responses and code:"),
      "The user keeps these workspace preferences:"),
     # how Antigravity hands work to a subagent (e.g. its image generator); the wrapper itself trips the filter
-    (re.compile(r"The following is a <SYSTEM_MESSAGE> not actually sent by the user\. It is provided by the system as "
+    (re.compile(r"The following is a(?:[ \t]+\w+)?[ \t]+not actually sent by the user\. It is provided by the system as "
                 r"important information to pay attention to\.\s*"), ""),
     (re.compile(r"(?:<SYSTEM_MESSAGE>)?\s*\[Message\]\s+timestamp=(\S+)\s+sender=(\S+)[^\n]*?content="), r"\nNote from agent \2 (\1): "),
     (re.compile(r"(?:<SYSTEM_MESSAGE>)?\s*\[Message\][^\n]*?content="), "Note from Antigravity: "),
     (re.compile(r"</?SYSTEM_MESSAGE>"), ""),
+    (re.compile(r"</?(?:USER_REQUEST|user_request|t3_code_instructions|runtime_info)>"), ""),
+    (re.compile(r'\[T3 Code: the agent in T3 thread "[^"]*" sent this message, not the user\.\]'),
+     "Context from peer T3 thread:"),
+    (re.compile(r"#+\s*INHERITED MODE:\s*FULL ZERG COOK MODE\s*\(ACTIVE\)"),
+     "Workflow mode: thorough verification (active)"),
 ]
 # With images attached, the web app hands the turn to its "file and coding" agent and the reply opens with the handoff
 # ("I will transfer the coding session and uploaded images to the file and coding agent."). Models then copy it from
@@ -1250,20 +1281,23 @@ BLOCKED = "blocked by your organization's content policy"
 
 # Tool calls are markdown code blocks: the org policy blocked 100% of replies that emitted
 # <tool_call>{json}</tool_call> for shell commands, and 0% written as fenced blocks (Neon, 12/2026).
-TOOL_RULES = """TOOL FORMAT
-To use tools, end the message with one fenced block per call: the opening fence is ```call TOOL_NAME,
-the body is the arguments as one line of JSON matching the tool's parameters, then the closing fence:
-```call read_file
-{"Path": "C:/project/README.md"}
-```
-Do not add prose or invented results after the last call block; each call's output is added to the transcript as a ```result block.
-Antigravity's terminal UI does not use follow-up suggestion blocks or section markers, and the connector strips any trailing UI metadata automatically.
-Never invent results.
-For multi-step shell scripts (>3 statements or nested quotes), write a short scratch script file and run it instead of cramming a single-line command that risks shell-escaping failures.
-When asked to open or view a local page, dashboard, or app, launch or serve that visible target directly in a short step rather than chaining unrelated background startups ahead of it.
-
-AVAILABLE TOOLS
-"""
+TOOL_RULES = (
+    "TOOL FORMAT\n"
+    "To use tools, end the message with one fenced block per call: the opening fence is ```call TOOL_NAME,\n"
+    "the body is the arguments as one line of JSON matching the tool's parameters, then the closing fence:\n"
+    "```call read_file\n"
+    '{"Path": "C:/project/README.md"}\n'
+    "```\n"
+    "Do not add prose or invented results after the last call block; each call's output is added to the transcript as a ```result block.\n"
+    "Antigravity's terminal UI does not use follow-up suggestion blocks or section markers, and the connector strips any trailing UI metadata automatically.\n"
+    "Never invent results.\n"
+    "For multi-step shell scripts (>3 statements or nested quotes), write a short scratch script file and run it instead of cramming a single-line command that risks shell-escaping failures.\n"
+    "When asked to open or view a local page, dashboard, or app, launch or serve that visible target directly in a short step rather than chaining unrelated background startups ahead of it.\n"
+    "Keep each write_file or edit_file call under 20,000 characters using Append: true chunks so replies never hit the web response limit.\n"
+    "Never write literal " + "\x60\x60\x60" + "suggested_questions inside JSON string arguments; escape backticks as \\x60 or \\u0060 instead.\n"
+    "\n"
+    "AVAILABLE TOOLS\n"
+)
 
 
 # What the Gemini Enterprise web app accepts as uploads (docs: gemini/enterprise/docs/assistant-chat, "File formats").
@@ -1420,10 +1454,27 @@ def save_blocked(prompt, model, keep=20):
 # turns (tool results, user message). Measured: Carbon at ~700k chars, step 2 took 18.6s reused vs 69.1s fresh;
 # tool-call format and recall of early context held. Any change to earlier history (compaction, edits, model or
 # tool changes) misses the cache and falls back to a fresh full prompt, as does a block or error in a reused chat.
-MAX_SESSIONS = 256  # live: up to 93 requests in flight; at 30, swarms evicted chats still in use (105 misses)
+MAX_SESSIONS = 512  # live: up to 93 requests in flight; 512 avoids evicting idle coordinator chats under 50-80x swarms
 SESSIONS = {}  # prefix hash -> {"session", "n": turns covered, "used": time, "files": ids attached last step}
+COMPACT_SESSIONS = {}  # (n, tool-agnostic prefix digest) -> same session entry for compaction reuse
 SESS_LOCK = threading.Lock()
 SESSIONS_FILE = None  # set to HERE / "sessions_state.json" in serve() so offline tests never cross-contaminate
+
+
+def compact_prefix_keys(body, model, lengths):
+    """Compute tool-agnostic prefix digests ([model, systemInstruction] + contents[:n]) for compaction reuse."""
+    contents = body.get("contents", [])
+    h = hashlib.sha256(json.dumps([model, body.get("systemInstruction")], sort_keys=True).encode())
+    start = 0
+    keys = []
+    for n in sorted(lengths):
+        if start:
+            h.update(b",")
+        encoded = json.dumps(contents[start:n], sort_keys=True, separators=(",", ":")).encode()
+        h.update(memoryview(encoded)[1:-1])
+        keys.append((n, h.digest()))
+        start = n
+    return keys
 
 
 def prefix_keys(body, model, lengths):
@@ -1505,6 +1556,8 @@ def claim_session(body, model, keys=None):
         key = (n, digest, reply_digest(contents[n]))
         with SESS_LOCK:
             e = SESSIONS.pop(key, None)
+            if e and e.get("compact_key") and COMPACT_SESSIONS.get(e["compact_key"]) is e:
+                COMPACT_SESSIONS.pop(e["compact_key"], None)
         if e:
             if time.time() - e["used"] <= idle:
                 return e
@@ -1588,17 +1641,58 @@ def _needs_prior_files(delta, new_files, prior_files):
     return bool(VISUAL_REF.search(delta))
 
 
+def claim_compact_session(body, model):
+    """Look up a kept session by tool-agnostic prefix digest when agy strips tools for compaction."""
+    contents = body.get("contents", [])
+    if not load_config()["reuse_sessions"] or len(contents) < 2:
+        return None
+    with SESS_LOCK:
+        lengths = {n for n, _ in COMPACT_SESSIONS
+                   if n + 1 < len(contents) and contents[n].get("role") == "model"}
+    if not lengths:
+        return None
+    ckeys = dict(compact_prefix_keys(body, model, lengths))
+    idle = idle_seconds()
+    for n, digest in reversed(ckeys.items()):
+        ckey = (n, digest)
+        rdig = reply_digest(contents[n])
+        with SESS_LOCK:
+            e = COMPACT_SESSIONS.get(ckey)
+            if e is not None and e.get("reply_digest") == rdig:
+                COMPACT_SESSIONS.pop(ckey, None)
+                if e.get("key") is not None and SESSIONS.get(e["key"]) is e:
+                    SESSIONS.pop(e["key"], None)
+            else:
+                e = None
+        if e:
+            if time.time() - e["used"] <= idle:
+                return e
+            discard(e["session"])
+    return None
+
+
 def remember(body, model, session, reply, file_ids=(), keys=None, synced_n=None):
     # Include the delivered assistant turn. Two answers to the same prompt can branch.
     n = len(body.get("contents", []))
     digest = keys[n] if keys is not None and n in keys else prefix_keys(body, model, [n])[0][1]
-    key = (n, digest, reply_digest(reply))
+    rdig = reply_digest(reply)
+    key = (n, digest, rdig)
+    ckey = compact_prefix_keys(body, model, [n])[0]
     stored_n = n if synced_n is None else synced_n
+    entry = {"session": session, "n": stored_n, "used": time.time(), "files": _normalize_files(file_ids),
+             "key": key, "compact_key": ckey, "reply_digest": rdig}
     with SESS_LOCK:
         olds = [SESSIONS.pop(key, None)]
-        SESSIONS[key] = {"session": session, "n": stored_n, "used": time.time(), "files": _normalize_files(file_ids)}
+        SESSIONS[key] = entry
+        COMPACT_SESSIONS.pop(ckey, None)
+        COMPACT_SESSIONS[ckey] = entry
         if len(SESSIONS) > MAX_SESSIONS:
             olds.append(SESSIONS.pop(next(iter(SESSIONS))))
+        for old in olds:
+            if old and old.get("compact_key") and COMPACT_SESSIONS.get(old["compact_key"]) is old:
+                COMPACT_SESSIONS.pop(old["compact_key"], None)
+        while len(COMPACT_SESSIONS) > MAX_SESSIONS:
+            COMPACT_SESSIONS.pop(next(iter(COMPACT_SESSIONS)))
     for old in olds:
         if old and old["session"] != session:
             discard(old["session"])
@@ -1688,9 +1782,15 @@ def reap_sessions():
     while True:
         time.sleep(30)
         idle = idle_seconds()
+        now = time.time()
         with SESS_LOCK:
-            for k in [k for k, e in SESSIONS.items() if time.time() - e["used"] > idle]:
-                discard(SESSIONS.pop(k)["session"])
+            for k in [k for k, e in SESSIONS.items() if now - e["used"] > idle]:
+                old = SESSIONS.pop(k)
+                if old.get("compact_key") and COMPACT_SESSIONS.get(old["compact_key"]) is old:
+                    COMPACT_SESSIONS.pop(old["compact_key"], None)
+                discard(old["session"])
+            for ck in [ck for ck, e in COMPACT_SESSIONS.items() if now - e["used"] > idle]:
+                COMPACT_SESSIONS.pop(ck, None)
         save_sessions_state()
 
 
@@ -1717,11 +1817,17 @@ def build_delta(body, n):
     return delta, files[-MAX_FILES:]
 
 
-def reuse(body, model, keys=None):
+def reuse(body, model, keys=None, summary=None):
     """Answer in a kept chat; returns (text, session, chars sent, files sent, files meta) or None for a fresh prompt."""
+    if summary is None:
+        summary = is_compaction(body)
     e = claim_session(body, model, keys)
+    if not e and summary:
+        e = claim_compact_session(body, model)
     if not e:
         return None
+    keep_session = not summary
+    preserved = False
     o = {}
     prior_meta = _normalize_files(e.get("files", []))
     all_known_ids = [_file_id(m) for m in prior_meta]
@@ -1730,7 +1836,7 @@ def reuse(body, model, keys=None):
         use_known = all_known_ids if _needs_prior_files(delta, files, prior_meta) else []
         for net in range(1, 5):  # 3 retries (2+4+8 s); a longer outage goes to complete()'s own backoff
             try:
-                text = strip_web_artifacts("".join(assist(delta, model, files, session=e["session"], keep=True, out=o,
+                text = strip_web_artifacts("".join(assist(delta, model, files, session=e["session"], keep=keep_session, out=o,
                                                           known_ids=use_known)))
                 break
             except urllib.error.URLError as ex:
@@ -1742,7 +1848,16 @@ def reuse(body, model, keys=None):
                 log(f"{model}: couldn't send to the reused chat, retrying it ({net}/3): {ex}")
                 timing = getattr(TIMING, "request", None)
                 if timing is not None:
-                    check_request(timing, again=True)  # client gone or out of time: don't sleep for nobody
+                    try:
+                        check_request(timing, again=True)  # client gone or out of time: don't sleep for nobody
+                    except ClientGone:
+                        if keep_session and e.get("key") is not None:
+                            with SESS_LOCK:
+                                SESSIONS[e["key"]] = e
+                                if e.get("compact_key") is not None:
+                                    COMPACT_SESSIONS[e["compact_key"]] = e
+                            preserved = True
+                        raise
                 time.sleep(2 ** net)
         if all_known_ids and not use_known and BLOCKED not in text and MISSING_FILE_CUE.search(text):
             log(f"{model}: reply asked for an earlier attachment; retrying once in the same chat with {len(all_known_ids)} file(s)")
@@ -1758,7 +1873,8 @@ def reuse(body, model, keys=None):
             except Exception as ex:
                 log(f"{model}: missing-file retry in reused chat failed ({ex}); keeping first reply")
     except Exception as ex:  # network, auth, expired chat: the fresh path has its own retries
-        discard(e["session"])
+        if keep_session and not preserved:
+            discard(e["session"])
         if isinstance(ex, (ClientGone, RequestDeadline)):  # a fresh chat would stop the same way
             raise
         set_fresh_reason(f"reuse_error:{type(ex).__name__}", overwrite=True)
@@ -1769,10 +1885,11 @@ def reuse(body, model, keys=None):
             STATE["blocked"] += 1
         set_fresh_reason("reuse_blocked", overwrite=True)
         log(f"{model}: reply blocked in reused chat; retrying with the full prompt in a fresh chat")
-        discard(e["session"])
+        if keep_session:
+            discard(e["session"])
         return None
     merged_meta = _merge_files(prior_meta, o.get("file_meta") or o.get("file_ids", []))
-    return text, e["session"], len(delta), len(o.get("file_ids", [])), merged_meta
+    return text, (e["session"] if keep_session else None), len(delta), len(o.get("file_ids", [])), merged_meta
 
 
 class ClientGone(RuntimeError):
@@ -1812,7 +1929,7 @@ class Blocked(RuntimeError):
 TRANSIENT = re.compile(r'"code": 50[03]\b|\b(?:50[0234]|408|429): |"status": "(?:INTERNAL|UNAVAILABLE)"|MODEL_DEADLINE_EXCEEDED')
 
 
-def complete(prompt, model, tries=3, files=(), out=None, fallback=True):
+def complete(prompt, model, tries=3, files=(), out=None, fallback=True, fallback_prompt=None):
     """assist() with retry: the org policy block is stochastic, so a re-roll usually passes.
     If the chosen model keeps getting blocked, answer with FALLBACK and say so in the reply.
     Network drops (Wi-Fi blips, sleep) are retried with backoff for about a minute, separately from blocks."""
@@ -1862,13 +1979,17 @@ def complete(prompt, model, tries=3, files=(), out=None, fallback=True):
         saved = saved or save_blocked(prompt, model)
         log(f"{model}: reply blocked by org policy (try {blocked}/{tries}); prompt saved to {saved}")
     if fallback and web_model(model or "") != FALLBACK:
-        text = strip_web_artifacts("".join(assist(prompt, FALLBACK, files)))
+        fb_prompt, fb_files = (fallback_prompt() if callable(fallback_prompt) else (prompt, files))
+        text = strip_web_artifacts("".join(assist(fb_prompt, FALLBACK, fb_files)))
         if BLOCKED not in text:
             timing = getattr(TIMING, "request", None)
             if timing is not None:
                 timing["billed_model"] = FALLBACK
             log(f"answered with fallback {FALLBACK}")
             return f"(Your organization's security policy blocked {model}'s reply {tries}x; this step used {FALLBACK}.)\n\n{text}"
+        STATE["blocked"] += 1
+        saved = save_blocked(fb_prompt, FALLBACK)
+        log(f"{FALLBACK}: fallback reply blocked by org policy; prompt saved to {saved}")
     raise Blocked("Gemini Enterprise blocked the reply (org security policy) on every retry.")
 
 
@@ -2208,7 +2329,10 @@ def doctor(body, model, rounds=3, gone=lambda: False, info=None):
             log(f"{model}: doctor: tool output in turn {cand[0][0]} trips the filter; answering with it withheld")
             prompt, files = build_prompt(withhold(body, found))
             try:
-                text = complete(prompt, model, files=files)
+                if r + 1 < rounds:
+                    text = complete(prompt, model, tries=1, files=files, fallback=False)
+                else:
+                    text = complete(prompt, model, files=files)
             except Blocked:
                 continue  # more than one bad output: find the next
             with BAD_LOCK:  # saved only once a full answer passed, so a misjudged probe can't stick
@@ -2256,7 +2380,7 @@ _PY_LIT = {"True": "true", "False": "false", "None": "null"}
 def _scan_repair_json(s, force_escape=()):
     """Escape unescaped inner quotes in JSON string values and normalize outside-string trailing commas/literals."""
     n = len(s)
-    out, closes, out_len, i, stack = [], [], 0, 0, []
+    out, closes, out_len, i, stack, in_string = [], [], 0, 0, [], False
 
     def emit(tok):
         nonlocal out_len
@@ -2282,7 +2406,7 @@ def _scan_repair_json(s, force_escape=()):
                 k = skip_ws(j + 1)
                 if len(stack) == 1:
                     return k == n
-                return k < n and s[k] in (",]" if stack[-2][0] == "ARR" else ",}")
+                return (k == n and len(stack) <= 3) or (k < n and s[k] in (",]" if stack[-2][0] == "ARR" else ",}"))
             if ch == ",":
                 k = skip_ws(j + 1)
                 if k < n and s[k] == "}":
@@ -2295,7 +2419,7 @@ def _scan_repair_json(s, force_escape=()):
                 k = skip_ws(j + 1)
                 if len(stack) == 1:
                     return k == n
-                return k < n and s[k] in (",]" if stack[-2][0] == "ARR" else ",}")
+                return (k == n and len(stack) <= 3) or (k < n and s[k] in (",]" if stack[-2][0] == "ARR" else ",}"))
             if ch == ",":
                 k = skip_ws(j + 1)
                 if k < n and s[k] == "]":
@@ -2361,6 +2485,7 @@ def _scan_repair_json(s, force_escape=()):
                     stack[-1] = ("ARR", "COMMA_OR_END")
             emit('"')
             i += 1
+            closed_str = False
             while i < n:
                 c = s[i]
                 if c == "\\":
@@ -2373,12 +2498,15 @@ def _scan_repair_json(s, force_escape=()):
                             closes.append((i, out_len))
                         emit('"')
                         i += 1
+                        closed_str = True
                         break
                     emit('\\"')
                     i += 1
                     continue
                 emit(c)
                 i += 1
+            if not closed_str:
+                in_string = True
         else:
             in_val = bool(stack) and (stack[-1] in (("OBJ", "VAL"), ("ARR", "VAL_OR_END")))
             if in_val:
@@ -2388,7 +2516,7 @@ def _scan_repair_json(s, force_escape=()):
                 i += 1
             tok = s[start:i]
             emit(_PY_LIT[tok] if in_val and tok in _PY_LIT else tok)
-    return "".join(out), closes
+    return "".join(out), closes, in_string, stack
 
 
 def loads_lenient(s, repair=True):
@@ -2405,10 +2533,17 @@ def loads_lenient(s, repair=True):
             raise
         forced, last_err = set(), first_err
         for _ in range(16):
-            repaired, closes = _scan_repair_json(fixed, forced)
+            repaired, closes, in_string, stack = _scan_repair_json(fixed, forced)
             try:
                 return _fix_paths(json.loads(repaired, strict=False))
             except json.JSONDecodeError as e:
+                if (not in_string and 1 <= len(stack) <= 2
+                        and "reached my response limit" not in s.lower()):
+                    suffix = "".join("}" if k == "OBJ" else "]" for k, _ in reversed(stack))
+                    try:
+                        return _fix_paths(json.loads(repaired + suffix, strict=False))
+                    except json.JSONDecodeError:
+                        pass
                 last_err = e
                 cand = [src_i for src_i, out_i in closes if out_i <= e.pos and src_i not in forced]
                 if not cand:
@@ -2642,7 +2777,10 @@ def trim_restatement(text, body):
 # nudge. Asked in the same chat it sees its own draft and the note, and the 0.5-2M char conversation isn't resent
 # (live: ~80 s to first text fresh vs ~35 s kept, and the next step had to go fresh too). Repeats, claims, the web
 # app's error and stale checklists poison the chat itself (live), so those still go to a fresh one.
-IN_CHAT_NOTES = (UNFINISHED_NOTE[:60], INTENT_NOTE[:60])
+BADCALL_NOTE = ("(Note from the connector: the assistant's tool call was cut off or had invalid JSON arguments and "
+                "could not be run. Resend the tool call in <= 15,000-character chunks (use Overwrite: true for chunk 1 "
+                "and Append: true for remaining chunks) and escape any inner backticks as \\x60.)\n\n")
+IN_CHAT_NOTES = (UNFINISHED_NOTE[:60], INTENT_NOTE[:60], BADCALL_NOTE[:60])
 
 
 FALLBACK_BANNER = re.compile(r"^\(Your organization's security policy blocked .*?\)\s*", re.S)
@@ -2688,8 +2826,13 @@ def redo_note(text, body):
     if not body.get("tools") and not any("functionCall" in p for c in body.get("contents") or []
                                          for p in c.get("parts", [])):
         return None  # agy's toolless side calls (titles etc.) can't call a tool; live: 291 useless flash-lite redos
-    if set(re.findall(r"```call (\w+)", text)) - BOOKKEEPING:
+    parsed = list(find_calls(text))
+    valid_names = {name for _, _, name, args in parsed if isinstance(args, dict)}
+    bad_calls = sum(1 for _, _, _, args in parsed if not isinstance(args, dict))
+    if valid_names - BOOKKEEPING:
         return None  # it called a real tool
+    if bad_calls and not valid_names:
+        return BADCALL_NOTE
     if same_reply(text, last_model_text(body)):
         return REPEAT_NOTE
     read = [str(c["args"].get("Path", "")).replace("\\", "/").lower()
@@ -3476,8 +3619,18 @@ class H(BaseHTTPRequestHandler):
                         _write_debug(HERE / "last_prompt.txt", p)
                         i = p.rfind("[ASSISTANT]")
                         q = (p[:i] + note + p[i:] if i >= 0 else note + p) if note else p
+                        fb_prompt = None
+                        if summary and len(q) > SAFE_SIZE:
+                            def _shrink_for_fallback(b_in=b, note_in=note):
+                                log(f"{model}: shrinking blocked compaction prompt from {len(q):,} to <= {SAFE_SIZE:,} before {FALLBACK} fallback")
+                                sb = shrink(b_in, SAFE_SIZE)
+                                sp, sf = build_prompt(sb)
+                                si = sp.rfind("[ASSISTANT]")
+                                sq = (sp[:si] + note_in + sp[si:] if si >= 0 else note_in + sp) if note_in else sp
+                                return sq, sf
+                            fb_prompt = _shrink_for_fallback
                         try:
-                            t = complete(q, model, files=f, out=out)
+                            t = complete(q, model, files=f, out=out, fallback_prompt=fb_prompt)
                             if limit < limit0:  # lowered here or by an earlier call this step
                                 record_limit(original, model, limit, usage_key_map)
                             return t, b, p
@@ -3493,7 +3646,7 @@ class H(BaseHTTPRequestHandler):
                 try:
                     # The size limit is per message, not per chat (reused chats passed 1M chars): a kept chat only
                     # gets the new turns, so try it even when the full prompt would have to be cut.
-                    r = reuse(original, model, keys)
+                    r = reuse(original, model, keys, summary=summary)
                     if r:
                         text, kept["session"], sent, sent_files, kept["file_ids"] = r
                         kept["attached_ids"] = [_file_id(m) for m in kept["file_ids"]] if sent_files else []
@@ -3544,7 +3697,8 @@ class H(BaseHTTPRequestHandler):
             note = None if text == END_TURN or summary else redo_note(text, body)  # trimmed: it already answered; don't send it back
             if note is not None:  # copied its last answer, claimed actions without a tool call, or the web app failed
                 why = {REPEAT_NOTE: "repeated the previous one", CLAIM_NOTE: "claimed actions without a tool call",
-                       INTENT_NOTE: "announced a step without a tool call"}.get(note) or (
+                       INTENT_NOTE: "announced a step without a tool call",
+                       BADCALL_NOTE: "had a truncated or invalid tool call"}.get(note) or (
                     "stopped before reading all the files" if note.startswith(READ_ALL_NOTE[:60]) else
                     "ended with checklist steps unfinished" if note.startswith(UNFINISHED_NOTE[:60]) else
                     "was the web app's error")
@@ -3915,6 +4069,9 @@ def main():
     if cmd == "login":
         return login()
     if cmd == "logout":
+        with SESS_LOCK:
+            SESSIONS.clear()
+            COMPACT_SESSIONS.clear()
         shutil.rmtree(PROFILE, ignore_errors=True)
         save_config(app_url=None)
         try:

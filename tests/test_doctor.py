@@ -324,3 +324,20 @@ try:
 except RuntimeError as e:
     assert "both down" in str(e)
 print("probe failure handled OK")
+
+# V1-AUDIT-3: doctor() intermediate rounds use complete(..., tries=1, fallback=False) instead of burning 4 attempts
+reset(["POISON-A", "POISON-B"])
+complete_calls = []
+_real_complete = g.complete
+def _spy_complete(prompt, model, tries=3, files=(), out=None, fallback=True, **kw):
+    complete_calls.append((tries, fallback))
+    return _real_complete(prompt, model, tries=tries, files=files, out=out, fallback=fallback, **kw)
+g.complete = _spy_complete
+try:
+    b_two = body(["x"] * 4 + ["POISON-A"] + ["y"] * 8 + ["POISON-B"] + ["z"] * 4)
+    assert g.doctor(b_two, "gemini-4-argon") == "fine reply" and len(g.BAD) == 2
+    assert complete_calls[0] == (1, False), complete_calls
+finally:
+    g.complete = _real_complete
+print("doctor intermediate single-try confirmation OK")
+

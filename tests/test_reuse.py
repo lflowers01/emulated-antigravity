@@ -973,4 +973,86 @@ try:
     sys.stderr.close()
 finally:
     sys.stderr, sys.stdout = orig_stderr, orig_stdout
+
+# 48. V1-AUDIT-3: Warm-session compaction reuse via COMPACT_SESSIONS when agy strips tools
+g.SESSIONS.clear()
+g.COMPACT_SESSIONS.clear()
+big_out = "X" * 25_000
+c_u = user("start warm compaction test")
+replies[:] = [CALL]
+r1 = post({"contents": [c_u]})
+warm_c = sent[-1][0]
+assert warm_c not in deleted
+c_hist = [c_u, r1["candidates"][0]["content"],
+          {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": big_out}}}]}]
+replies[:] = ["Read the large file."]
+r2 = post({"contents": c_hist})
+assert sent[-1][0] == warm_c
+# Now agy sends compaction WITHOUT tools
+comp_body = {"contents": c_hist + [r2["candidates"][0]["content"], user(g.COMPACT_ASK)]}
+replies[:] = ["## Continuation Summary\n" + ("Exact details preserved. " * 20)]
+comp_out = json.load(urllib.request.urlopen(urllib.request.Request(
+    url, json.dumps(comp_body).encode(), {"content-type": "application/json"})))
+assert comp_out["candidates"][0]["content"]["parts"][0]["text"].startswith("## Continuation Summary")
+assert sent[-1][0] == warm_c, f"expected warm compaction reuse on {warm_c}, got {sent[-1][0]}"
+assert len(sent[-1][1]) < 5000, f"compaction resent full history: {len(sent[-1][1])} chars"
+assert warm_c in deleted and warm_c not in {e["session"] for e in g.SESSIONS.values()}
+assert warm_c not in {e["session"] for e in g.COMPACT_SESSIONS.values()}
+# 49. V1-AUDIT-3: Blocked fresh compaction shrinks to SAFE_SIZE before FALLBACK & counts FALLBACK blocks
+argon_url = f"http://127.0.0.1:{srv.server_address[1]}/v1beta/models/gemini-4-argon:generateContent"
+fb_seen = []
+def argon_block_assist(prompt, model=None, files=(), session=None, keep=False, out=None, known_ids=(), **kw):
+    fb_seen.append((model, len(prompt)))
+    if model == "gemini-4-argon":
+        return [g.BLOCKED]
+    return ["## Fallback Summary\n" + ("Shrunk details. " * 20)]
+g.assist = argon_block_assist
+huge_comp = {"contents": [user("big job")] + did("read_file", {"Path": "C:/big.txt"}, "B" * 450_000) + [user(g.COMPACT_ASK)]}
+out_fb = json.load(urllib.request.urlopen(urllib.request.Request(
+    argon_url, json.dumps(huge_comp).encode(), {"content-type": "application/json"})))
+assert "Fallback Summary" in out_fb["candidates"][0]["content"]["parts"][0]["text"]
+assert fb_seen[-1][0] == g.FALLBACK and fb_seen[-1][1] <= g.SAFE_SIZE, fb_seen
+# When FALLBACK itself blocks, STATE["blocked"] increments for the fallback block too
+fb_blk_before = g.STATE["blocked"]
+g.assist = lambda prompt, model=None, *a, **k: [g.BLOCKED]
+try:
+    g.complete("short prompt", "gemini-4-argon", tries=2, fallback=True)
+    raise AssertionError("expected Blocked")
+except g.Blocked:
+    assert g.STATE["blocked"] == fb_blk_before + 3, (g.STATE["blocked"], fb_blk_before)
+g.assist = plain
+# 50. V1-AUDIT-3: redo_note() triggers in-chat chunked retry on a 0-call truncated write_file badcall
+trunc_wf = 'Writing file.\n```call write_file\n{"Path": "C:/out.md", "Content": "hello... I reached my response limit'
+assert g.redo_note(trunc_wf, {"tools": TOOLS, "contents": [user("write out.md")]}) == g.BADCALL_NOTE
+assert g.BADCALL_NOTE.startswith(g.IN_CHAT_NOTES)
+bad_u = user("write a long report")
+replies[:] = [CALL]
+post({"contents": [bad_u]})
+bad_chat = sent[-1][0]
+valid_wf = '```call write_file\n{"Path": "C:/out.md", "Overwrite": true, "Content": "chunk 1"}\n```'
+replies[:] = [trunc_wf, valid_wf]
+n = len(sent)
+out_bc = post({"contents": [bad_u] + did("read_file", {"Path": "C:/a.txt"})})
+assert out_bc["candidates"][0]["content"]["parts"][0]["functionCall"]["name"] == "write_file", out_bc
+assert len(sent) == n + 2 and sent[-1][0] == bad_chat and sent[-2][0] == bad_chat, sent[n:]
+assert "15,000-character chunks" in sent[-1][1]
+# 51. V1-AUDIT-3: Non-destructive ClientGone before send preserves the warm session
+g.SESSIONS.clear()
+g.COMPACT_SESSIONS.clear()
+pres_u = user("preserve session test")
+replies[:] = [CALL]
+post({"contents": [pres_u]})
+pres_chat = sent[-1][0]
+g.assist = flaky([urllib.error.URLError(ConnectionResetError(10054, "reset"))])
+g.TIMING.request = {"attempts": 0, "input_chars": 0, "t0": 0.0, "gone": lambda: True}
+try:
+    try:
+        g.reuse({"tools": TOOLS, "contents": [pres_u] + did("read_file", {"Path": "C:/a.txt"})}, "gemini-4-carbon")
+        raise AssertionError("expected ClientGone")
+    except g.ClientGone:
+        pass
+    assert pres_chat not in deleted and pres_chat in {e["session"] for e in g.SESSIONS.values()}
+finally:
+    g.TIMING.request = None
+    g.assist = plain
 print("reuse OK")
