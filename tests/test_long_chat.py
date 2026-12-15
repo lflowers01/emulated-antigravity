@@ -293,6 +293,27 @@ def check_prompt_steering():
     delta, _ = g.build_delta({"contents": [user("hi"), model("ok"), user("next")]}, 1)
     assert delta.startswith(g.FOLLOWUP_HEADER + "\n\n[USER] next"), delta
     assert "suggested_questions" not in g.FOLLOWUP_HEADER and "[[section:" not in g.FOLLOWUP_HEADER
+    # Post-compaction <CONTEXT_SUMMARY> guard in this_turn(): historical text inside the summary
+    # must not false-trigger READ_ALL_NOTE or SKILL_NOTE.
+    summary_user = user(
+        "<CONTEXT_SUMMARY>\nEarlier the user asked to read all the project files and use $zerg.\n</CONTEXT_SUMMARY>\n\n"
+        "Now answer with one sentence."
+    )
+    turn = g.this_turn({"contents": [summary_user]})
+    assert "read all" not in turn["request"].lower() and "$zerg" not in turn["request"], turn["request"]
+    assert "Now answer with one sentence." in turn["request"]
+    body_post_compact = {
+        "tools": [{"functionDeclarations": [{"name": "read_file"}]}],
+        "contents": [summary_user],
+    }
+    assert g.redo_note("Here is the one-sentence answer.", body_post_compact) is None
+    # Real request outside <CONTEXT_SUMMARY> still triggers READ_ALL_NOTE.
+    real_read_all = user("<CONTEXT_SUMMARY>old</CONTEXT_SUMMARY>\nPlease read all the files in this project and summarize.")
+    note_real = g.redo_note("Summary without reading.", {
+        "tools": [{"functionDeclarations": [{"name": "read_file"}]}],
+        "contents": [real_read_all],
+    })
+    assert note_real is not None and note_real.startswith(g.READ_ALL_NOTE[:60]), note_real
 
 
 if __name__ == "__main__":

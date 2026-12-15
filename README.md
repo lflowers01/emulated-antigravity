@@ -120,7 +120,7 @@ Everything runs on your computer. Your sign-in never leaves your PC except to ta
 - **Permissions:** the terminal agent has full access by default, so it edits files and runs commands without
   asking. Antigravity still blocks the commands on its own denylist. To be asked first, set
   `"full_access": false` in `config.json`. In T3 Code, choose *Full access* in a thread's mode menu.
-- **Status window** (click the tray icon) shows the account, uptime, requests, errors and the last model.
+- **Status window** (click the tray icon) shows the account, uptime, requests, errors, the last model, and **Avg delay** (rolling local connector overhead in ms plus median first-token wait compared to direct Gemini API).
   It also shows what the work since the connector started would have cost on the paid Gemini API, with a low to
   high range. Gemini Enterprise doesn't report tokens, so this is an estimate: about 4 characters per token,
   prompt caching from the shared start of each prompt, and thinking tokens at about half the visible output.
@@ -154,8 +154,8 @@ Everything runs on your computer. Your sign-in never leaves your PC except to ta
 
 - **Speed:** thinking updates stream live within a few seconds, while tool-enabled steps hold the final reply
   until tool calls and checks finish (about 10-45 s on a kept chat, 2-3 minutes when writing a big file).
-  With *Reuse web chats* on, each step sends only what's new (up to 256 chats kept at once, with pooled
-  keep-alive connections, gzip streaming, and pre-warmed chats for fresh turns).
+  With *Reuse web chats* on, each step sends only what's new (up to 512 chats kept at once and saved across restarts in `sessions_state.json`, with pooled
+  keep-alive connections, gzip streaming, and an adaptive pre-warmed session pool for fresh turns).
   Several sessions can run at once without waiting on each other.
 - **Context:** up to 1M tokens (see *Compact chats near*). Prompts of about 750k tokens were tested. If steps
   drag in a very long chat, lower the compaction size or start a new chat.
@@ -185,7 +185,7 @@ Everything runs on your computer. Your sign-in never leaves your PC except to ta
 | T3 Code says "Connect with Gemini API key to load models" | T3 → *Open provider setup* → **Connect** (needed once) |
 | A reply says a security policy blocked it | The proxy retries automatically. Each blocked prompt is saved in `blocked\` (newest 20) and named in `proxy.log`. If it keeps happening, open an issue with one of those files (remove anything private first) |
 | A Google sign-in page keeps opening in your browser | A script or tool is running the original `agy`, which can't sign in with Purdue anymore. Point it at `%LOCALAPPDATA%\EmulatedAntigravity\bin\agy.cmd`, or put that `bin` folder first on your user PATH so `agy` means the connector everywhere |
-| Anything else | Tray → *Open log* (`proxy.log` has one line per request, with timing and tool-call count) |
+| Anything else | Tray → *Open log* (`proxy.log` has one line per request, with timing and tool-call count, and rotates at 10 MB keeping 3 backups) |
 
 ### Browser fails before sign-in
 
@@ -235,8 +235,8 @@ Follow these steps exactly. Never handle the user's credentials.
 2. **Sign-in needs the human.** `python gemproxy.py login` opens a visible browser, where the human signs in with
    Purdue SSO and 2FA. Never type credentials yourself. The command exits 0 once a session is captured, and saves
    `app_url` (including the `/u/N` account slot) to `config.json`.
-3. **Health:** `GET http://127.0.0.1:48765/health` returns `status` (`starting`, `ready`, `signed_out` or `error`)
-   plus `account`, `requests`, `errors`, `blocked`, `last_model` and `last_error`. If the request fails, the proxy isn't running.
+3. **Health:** `GET http://127.0.0.1:48765/health` returns `status` (`starting`, `ready`, `signed_out` or `error`), `version`,
+   `account`, `requests`, `errors`, `blocked`, `last_model`, `last_error`, and rolling latency metrics (`proxy_ms_avg`, `proxy_ms_p50`, `ttft_ms_p50`, `ttft_ms_avg`, `web_extra_ms_p50`, `reuse_pct`). If the request fails, the proxy isn't running.
 4. **Start and stop:** `pythonw gemproxy.py serve` starts it. The tray and `bin\agy.cmd` start it automatically.
    `POST /shutdown` stops it. Only one copy can run, and a second one exits right away. Stop the proxy before
    `login` or `tests\test_session_cleanup.py`.

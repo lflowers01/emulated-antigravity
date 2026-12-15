@@ -1055,4 +1055,71 @@ try:
 finally:
     g.TIMING.request = None
     g.assist = plain
+# 52. V1-AUDIT-3: pre_short_circuit >= 300 threshold + post-upstream trim_restatement preserves kept session
+g.SESSIONS.clear()
+g.COMPACT_SESSIONS.clear()
+_ans350 = "Detailed summary of the fix and verification results. " * 7  # ~378 chars (>= 300, < 600)
+_done_step = {"functionCall": {"name": "update_steps", "args": {"steps": [{"title": "Fix", "status": "done"}]}}}
+_tr_u = user("fix the bug and report")
+_tr_body_350 = {"tools": TOOLS, "contents": [_tr_u, {"role": "model", "parts": [{"text": _ans350}, _done_step]},
+                                             {"role": "user", "parts": [{"functionResponse": {"name": "update_steps", "response": {"output": "OK"}}}]}]}
+assert g.pre_short_circuit(_tr_body_350) is True, "single update_steps with said >= 300 should pre-short-circuit"
+# Force post-upstream trim_restatement (e.g. a non-short-circuited bookkeeping step) and prove kept session is reused next turn
+replies[:] = [_ans350 + '\n```call update_steps\n{"steps": [{"title": "Fix", "status": "done"}]}\n```']
+_r1 = post({"contents": [_tr_u]})
+_tr_chat = sent[-1][0]
+_orig_pre = g.pre_short_circuit
+g.pre_short_circuit = lambda b: False
+try:
+    _tr_hist = [_tr_u, _r1["candidates"][0]["content"],
+                {"role": "user", "parts": [{"functionResponse": {"name": "update_steps", "response": {"output": "OK"}}}]}]
+    replies[:] = ["Restating the entire fix and verification results again."]
+    _r2 = post({"contents": _tr_hist})
+    assert _r2["candidates"][0]["content"]["parts"][0]["text"] == g.END_TURN, _r2
+    assert _tr_chat not in deleted
+    assert any(e["session"] == _tr_chat for e in g.SESSIONS.values())
+    assert any(e["session"] == _tr_chat for e in g.COMPACT_SESSIONS.values())
+    replies[:] = ["Reused after post-upstream trim."]
+    _r3 = post({"contents": _tr_hist + [_r2["candidates"][0]["content"], user("follow-up question")]})
+    assert _r3["candidates"][0]["content"]["parts"][0]["text"] == "Reused after post-upstream trim."
+    assert sent[-1][0] == _tr_chat, f"expected kept session {_tr_chat}, got {sent[-1][0]}"
+finally:
+    g.pre_short_circuit = _orig_pre
+# 53. sessions_state.json v2 round-trip (synced_n, file_ids metadata, compact_key/COMPACT_SESSIONS) + v1/corrupt fallback
+with tempfile.TemporaryDirectory() as _st_tmp:
+    _st_path = pathlib.Path(_st_tmp) / "sessions_state.json"
+    g.SESSIONS.clear()
+    g.COMPACT_SESSIONS.clear()
+    _st_body = {"tools": TOOLS, "contents": [user("persist v2"), {"role": "model", "parts": [{"text": "reply1"}]}, user("next")]}
+    _st_reply = {"role": "model", "parts": [{"text": "reply2"}]}
+    g.remember(_st_body, "gemini-4-carbon", "sess-v2", _st_reply,
+               file_ids=[("fid-1", "shot.png", "image/png")], synced_n=1)
+    g.save_sessions_state(_st_path)
+    _raw_v2 = json.loads(_st_path.read_text(encoding="utf-8"))
+    assert _raw_v2["version"] == 2 and _raw_v2["sessions"][0]["synced_n"] == 1
+    assert "compact_key" in _raw_v2["sessions"][0]
+    g.SESSIONS.clear()
+    g.COMPACT_SESSIONS.clear()
+    assert g.load_sessions_state(_st_path) == 1
+    _restored_e = next(iter(g.SESSIONS.values()))
+    assert _restored_e["session"] == "sess-v2" and _restored_e["n"] == 1
+    assert _restored_e["files"] == [("fid-1", "shot.png", "image/png")], _restored_e["files"]
+    assert len(g.COMPACT_SESSIONS) == 1 and next(iter(g.COMPACT_SESSIONS.values())) is _restored_e
+    # Legacy v1 string-only files and missing synced_n/compact_key load cleanly
+    _v1_path = pathlib.Path(_st_tmp) / "v1.json"
+    _v1_path.write_text(json.dumps({
+        "version": 1, "saved_at": g.time.time(), "created": ["sess-v1"],
+        "sessions": [{"n": 2, "prefix": "aa" * 8, "reply": "bb" * 8, "session": "sess-v1",
+                      "used": g.time.time(), "files": ["legacy-fid"]}]
+    }), encoding="utf-8")
+    g.SESSIONS.clear()
+    g.COMPACT_SESSIONS.clear()
+    assert g.load_sessions_state(_v1_path) == 1
+    assert next(iter(g.SESSIONS.values()))["files"] == [("legacy-fid", "legacy-fid", "")]
+    # Corrupt / unsupported version returns 0 without raising
+    _bad_path = pathlib.Path(_st_tmp) / "bad.json"
+    _bad_path.write_text("{not json", encoding="utf-8")
+    assert g.load_sessions_state(_bad_path) == 0
+    _bad_path.write_text(json.dumps({"version": 99, "sessions": []}), encoding="utf-8")
+    assert g.load_sessions_state(_bad_path) == 0
 print("reuse OK")

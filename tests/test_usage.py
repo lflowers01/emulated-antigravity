@@ -138,7 +138,7 @@ try:
     for k in LAT_KEYS:
         assert k in h0 and h0[k] is None, (k, h0.get(k))
 
-    def fake_complete(prompt, model, files=(), out=None):
+    def fake_complete(prompt, model, files=(), out=None, **kw):
         t = getattr(g.TIMING, "request", None)
         if t is not None:
             t["first_thought"] = time.perf_counter()
@@ -149,7 +149,7 @@ try:
         return "ok reply"
 
     reuse_mode = {"hit": False}
-    def fake_reuse(body, model, keys=None):
+    def fake_reuse(body, model, keys=None, summary=False):
         if not reuse_mode["hit"]:
             return None
         t = getattr(g.TIMING, "request", None)

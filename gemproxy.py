@@ -1714,15 +1714,20 @@ def save_sessions_state(path=None):
         created = sorted(CREATED)
     entries = []
     for (n, pd, rd), e in items:
-        entries.append({
+        rec = {
             "n": int(n),
+            "synced_n": int(e.get("n", n)),
             "prefix": pd.hex(),
             "reply": rd.hex(),
             "session": e["session"],
             "used": float(e["used"]),
-            "files": list(e.get("files", ())),
-        })
-    payload = {"version": 1, "saved_at": now, "sessions": entries, "created": created}
+            "files": [list(m) for m in _normalize_files(e.get("files", ()))],
+        }
+        ck = e.get("compact_key")
+        if isinstance(ck, (tuple, list)) and len(ck) == 2 and isinstance(ck[1], (bytes, bytearray)):
+            rec["compact_key"] = [int(ck[0]), ck[1].hex()]
+        entries.append(rec)
+    payload = {"version": 2, "saved_at": now, "sessions": entries, "created": created}
     tmp = p.with_name(f".{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         tmp.write_text(json.dumps(payload), encoding="utf-8")
@@ -1744,6 +1749,9 @@ def load_sessions_state(path=None):
             return 0
     except (OSError, ValueError):
         return 0
+    ver = data.get("version", 1)
+    if ver not in (1, 2):
+        return 0
     idle = idle_seconds()
     now = time.time()
     restored = []
@@ -1752,13 +1760,27 @@ def load_sessions_state(path=None):
             used = float(entry["used"])
             if now - used > idle:
                 continue
-            key = (int(entry["n"]), bytes.fromhex(entry["prefix"]), bytes.fromhex(entry["reply"]))
+            n_key = int(entry["n"])
+            synced_n = int(entry.get("synced_n", n_key))
+            rdig = bytes.fromhex(entry["reply"])
+            key = (n_key, bytes.fromhex(entry["prefix"]), rdig)
+            ckey = None
+            raw_ck = entry.get("compact_key")
+            if isinstance(raw_ck, (tuple, list)) and len(raw_ck) == 2:
+                try:
+                    ckey = (int(raw_ck[0]), bytes.fromhex(str(raw_ck[1])))
+                except (TypeError, ValueError):
+                    ckey = None
             val = {
                 "session": str(entry["session"]),
-                "n": int(entry["n"]),
+                "n": synced_n,
                 "used": used,
-                "files": list(entry.get("files") or ()),
+                "files": _normalize_files(entry.get("files") or ()),
+                "key": key,
+                "reply_digest": rdig,
             }
+            if ckey is not None:
+                val["compact_key"] = ckey
             restored.append((key, val))
         except (KeyError, TypeError, ValueError):
             continue
@@ -1771,10 +1793,19 @@ def load_sessions_state(path=None):
     if restored:
         with SESS_LOCK:
             for key, val in restored:
-                SESSIONS.pop(key, None)
+                old = SESSIONS.pop(key, None)
+                if old and old.get("compact_key") and COMPACT_SESSIONS.get(old["compact_key"]) is old:
+                    COMPACT_SESSIONS.pop(old["compact_key"], None)
                 SESSIONS[key] = val
+                if val.get("compact_key") is not None:
+                    COMPACT_SESSIONS.pop(val["compact_key"], None)
+                    COMPACT_SESSIONS[val["compact_key"]] = val
             while len(SESSIONS) > MAX_SESSIONS:
-                SESSIONS.pop(next(iter(SESSIONS)))
+                evicted = SESSIONS.pop(next(iter(SESSIONS)))
+                if evicted and evicted.get("compact_key") and COMPACT_SESSIONS.get(evicted["compact_key"]) is evicted:
+                    COMPACT_SESSIONS.pop(evicted["compact_key"], None)
+            while len(COMPACT_SESSIONS) > MAX_SESSIONS:
+                COMPACT_SESSIONS.pop(next(iter(COMPACT_SESSIONS)))
     return len(restored)
 
 
@@ -1864,7 +1895,7 @@ def reuse(body, model, keys=None, summary=None):
             o2 = {}
             retry_note = "(Note from the connector: the earlier attachment(s) are now re-attached to this message. Answer the previous turn directly.)"
             try:
-                text2 = strip_web_artifacts("".join(assist(retry_note, model, session=e["session"], keep=True, out=o2,
+                text2 = strip_web_artifacts("".join(assist(retry_note, model, session=e["session"], keep=keep_session, out=o2,
                                                            known_ids=all_known_ids)))
                 if text2.strip() and BLOCKED not in text2:
                     text, o = text2, o2
@@ -2747,7 +2778,7 @@ def pre_short_circuit(body):
         return True
     if "send_message" in names and names <= {"send_message", "update_steps"}:
         return True
-    if names == {"update_steps"} and said >= 600:
+    if names == {"update_steps"} and said >= 300:
         return True
     return False
 
@@ -3097,6 +3128,9 @@ def stale_checklist(text, body):
     return finished(old) and finished(new) and [s.get("title") for s in old] == [s.get("title") for s in new]
 
 
+CONTEXT_SUMMARY_TAG = re.compile(r"<CONTEXT_SUMMARY>.*?</CONTEXT_SUMMARY>", re.S)
+
+
 def this_turn(body):
     """The user's newest real message, this turn's tool calls with their results, and the newest checklist."""
     request, calls, steps, results = "", [], [], {}
@@ -3114,7 +3148,7 @@ def this_turn(body):
     for c in reversed(contents):
         parts = c.get("parts", [])
         if speaker(c) == "USER" and not any("functionResponse" in p for p in parts):
-            request = "".join(p.get("text", "") for p in parts)
+            request = CONTEXT_SUMMARY_TAG.sub("", "".join(p.get("text", "") for p in parts))
             break
         for p in parts:
             if "functionResponse" in p:
@@ -3693,7 +3727,7 @@ class H(BaseHTTPRequestHandler):
                 log(f"{model}: dropped a restatement of this turn's answer after a checklist update")
                 text = trimmed
                 if kept.get("session"):
-                    discard(kept.pop("session"))
+                    kept.setdefault("synced_n", len(original.get("contents", [])))
             note = None if text == END_TURN or summary else redo_note(text, body)  # trimmed: it already answered; don't send it back
             if note is not None:  # copied its last answer, claimed actions without a tool call, or the web app failed
                 why = {REPEAT_NOTE: "repeated the previous one", CLAIM_NOTE: "claimed actions without a tool call",
