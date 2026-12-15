@@ -99,4 +99,26 @@ comp_body = {"contents": [
 out_cd = post(comp_body)
 assert "Preserved unshrunk context cleanly." in out_cd["candidates"][0]["content"]["parts"][0]["text"]
 assert seen_comp_lens[-1] > g.SAFE_SIZE, seen_comp_lens
+# 8. D3 & D4: save_blocked keep=20 preserves STATE['gave_up_file'] on disk; resultless >SAFE_SIZE Carbon compaction skips dead retries
+assert pathlib.Path(pinned_gave_up).exists(), pinned_gave_up
+for _i in range(25):
+    fake(lambda p: ["recovered"] if g.WITHHELD in p else [g.BLOCKED])
+    post(body)
+assert pathlib.Path(pinned_gave_up).exists() and g.STATE["gave_up_file"] == pinned_gave_up
+
+no_res_calls = [0]
+def _no_res_block(p):
+    no_res_calls[0] += 1
+    return [g.BLOCKED]
+fake(_no_res_block)
+no_res_comp = {"contents": [
+    {"role": "user", "parts": [{"text": "huge text " * 42_000}]},
+    {"role": "model", "parts": [{"text": "reply"}]},
+    {"role": "user", "parts": [{"text": g.COMPACT_ASK}]},
+]}
+try:
+    post(no_res_comp)
+except urllib.error.HTTPError as _he:
+    assert _he.code == 502
+assert no_res_calls[0] == 3, f"expected 3 upstream calls without dead shrink retries, got {no_res_calls[0]}"
 print("blocks OK")

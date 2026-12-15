@@ -1304,4 +1304,35 @@ with tempfile.TemporaryDirectory() as _cap_td:
     g.save_sessions_state(_cap_p)
     _cap_json = json.loads(_cap_p.read_text(encoding="utf-8"))
     assert len(_cap_json["created"]) == 1025 and "sessions/active-keep" in _cap_json["created"]
+    assert "sessions/retired-1199" in _cap_json["created"] and "sessions/retired-0000" not in _cap_json["created"]
+
+# D1 & fenced-turn0 regressions: task_cancel / completed task_status / Status: DONE clear prior async launches
+_cancel_seq = {
+    "tools": TOOLS,
+    "contents": [
+        user("delegate then cancel"),
+        {"role": "model", "parts": [{"functionCall": {"name": "mcp_t3-code_delegate_task", "args": {"task": "x", "mode": "async"}}}]},
+        {"role": "user", "parts": [{"functionResponse": {"name": "mcp_t3-code_delegate_task", "response": {"status": "accepted", "taskId": "t-cancel-1", "output": "Completion wakes this thread."}}}]},
+        {"role": "model", "parts": [{"functionCall": {"name": "mcp_t3-code_tool_call", "args": {"name": "task_cancel", "arguments": {"taskId": "t-cancel-1"}}}}]},
+        {"role": "user", "parts": [{"functionResponse": {"name": "mcp_t3-code_tool_call", "response": {"status": "cancelled", "output": "Cancelled"}}}]},
+    ],
+}
+assert g.awaited_async_in_last_batch(_cancel_seq) is False
+
+_done_status_seq = {
+    "tools": TOOLS,
+    "contents": [
+        user("run bg then status done"),
+        {"role": "model", "parts": [{"functionCall": {"name": "run_command", "args": {"CommandLine": "x"}}}]},
+        {"role": "user", "parts": [{"functionResponse": {"name": "run_command", "response": {"output": "Tool is running as a background task with task id: conv/task-77"}}}]},
+        {"role": "model", "parts": [{"functionCall": {"name": "manage_task", "args": {"Action": "status", "TaskId": "conv/task-77"}}}]},
+        {"role": "user", "parts": [{"functionResponse": {"name": "manage_task", "response": {"output": "Task: conv/task-77\nStatus: DONE\n"}}}]},
+    ],
+}
+assert g.awaited_async_in_last_batch(_done_status_seq) is False
+
+_fenced_interactive = {
+    "contents": [{"role": "user", "parts": [{"text": "Look at this snippet:\n```text\nAct as the review sub-agent for this task.\n```"}]}]
+}
+assert g._is_delegated_subagent(_fenced_interactive) is False
 print("v0.8.0-beta reuse, eager async & created bound OK")

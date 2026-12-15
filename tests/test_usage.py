@@ -51,7 +51,8 @@ import threading
 import time
 import urllib.request
 
-LAT_KEYS = ("proxy_ms_avg", "proxy_ms_p50", "ttft_ms_p50", "ttft_ms_avg", "web_extra_ms_p50", "reuse_pct")
+LAT_KEYS = ("prep_ms_avg", "prep_ms_p50", "prep_s_avg", "prep_s_p50",
+            "proxy_ms_avg", "proxy_ms_p50", "ttft_ms_p50", "ttft_ms_avg", "web_extra_ms_p50", "reuse_pct")
 g.reset_latency()
 for dq in g.LATENCY.values():
     assert isinstance(dq, collections.deque) and dq.maxlen == 200
@@ -65,6 +66,10 @@ g.record_step_latency(0.004, 0.006, started=100.0, first_thought=100.85, first_t
 g.record_step_latency(0.005, 0.009, started=200.0, first_thought=None, first_text=203.0, main_step=True, reused=True)
 snap2 = g.latency_snapshot()
 assert snap2 == {
+    "prep_ms_avg": 4.5,
+    "prep_ms_p50": 4.5,
+    "prep_s_avg": 0.0045,
+    "prep_s_p50": 0.0045,
     "proxy_ms_avg": 12.0,
     "proxy_ms_p50": 12.0,
     "ttft_ms_p50": 1925.0,
@@ -104,6 +109,10 @@ for dq in g.LATENCY.values():
     assert len(dq) == 200
 snap200 = g.latency_snapshot()
 assert snap200 == {
+    "prep_ms_avg": 6.0,
+    "prep_ms_p50": 6.0,
+    "prep_s_avg": 0.006,
+    "prep_s_p50": 0.006,
     "proxy_ms_avg": 12.0,
     "proxy_ms_p50": 12.0,
     "ttft_ms_p50": 3000.0,
@@ -702,7 +711,88 @@ with tempfile.TemporaryDirectory() as _td:
                                          json.dumps(_b_rs).encode(), {"content-type": "application/json"})
         _resp_rs = json.load(urllib.request.urlopen(_req_rs, timeout=10))
         assert _resp_rs["usageMetadata"]["thoughtsTokenCount"] == 400, _resp_rs["usageMetadata"]
-        print("measured thought_chars and THINK_BY_MODEL calibration ok")
+        # 8. v0.8.0-beta: /health & /inflight/<id> settle-safety telemetry (streaming -> tool_call -> side-call -> end_turn)
+        g.reset_conv_telemetry()
+        _cid = "92a67420-b91d-4e1a-a769-c3d0795f7236"
+        _stream_gate, _in_stream = threading.Event(), threading.Event()
+        def _telem_assist(prompt, model=None, files=(), **kw):
+            if kw.get("out") is not None:
+                kw["out"]["session"] = "s-telem"
+            if "HOLD_STREAM" in prompt:
+                _in_stream.set()
+                _stream_gate.wait(timeout=5)
+                return ['```call read_file\n{"Path": "C:/x.py"}\n```']
+            return ["Final plain text answer."]
+        g.assist = _telem_assist
+        _sub_body = {
+            "systemInstruction": {"parts": [{"text": f"Conversation ID: {_cid}"}]},
+            "tools": [{"functionDeclarations": [{"name": "read_file"}]}],
+            "contents": [{"role": "user", "parts": [{"text": "Act as the review sub-agent for this task.\nHOLD_STREAM"}]}],
+        }
+        _th_res = []
+        def _run_sub_step():
+            rq = urllib.request.Request(f"{_base}/s/tagabc123456/v1beta/models/gemini-4-carbon:generateContent",
+                                        json.dumps(_sub_body).encode(), {"content-type": "application/json"})
+            _th_res.append(json.load(urllib.request.urlopen(rq, timeout=10)))
+        _th = threading.Thread(target=_run_sub_step)
+        _th.start()
+        assert _in_stream.wait(timeout=5)
+        _h_live = json.load(urllib.request.urlopen(f"{_base}/health", timeout=5))
+        assert _h_live["busy_subagents"] >= 1 and _h_live["inflight_tags"].get("tagabc123456") == 1, _h_live
+        assert _h_live["inflight_conversations"][_cid]["last_stop_kind"] == "streaming", _h_live
+        _if_tag_live = json.load(urllib.request.urlopen(f"{_base}/inflight/tagabc123456", timeout=5))
+        _if_cid_live = json.load(urllib.request.urlopen(f"{_base}/inflight/{_cid}", timeout=5))
+        assert _if_tag_live["busy"] == 1 and _if_cid_live["busy"] == 1 and _if_cid_live["subagent"] is True
+        _stream_gate.set()
+        _th.join(timeout=10)
+        assert _th_res and "functionCall" in _th_res[0]["candidates"][0]["content"]["parts"][0]
+        _h_tc = json.load(urllib.request.urlopen(f"{_base}/health", timeout=5))
+        assert _cid not in _h_tc["inflight_conversations"]
+        assert _h_tc["recent_conversations"][_cid]["last_stop_kind"] == "tool_call"
+        assert _h_tc["recent_conversations"][_cid]["tool_calls"] == 1
+        assert _cid in _h_tc["tag_conversations"]["tagabc123456"]
+        assert _h_tc["prep_ms_p50"] is not None and _h_tc["prep_s_p50"] is not None
+        # Async title side-call sharing _cid must NOT clobber tool_call state
+        _side_body = {
+            "systemInstruction": {"parts": [{"text": f"Conversation ID: {_cid}\nYou are a conversation title generator."}]},
+            "contents": [{"role": "user", "parts": [{"text": "title me"}]}],
+        }
+        json.load(urllib.request.urlopen(urllib.request.Request(
+            f"{_base}/s/tagabc123456/v1beta/models/gemini-4-carbon:generateContent",
+            json.dumps(_side_body).encode(), {"content-type": "application/json"}), timeout=5))
+        _if_after_side = json.load(urllib.request.urlopen(f"{_base}/inflight/{_cid}", timeout=5))
+        assert _if_after_side["last_stop_kind"] == "tool_call" and _if_after_side["tool_calls"] == 1, _if_after_side
+        # Final plain-text main turn transitions last_stop_kind -> end_turn
+        _end_body = {**_sub_body, "contents": [_sub_body["contents"][0],
+                                               {"role": "model", "parts": [{"functionCall": {"name": "read_file", "args": {"Path": "C:/x.py"}}}]},
+                                               {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": "ok"}}}]}]}
+        json.load(urllib.request.urlopen(urllib.request.Request(
+            f"{_base}/s/tagabc123456/v1beta/models/gemini-4-carbon:generateContent",
+            json.dumps(_end_body).encode(), {"content-type": "application/json"}), timeout=5))
+        _if_done = json.load(urllib.request.urlopen(f"{_base}/inflight/{_cid}", timeout=5))
+        assert _if_done["busy"] == 0 and _if_done["last_stop_kind"] == "end_turn", _if_done
+        # 36-stream burst: /health responds fast without head-of-line lock starvation
+        _burst_gate, _burst_ready = threading.Barrier(37, timeout=10), threading.Event()
+        def _burst_assist(prompt, model=None, files=(), **kw):
+            _burst_gate.wait()
+            _burst_ready.wait(timeout=5)
+            return ["ok"]
+        g.assist = _burst_assist
+        _b_threads = [threading.Thread(target=lambda i=i: json.load(urllib.request.urlopen(urllib.request.Request(
+            f"{_base}/s/tagb{i:02d}/v1beta/models/gemini-4-carbon:generateContent",
+            json.dumps({"contents": [{"role": "user", "parts": [{"text": f"b-{i}"}]}]}).encode(),
+            {"content-type": "application/json"}), timeout=10))) for i in range(36)]
+        for _bt in _b_threads:
+            _bt.start()
+        _burst_gate.wait()
+        _t_hp = time.perf_counter()
+        _h_burst = json.load(urllib.request.urlopen(f"{_base}/health", timeout=2))
+        _hp_ms = (time.perf_counter() - _t_hp) * 1000.0
+        _burst_ready.set()
+        for _bt in _b_threads:
+            _bt.join(timeout=10)
+        assert _h_burst["busy"] >= 36 and _hp_ms < 250.0, (_h_burst["busy"], _hp_ms)
+        print("measured thought_chars, THINK_BY_MODEL, and settle-safety /health telemetry ok")
     finally:
         _srv.shutdown()
         _srv.server_close()

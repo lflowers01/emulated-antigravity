@@ -111,12 +111,14 @@ KEEP = ("authorization", "x-goog-authuser", "x-server-token", "x-goog-api-client
 STATE = {"status": "starting", "account": None, "started": time.time(), "requests": 0, "errors": 0,
          "blocked": 0, "last_request": None, "last_model": None, "last_error": None, "busy": 0,
          "gave_up": 0, "gave_up_model": None, "gave_up_file": None,
+         "prep_ms_avg": None, "prep_ms_p50": None, "prep_s_avg": None, "prep_s_p50": None,
          "proxy_ms_avg": None, "proxy_ms_p50": None, "ttft_ms_p50": None,
          "ttft_ms_avg": None, "web_extra_ms_p50": None, "reuse_pct": None}  # unrecoverable blocks + live latency
 API_TTFT_BASELINE_MS = 1200.0
 LATENCY_WINDOW = 200
 LATENCY_LOCK = threading.Lock()
 LATENCY = {
+    "prep_ms": collections.deque(maxlen=LATENCY_WINDOW),
     "proxy_overhead_ms": collections.deque(maxlen=LATENCY_WINDOW),
     "ttft_ms": collections.deque(maxlen=LATENCY_WINDOW),
     "extra_vs_api_ms": collections.deque(maxlen=LATENCY_WINDOW),
@@ -138,7 +140,13 @@ def _avg(vals):
 
 def _latency_stats_unlocked():
     mr = LATENCY["main_reuse"]
+    prep_avg = _avg(LATENCY["prep_ms"])
+    prep_p50 = _p50(LATENCY["prep_ms"])
     return {
+        "prep_ms_avg": prep_avg,
+        "prep_ms_p50": prep_p50,
+        "prep_s_avg": round(prep_avg / 1000.0, 4) if prep_avg is not None else None,
+        "prep_s_p50": round(prep_p50 / 1000.0, 4) if prep_p50 is not None else None,
         "proxy_ms_avg": _avg(LATENCY["proxy_overhead_ms"]),
         "proxy_ms_p50": _p50(LATENCY["proxy_overhead_ms"]),
         "ttft_ms_p50": _p50(LATENCY["ttft_ms"]),
@@ -164,12 +172,14 @@ def reset_latency():
 
 def record_step_latency(prep_s, post_stream_s, started=None, first_thought=None, first_text=None,
                         main_step=False, reused=False):
+    prep_ms = round(max(0.0, float(prep_s) * 1000.0), 1)
     proxy_overhead_ms = round(max(0.0, (float(prep_s) + float(post_stream_s)) * 1000.0), 1)
     first_ts = first_thought if first_thought is not None else first_text
     ttft_ms = round(max(0.0, (float(first_ts) - float(started)) * 1000.0), 1) if (
         started is not None and first_ts is not None) else None
     extra_vs_api_ms = round(max(0.0, ttft_ms - API_TTFT_BASELINE_MS), 1) if ttft_ms is not None else None
     with LATENCY_LOCK:
+        LATENCY["prep_ms"].append(prep_ms)
         LATENCY["proxy_overhead_ms"].append(proxy_overhead_ms)
         if ttft_ms is not None:
             LATENCY["ttft_ms"].append(ttft_ms)
@@ -178,17 +188,228 @@ def record_step_latency(prep_s, post_stream_s, started=None, first_thought=None,
             LATENCY["main_reuse"].append(1 if reused else 0)
         snap = _latency_stats_unlocked()
         STATE.update(snap)
-    return {"proxy_overhead_ms": proxy_overhead_ms, "ttft_ms": ttft_ms,
+    return {"prep_ms": prep_ms, "proxy_overhead_ms": proxy_overhead_ms, "ttft_ms": ttft_ms,
             "extra_vs_api_ms": extra_vs_api_ms, **snap}
 # Requests in flight per T3 session: the ACP shim tags agy's base URL with /s/<tag>/ and asks GET /inflight/<tag>.
 INFLIGHT, INFLIGHT_LOCK = {}, threading.Lock()
+INFLIGHT_CONVS = {}
+RECENT_CONVS = collections.OrderedDict()
+_CONV_PRIOR_TOOL = collections.OrderedDict()
+TAG_CONVS = collections.OrderedDict()
+BUSY_SUBAGENTS = 0
+_LAST_HEALTH_CONVS = {"busy_subagents": 0, "inflight_tags": {}, "tag_conversations": {},
+                      "inflight_conversations": {}, "recent_conversations": {}}
+_LAST_WARM_SESSIONS = 0
+CONV_LRU_MAX = 512
+TAG_LRU_MAX = 256
+TOOL_CALL_TTL_S = 600.0
+_CONV_ID_RE = re.compile(
+    r"Conversation ID:\s*([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})",
+    re.I,
+)
 
 
 def inflight(tag, n):
+    if not tag:
+        return
     with INFLIGHT_LOCK:
-        INFLIGHT[tag] = INFLIGHT.get(tag, 0) + n
+        INFLIGHT[tag] = max(0, INFLIGHT.get(tag, 0) + n)
         if not INFLIGHT[tag]:
-            del INFLIGHT[tag]
+            INFLIGHT.pop(tag, None)
+        _publish_conv_snap_unlocked()
+
+
+def _publish_conv_snap_unlocked():
+    global _LAST_HEALTH_CONVS
+    _LAST_HEALTH_CONVS = {
+        "busy_subagents": BUSY_SUBAGENTS,
+        "inflight_tags": dict(INFLIGHT),
+        "tag_conversations": {k: list(v) for k, v in TAG_CONVS.items()},
+        "inflight_conversations": {k: dict(v) for k, v in INFLIGHT_CONVS.items()},
+        "recent_conversations": {k: dict(v) for k, v in RECENT_CONVS.items()},
+    }
+
+
+def reset_conv_telemetry():
+    global BUSY_SUBAGENTS
+    with INFLIGHT_LOCK:
+        INFLIGHT_CONVS.clear()
+        RECENT_CONVS.clear()
+        _CONV_PRIOR_TOOL.clear()
+        TAG_CONVS.clear()
+        BUSY_SUBAGENTS = 0
+        _publish_conv_snap_unlocked()
+
+
+def _extract_conv_id(body):
+    for p in ((body.get("systemInstruction") or {}).get("parts") or ()):
+        txt = p.get("text") if isinstance(p, dict) else None
+        if isinstance(txt, str) and "Conversation ID:" in txt:
+            m = _CONV_ID_RE.search(txt)
+            if m:
+                return m.group(1).lower()
+    return None
+
+
+def _track_conv_start(cid, tag, model, is_sub):
+    global BUSY_SUBAGENTS
+    now = time.time()
+    with INFLIGHT_LOCK:
+        if is_sub:
+            BUSY_SUBAGENTS += 1
+        if tag and cid:
+            lst = TAG_CONVS.pop(tag, None) or []
+            if cid not in lst:
+                lst = (lst + [cid])[-64:]
+            TAG_CONVS[tag] = lst
+            while len(TAG_CONVS) > TAG_LRU_MAX:
+                TAG_CONVS.popitem(last=False)
+        if cid:
+            cur = INFLIGHT_CONVS.get(cid)
+            prev = RECENT_CONVS.get(cid)
+            busy_n = (cur["busy"] if cur else 0) + 1
+            sub_flag = bool(is_sub or (cur and cur.get("subagent")) or (prev and prev.get("subagent")))
+            eff_tag = tag or (cur and cur.get("tag")) or (prev and prev.get("tag"))
+            rec = {
+                "busy": busy_n,
+                "subagent": sub_flag,
+                "model": model,
+                "tag": eff_tag,
+                "since": cur["since"] if cur and cur.get("since") else now,
+                "last_activity_ts": now,
+                "last_stop_kind": "streaming",
+                "tool_calls": cur["tool_calls"] if cur else 0,
+            }
+            INFLIGHT_CONVS[cid] = rec
+            RECENT_CONVS.pop(cid, None)
+            RECENT_CONVS[cid] = dict(rec)
+            while len(RECENT_CONVS) > CONV_LRU_MAX:
+                RECENT_CONVS.popitem(last=False)
+        _publish_conv_snap_unlocked()
+
+
+def _track_conv_end(cid, tag, model, is_sub, stop_kind, tool_calls=0, is_side_call=False):
+    global BUSY_SUBAGENTS
+    now = time.time()
+    with INFLIGHT_LOCK:
+        if is_sub:
+            BUSY_SUBAGENTS = max(0, BUSY_SUBAGENTS - 1)
+        if not cid:
+            _publish_conv_snap_unlocked()
+            return
+        cur = INFLIGHT_CONVS.get(cid)
+        prev = RECENT_CONVS.get(cid)
+        rem = max(0, (cur["busy"] if cur else 1) - 1)
+        sub_flag = bool(is_sub or (cur and cur.get("subagent")) or (prev and prev.get("subagent")))
+        eff_tag = tag or (cur and cur.get("tag") ) or (prev and prev.get("tag"))
+        if rem > 0:
+            rec = {
+                **(cur or {}),
+                "busy": rem,
+                "subagent": sub_flag,
+                "model": model,
+                "tag": eff_tag,
+                "last_activity_ts": now,
+                "last_stop_kind": "streaming",
+            }
+            INFLIGHT_CONVS[cid] = rec
+            RECENT_CONVS.pop(cid, None)
+            RECENT_CONVS[cid] = dict(rec)
+            _publish_conv_snap_unlocked()
+            return
+        INFLIGHT_CONVS.pop(cid, None)
+        final_kind = stop_kind
+        final_tc = int(tool_calls or 0)
+        if not is_side_call:
+            if final_kind == "tool_call":
+                _CONV_PRIOR_TOOL.pop(cid, None)
+                _CONV_PRIOR_TOOL[cid] = (now, final_tc)
+                while len(_CONV_PRIOR_TOOL) > CONV_LRU_MAX:
+                    _CONV_PRIOR_TOOL.popitem(last=False)
+            else:
+                _CONV_PRIOR_TOOL.pop(cid, None)
+        elif final_kind == "end_turn":
+            prior_tc = _CONV_PRIOR_TOOL.get(cid)
+            if prior_tc and (now - prior_tc[0]) < TOOL_CALL_TTL_S:
+                final_kind = "tool_call"
+                final_tc = prior_tc[1]
+        rec = {
+            "busy": 0,
+            "subagent": sub_flag,
+            "model": model,
+            "tag": eff_tag,
+            "since": None,
+            "last_activity_ts": now,
+            "last_stop_kind": final_kind,
+            "tool_calls": final_tc,
+        }
+        RECENT_CONVS.pop(cid, None)
+        RECENT_CONVS[cid] = rec
+        while len(RECENT_CONVS) > CONV_LRU_MAX:
+            RECENT_CONVS.popitem(last=False)
+        _publish_conv_snap_unlocked()
+
+
+def inflight_detail(target):
+    raw = (target or "").strip()
+    low = raw.lower()
+    now = time.time()
+    locked = INFLIGHT_LOCK.acquire(timeout=0.02)
+    try:
+        ic_src = INFLIGHT_CONVS if locked else _LAST_HEALTH_CONVS["inflight_conversations"]
+        rc_src = RECENT_CONVS if locked else _LAST_HEALTH_CONVS["recent_conversations"]
+        if_src = INFLIGHT if locked else _LAST_HEALTH_CONVS["inflight_tags"]
+        tc_src = TAG_CONVS if locked else _LAST_HEALTH_CONVS["tag_conversations"]
+        conv = ic_src.get(low) or rc_src.get(low)
+        if conv is not None:
+            t = conv.get("tag")
+            t_busy = if_src.get(t, 0) if t else conv["busy"]
+            convs = list(tc_src.get(t, [low])) if t else [low]
+            return {
+                "busy": conv["busy"],
+                "tag_busy": t_busy,
+                "subagent": conv["subagent"],
+                "model": conv["model"],
+                "tag": t,
+                "last_activity_ts": conv["last_activity_ts"],
+                "last_stop_kind": conv["last_stop_kind"],
+                "tool_calls": conv["tool_calls"],
+                "conversations": convs,
+            }
+        t_busy = if_src.get(raw, 0)
+        convs = list(tc_src.get(raw, ()))
+        sub_any, last_ts, tc_sum, has_tc = False, None, 0, False
+        for c in convs:
+            rc = ic_src.get(c) or rc_src.get(c)
+            if not rc:
+                continue
+            if rc.get("subagent"):
+                sub_any = True
+            ts = rc.get("last_activity_ts")
+            if ts is not None and (last_ts is None or ts > last_ts):
+                last_ts = ts
+            if rc.get("last_stop_kind") == "tool_call" and ts is not None and (now - ts) < TOOL_CALL_TTL_S:
+                has_tc = True
+                tc_sum += int(rc.get("tool_calls", 0) or 0)
+        stop_kind = (
+            "streaming" if (t_busy > 0 or any(c in ic_src for c in convs))
+            else "tool_call" if has_tc
+            else "end_turn" if convs
+            else "idle"
+        )
+        return {
+            "busy": t_busy,
+            "tag_busy": t_busy,
+            "subagent": sub_any,
+            "tag": raw or None,
+            "last_activity_ts": last_ts,
+            "last_stop_kind": stop_kind,
+            "tool_calls": tc_sum,
+            "conversations": convs,
+        }
+    finally:
+        if locked:
+            INFLIGHT_LOCK.release()
 
 
 # Threaded HTTP requests can overlap. Keep only numeric, request-local diagnostics.
@@ -1157,7 +1378,42 @@ SUGGESTIONS = re.compile(
 )
 
 
-CREATED = set()  # chats this process created; the only ones it may ever delete
+class _CreatedRegistry(collections.OrderedDict):
+    """Insertion-ordered set of session IDs created by this connector process."""
+    def add(self, item):
+        self.pop(item, None)
+        self[item] = None
+        while len(self) > 8192:
+            self.popitem(last=False)
+
+    def discard(self, item):
+        self.pop(item, None)
+
+    def remove(self, item):
+        del self[item]
+
+    def update(self, iterable=(), **kw):
+        if isinstance(iterable, dict):
+            for k in iterable:
+                self.add(k)
+        else:
+            for k in iterable:
+                self.add(k)
+        for k in kw:
+            self.add(k)
+
+    def __sub__(self, other):
+        excl = set(other)
+        return {k for k in self if k not in excl}
+
+    def __or__(self, other):
+        return set(self.keys()) | set(other)
+
+    def __ror__(self, other):
+        return set(other) | set(self.keys())
+
+
+CREATED = _CreatedRegistry()  # chats this process created; the only ones it may ever delete
 CREATED_LOCK = threading.Lock()
 
 
@@ -1351,16 +1607,55 @@ SANITIZE = [
     (re.compile(r"</?subagent_reminder>"), ""),
     (re.compile(r"You are a search engine bot\.[^\n]*"), "Search query helper:"),
 ]
+_ANTIGRAVITY_HINT = re.compile(r"antigravity", re.I)
+_TITLE_GEN_HINT = re.compile(r"title generator", re.I)
+_UNTRUSTED_CONV_HINT = re.compile(r"untrusted data from a past chat", re.I)
+_SANITIZE_HINTS = {
+    SANITIZE[0][0]: _ANTIGRAVITY_HINT,
+    SANITIZE[1][0]: "user_rules",
+    SANITIZE[2][0]: "<RULE[",
+    SANITIZE[3][0]: "</RULE[",
+    SANITIZE[4][0]: "MUST ALWAYS FOLLOW",
+    SANITIZE[5][0]: "not actually sent by the user",
+    SANITIZE[6][0]: "[Message]",
+    SANITIZE[7][0]: "[Message]",
+    SANITIZE[8][0]: "SYSTEM_MESSAGE>",
+    SANITIZE[9][0]: "<",
+    SANITIZE[10][0]: "[T3 Code:",
+    SANITIZE[11][0]: "[T3 Code:",
+    SANITIZE[12][0]: _TITLE_GEN_HINT,
+    SANITIZE[13][0]: _UNTRUSTED_CONV_HINT,
+    SANITIZE[14][0]: "ZERG COOK MODE",
+    SANITIZE[15][0]: "TWO ACTIONS:",
+    SANITIZE[16][0]: "subagent_reminder>",
+    SANITIZE[17][0]: "You are a search engine bot.",
+}
+
+
+def _apply_sanitize(text):
+    for rx, rep in SANITIZE:
+        hint = _SANITIZE_HINTS.get(rx)
+        if isinstance(hint, str):
+            if hint not in text:
+                continue
+        elif hint is not None:
+            if not hint.search(text):
+                continue
+        text = rx.sub(rep, text)
+    return text
+
+
 # With images attached, the web app hands the turn to its "file and coding" agent and the reply opens with the handoff
 # ("I will transfer the coding session and uploaded images to the file and coding agent."). Models then copy it from
 # history into every later reply, reworded each time (transfer, hand off, pass, route: live, Carbon, 12/2026). Cut the
 # sentence that opens a line and names that agent, from replies and from history.
+_ROUTING_HINT = re.compile(r"file and coding", re.I)
 ROUTING = re.compile(r"^((?:\[ASSISTANT\] )?)[ \t]*(?=\w)[^\n.!?]{0,300}?"
                      r"\bfile and coding (?:agent|specialist)\b[^\n]{0,300}?[.!](?=\s|$)[ \t]*\n*", re.I | re.M)
 
 
 def strip_routing(text, allow_empty=False):
-    if not load_config()["hide_routing"] or not ROUTING.search(text):  # read per call so the tray toggle applies immediately
+    if not _ROUTING_HINT.search(text) or not load_config()["hide_routing"] or not ROUTING.search(text):
         return text
     cut = strip_outside_calls(text, lambda s: ROUTING.sub(r"\1", s))
     return cut if (allow_empty or cut.strip()) else text  # never turn a reply into nothing unless checking emptiness
@@ -1461,8 +1756,9 @@ T3_HARNESS_FOOTER_RE = re.compile(
 )
 WRAPPER_BLOCK_RE = re.compile(
     r"<(t3_code_instructions|runtime_info)>.*?</\1>[ \t]*\r?\n?"
-    r"|(?:^|(?<=\n))(## T3 Code interaction mode:)[^\n]*\n.*?\bwriting non-ASCII characters as `\\uXXXX` escapes\.[ \t]*\r?\n?",
-    re.S,
+    r"|(?:^|(?<=\n))(## T3 Code interaction mode:)[^\n]*\n.*?\bwriting non-ASCII characters as `\\uXXXX` escapes\.[ \t]*\r?\n?"
+    r"|(?:^|\r?\n)(In case you're asked: you are running in T3 Code through the Antigravity harness)[^\n]*",
+    re.S | re.I,
 )
 
 
@@ -1542,14 +1838,24 @@ def _seed_wrapper_blocks(contents):
             continue
         for p in c.get("parts", ()):
             if "text" in p and not p.get("thought") and isinstance(p["text"], str):
-                for m in WRAPPER_BLOCK_RE.finditer(p["text"]):
-                    seen[m.group(1) or m.group(2)] = m.group(0).rstrip(" \t\r\n")
+                t = p["text"]
+                if ("<t3_code_instructions>" not in t and "<runtime_info>" not in t
+                        and "## T3 Code interaction mode:" not in t and "In case you're asked:" not in t
+                        and "in case you're asked:" not in t.lower() if "asked:" in t else True):
+                    pass
+                if ("<" not in t and "## T3 Code" not in t and "asked:" not in t.lower()):
+                    continue
+                for m in WRAPPER_BLOCK_RE.finditer(t):
+                    key = (m.group(1) or m.group(2) or m.group(3) or "").lower()
+                    seen[key] = m.group(0).rstrip(" \t\r\n")
     return seen
 
 
 def _dedup_turn_wrappers(txt, seen):
+    if "<" not in txt and "## T3 Code" not in txt and "asked:" not in txt.lower():
+        return txt
     def _sub(m):
-        tag = m.group(1) or m.group(2)
+        tag = (m.group(1) or m.group(2) or m.group(3) or "").lower()
         core = m.group(0).rstrip(" \t\r\n")
         if seen.get(tag) == core:
             return ""
@@ -1649,6 +1955,16 @@ def speaker(c):
     return "USER"
 
 
+def _is_title_side_call(decls, contents, sys_txt):
+    if decls or len(contents) != 1:
+        return False
+    s_low = (sys_txt or "").lower()
+    if "conversation title generator" in s_low or "untrusted data from a past chat" in s_low:
+        return True
+    u0 = "\n".join(p.get("text", "") for p in contents[0].get("parts", ()) if isinstance(p.get("text"), str))
+    return "<conversation>" in u0 and ("untrusted data from a past chat" in u0.lower() or "title" in s_low)
+
+
 def build_prompt(body, need_files=True):
     """Returns (prompt, files): the transcript as text, and the newest MAX_FILES attachments to upload."""
     files, pending_reads, wrapper_seen = [], [], {}
@@ -1669,21 +1985,19 @@ def build_prompt(body, need_files=True):
                 f"{json.dumps(_order_tool_schema(d.get('parameters') or d.get('parametersJsonSchema') or {}), separators=(',', ':'))}"
                 for d in decls))
     contents = body.get("contents", [])
-    is_title_call = not decls and len(contents) == 1 and "conversation title generator" in sys_txt.lower()
+    is_title_call = _is_title_side_call(decls, contents, sys_txt)
     out.append("TRANSCRIPT")
     for c in contents:
         role = speaker(c)
-        w_seen = wrapper_seen if role == "USER" else None
+        w_seen = (wrapper_seen if role == "USER" and not is_title_call else None)
         txt = "\n".join(part_text(p, files, pending_reads, w_seen, need_data=need_files) for p in c.get("parts", []))
         if is_title_call and role == "USER":
-            trimmed_t = T3_HARNESS_FOOTER_RE.sub("", T3_MD_PREAMBLE_RE.sub("", txt)).strip()
-            if trimmed_t:
+            trimmed_t = T3_HARNESS_FOOTER_RE.sub("", WRAPPER_BLOCK_RE.sub("", txt)).strip()
+            if re.sub(r"</?conversation>", "", trimmed_t, flags=re.I).strip():
                 txt = trimmed_t
         out.append(f"[{role}] {txt}")
     out.append("[ASSISTANT] ")
-    prompt = "\n\n".join(out)
-    for rx, rep in SANITIZE:
-        prompt = rx.sub(rep, prompt)
+    prompt = _apply_sanitize("\n\n".join(out))
     prompt = strip_routing(prompt)
     for name, _, mime in files[:-MAX_FILES]:
         prompt = prompt.replace(f"[attached file {name} ({mime})]", f"[older attachment {name} ({mime}) not re-sent]")
@@ -1722,7 +2036,9 @@ def save_blocked(prompt, model, keep=20):
         t = getattr(TIMING, "request", None)
         if t is not None:
             t["blocked_file"] = str(f)
-        for old in sorted(d.glob("*.txt"))[:-keep]:
+        protected = STATE.get("gave_up_file")
+        candidates = [x for x in sorted(d.glob("*.txt")) if str(x) != protected]
+        for old in candidates[:-keep]:
             try:
                 old.unlink(missing_ok=True)
             except OSError:
@@ -1995,8 +2311,12 @@ def save_sessions_state(path=None):
         items = [(k, dict(e)) for k, e in SESSIONS.items() if now - e.get("used", 0) <= idle]
     active_sids = {e["session"] for _, e in items}
     with CREATED_LOCK:
-        retired = sorted(CREATED - active_sids)[-1024:]
-        created = sorted(active_sids | set(retired))
+        retired = [s for s in CREATED if s not in active_sids][-1024:]
+        keep_order = [s for s in CREATED if s in active_sids] + retired
+        CREATED.clear()
+        for s in keep_order:
+            CREATED[s] = None
+        created = list(CREATED.keys())
     entries = []
     for (n, pd, rd), e in items:
         rec = {
@@ -2161,9 +2481,7 @@ def build_delta(body, n):
             continue
         out.append(f"[{role}] {txt}")
     out.append("[ASSISTANT] ")
-    delta = "\n\n".join(out)
-    for rx, rep in SANITIZE:
-        delta = rx.sub(rep, delta)
+    delta = _apply_sanitize("\n\n".join(out))
     delta = strip_routing(delta)
     for name, _, mime in files[:-MAX_FILES]:
         delta = delta.replace(f"[attached file {name} ({mime})]", f"[older attachment {name} ({mime}) not re-sent]")
@@ -2188,6 +2506,9 @@ def reuse(body, model, keys=None, summary=None):
     all_known_ids = [_file_id(m) for m in prior_meta]
     try:
         delta, files = build_delta(body, e["n"])
+        _t_req = getattr(TIMING, "request", None)
+        if _t_req is not None:
+            _t_req.setdefault("prep_done", time.perf_counter())
         _write_debug(HERE / "last_prompt.txt", delta)
         delta_file_tokens = sum(_estimate_file_tokens(f[1], f[2]) for f in files if f[0] not in prior_names)
         if files and prior_file_tokens + delta_file_tokens >= SESSION_FILE_TOKEN_LIMIT:
@@ -2751,6 +3072,20 @@ def doctor(body, model, rounds=3, gone=lambda: False, info=None):
                 else:
                     text = complete(prompt, model, files=files)
             except Blocked:
+                if r == 0 and is_compaction(body) and len(prompt) > SAFE_SIZE:
+                    for cand_b, save_bad in ((body, False), (withhold(body, found), True)):
+                        sb = shrink(cand_b, SAFE_SIZE)
+                        sp, sf = build_prompt(sb)
+                        if len(sp) < len(prompt) and probe(sp, model):
+                            try:
+                                text = complete(sp, model, tries=1, files=sf, fallback=False)
+                                if save_bad:
+                                    with BAD_LOCK:
+                                        BAD.update(out_hash(body["contents"][ci]["parts"][pi]) for ci, pi in found)
+                                        BAD_FILE.write_text(json.dumps(sorted(BAD)))
+                                return text
+                            except Blocked:
+                                pass
                 continue  # more than one bad output: find the next
             with BAD_LOCK:  # saved only once a full answer passed, so a misjudged probe can't stick
                 BAD.update(out_hash(body["contents"][ci]["parts"][pi]) for ci, pi in found)
@@ -3110,6 +3445,10 @@ def _clean_inter_call_gap(seg):
     return s.strip()
 
 
+_REPO_DIR = Path(__file__).resolve().parent
+BADCALLS_DIR = None
+
+
 def to_parts(text):
     calls, cut, bad, bad_names, hit_limit, hit_ui_cut = [], [], 0, [], False, False
     seen_valid, wave_end, truncated_at = False, None, None
@@ -3132,17 +3471,18 @@ def to_parts(text):
             span = text[start:end]
             if "reached my response limit" in span.lower():
                 hit_limit = True
-            elif re.search(r"(?:suggested_questions|\[\[section:)[\"'\\\s]*$", span):
+            elif re.search(r"(?:suggested_questions|\[\[section:)", span[-160:]):
                 hit_ui_cut = True
             log(f"unparseable tool call kept as text: {span[:200]!r}")
-            try:  # whole block, so the cause (truncation, stray fence, bad escape) can be read later
-                d = HERE / "badcalls"
-                d.mkdir(exist_ok=True)
-                (d / f"{time.strftime('%Y%m%d-%H%M%S')}-{threading.get_ident()}.txt").write_text(span, encoding="utf-8")
-                for old in sorted(d.glob("*.txt"))[:-20]:
-                    old.unlink(missing_ok=True)
-            except OSError:
-                pass
+            if BADCALLS_DIR is not None or HERE.resolve() != _REPO_DIR:
+                try:  # whole block, so the cause (truncation, stray fence, bad escape) can be read later
+                    d = Path(BADCALLS_DIR) if BADCALLS_DIR is not None else (HERE / "badcalls")
+                    d.mkdir(parents=True, exist_ok=True)
+                    (d / f"{time.strftime('%Y%m%d-%H%M%S')}-{threading.get_ident()}.txt").write_text(span, encoding="utf-8")
+                    for old in sorted(d.glob("*.txt"))[:-20]:
+                        old.unlink(missing_ok=True)
+                except OSError:
+                    pass
     if seen_valid and truncated_at is None and _clean_inter_call_gap(text[wave_end:]):
         truncated_at = wave_end
     prose = text[:truncated_at] if truncated_at is not None else text
@@ -3265,6 +3605,10 @@ _DELEGATED_TURN0 = re.compile(
     r"(?:^|\n)\s*Act as the [^\n]{1,120}\bsub-agent for this task\b"
     r'|\[T3 Code: the agent in T3 thread "[^"]*" sent this message, not the user\.\]',
 )
+_NATIVE_SUBAGENT_TURN0 = re.compile(
+    r"<SYSTEM_MESSAGE>\s*\[Message\]|\[Message\]\s+timestamp=\S+\s+sender=\S+",
+    re.I,
+)
 
 
 def _is_delegated_subagent(body):
@@ -3272,7 +3616,15 @@ def _is_delegated_subagent(body):
     if not contents:
         return False
     first = "".join(p.get("text", "") for p in contents[0].get("parts", []) if isinstance(p.get("text"), str))
-    return bool(_DELEGATED_TURN0.search(first))
+    return bool(_DELEGATED_TURN0.search(_FENCED_BLOCK_RE.sub("", first)))
+
+
+def _is_native_subagent(body):
+    contents = body.get("contents") or []
+    if not contents:
+        return False
+    first = "".join(p.get("text", "") for p in contents[0].get("parts", []) if isinstance(p.get("text"), str))
+    return bool(_NATIVE_SUBAGENT_TURN0.search(_FENCED_BLOCK_RE.sub("", first)))
 
 
 def _closing_turn_token(body):
@@ -3320,7 +3672,7 @@ def trim_restatement(text, body):
     if said < 300:
         return text
     if streak >= 3:
-        return END_TURN
+        return _closing_turn_token(body)
     if unfinished:
         return text
     if CALL_BLOCK.sub("", text).strip() or (text and stale_checklist(text, body)):
@@ -3523,6 +3875,34 @@ def _resp_details(resp):
     return txt, is_err, status
 
 
+def _unwrap_mcp_call(name, args):
+    base_name = name
+    if isinstance(name, str) and name.startswith("mcp_"):
+        for _suf in ("call_mcp_tool", "tool_call", "delegate_task", "task_status", "task_cancel", "t3_thread_wait"):
+            if name.endswith("_" + _suf):
+                base_name = _suf
+                break
+    if base_name not in ("call_mcp_tool", "tool_call", "delegate_task", "task_status", "task_cancel", "t3_thread_wait"):
+        return None, {}
+    if base_name in ("delegate_task", "task_status", "task_cancel", "t3_thread_wait"):
+        inner_tool, inner_args = base_name, args
+    elif base_name == "tool_call":
+        inner_tool, inner_args = args.get("name"), args.get("arguments") or args.get("args") or {}
+    else:
+        tname = args.get("ToolName") or args.get("tool_name") or args.get("name")
+        targs = args.get("Arguments") or args.get("arguments") or {}
+        if tname == "tool_call" and isinstance(targs, dict):
+            inner_tool, inner_args = targs.get("name"), targs.get("arguments") or targs.get("args") or {}
+        else:
+            inner_tool, inner_args = tname, targs if isinstance(targs, dict) else {}
+    if isinstance(inner_tool, str) and inner_tool.startswith("mcp_"):
+        for _suf in ("delegate_task", "task_status", "task_cancel", "t3_thread_wait"):
+            if inner_tool.endswith("_" + _suf):
+                inner_tool = _suf
+                break
+    return inner_tool, (inner_args if isinstance(inner_args, dict) else {})
+
+
 def awaited_async_in_last_batch(body):
     """True when the current turn has a live async launch or status check awaiting reactive wakeup."""
     contents = body.get("contents") or []
@@ -3578,14 +3958,37 @@ def awaited_async_in_last_batch(body):
                 used_fc.add(id(fc))
             args = (fc.get("args") if isinstance(fc, dict) else None) or {}
             args = args if isinstance(args, dict) else {}
-            if name == "manage_task" and args.get("Action") == "kill" and args.get("TaskId"):
-                woken_senders.add(str(args["TaskId"]))
+            if name == "manage_task" and args.get("TaskId"):
+                act = args.get("Action")
+                if act == "kill":
+                    woken_senders.add(str(args["TaskId"]))
+                elif act == "status" and not re.search(r"\bstatus:\s*running\b", txt, re.I) and (
+                    status in ASYNC_DONE_STATUS
+                    or re.search(r"\bstatus:\s*(?:done|completed|failed|error|cancelled|canceled|killed|terminated)\b", txt, re.I)
+                ):
+                    woken_senders.add(str(args["TaskId"]))
             if name == "manage_subagents":
                 if args.get("Action") == "kill_all":
                     paired.clear()
                 elif args.get("Action") == "kill":
                     for cid in args.get("ConversationIds") or ():
                         woken_senders.add(str(cid))
+            p_tool, p_args = _unwrap_mcp_call(name, args)
+            if p_tool == "task_cancel" and p_args.get("taskId"):
+                cancel_err = (
+                    (isinstance(resp, dict) and (resp.get("isError") is True or resp.get("ok") is False or bool(resp.get("error"))))
+                    or status in ("error", "failed", "rejected", "denied", "invalid")
+                    or bool(txt and ASYNC_ERR_TEXT.search(txt))
+                )
+                if not cancel_err:
+                    woken_senders.add(str(p_args["taskId"]))
+            elif p_tool in ("task_status", "t3_thread_wait"):
+                m_done = re.search(r'"(?:workState|status)"\s*:\s*"([^"]+)"', txt)
+                st_done = m_done.group(1).lower() if m_done else ""
+                if (status in ASYNC_DONE_STATUS or st_done in ASYNC_DONE_STATUS) and st_done not in ASYNC_LIVE_STATUS:
+                    for _tk in (p_args.get("taskId"), p_args.get("threadId"), resp.get("taskId") if isinstance(resp, dict) else None):
+                        if _tk:
+                            woken_senders.add(str(_tk))
             paired.append((name, args, resp, txt, is_err, status))
         pending_calls = []
     for name, args, resp, txt, is_err, status in paired:
@@ -3638,31 +4041,8 @@ def awaited_async_in_last_batch(body):
                     and "Completion wakes this thread" in txt
                     and not re.search(r'"mode"\s*:\s*"sync"', cmd_line, re.I)):
                 return True
-        base_name = name
-        if isinstance(name, str) and name.startswith("mcp_"):
-            for _suf in ("call_mcp_tool", "tool_call", "delegate_task", "task_status", "task_cancel", "t3_thread_wait"):
-                if name.endswith("_" + _suf):
-                    base_name = _suf
-                    break
-        if base_name in ("call_mcp_tool", "tool_call", "delegate_task", "task_status", "task_cancel", "t3_thread_wait"):
-            if base_name in ("delegate_task", "task_status", "task_cancel", "t3_thread_wait"):
-                inner_tool, inner_args = base_name, args
-            elif base_name == "tool_call":
-                inner_tool, inner_args = args.get("name"), args.get("arguments") or args.get("args") or {}
-            else:
-                tname = args.get("ToolName") or args.get("tool_name") or args.get("name")
-                targs = args.get("Arguments") or args.get("arguments") or {}
-                if tname == "tool_call" and isinstance(targs, dict):
-                    inner_tool, inner_args = targs.get("name"), targs.get("arguments") or targs.get("args") or {}
-                else:
-                    inner_tool, inner_args = tname, targs if isinstance(targs, dict) else {}
-            if isinstance(inner_tool, str) and inner_tool.startswith("mcp_"):
-                for _suf in ("delegate_task", "task_status", "task_cancel", "t3_thread_wait"):
-                    if inner_tool.endswith("_" + _suf):
-                        inner_tool = _suf
-                        break
-            if not isinstance(inner_args, dict):
-                inner_args = {}
+        inner_tool, inner_args = _unwrap_mcp_call(name, args)
+        if inner_tool is not None or (isinstance(name, str) and (name in ("call_mcp_tool", "tool_call") or name.endswith(("_call_mcp_tool", "_tool_call")))):
             if inner_tool == "task_cancel" and inner_args.get("taskId"):
                 woken_senders.add(str(inner_args["taskId"]))
                 continue
@@ -4084,6 +4464,7 @@ _REAL_ASSIST = assist
 
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
 
     def log_message(self, fmt, *a):
         if "/health" not in self.path:  # the tray polls every few seconds
@@ -4117,17 +4498,46 @@ class H(BaseHTTPRequestHandler):
             return
         path = self.path.split("?")[0].rstrip("/")
         if path.startswith("/inflight/"):
-            with INFLIGHT_LOCK:
-                busy_n = INFLIGHT.get(path[10:], 0)
-            return self.send_json(200, {"busy": busy_n})
+            return self.send_json(200, inflight_detail(path[10:]))
         if path in ("", "/health"):
-            with INFLIGHT_LOCK:
+            global _LAST_WARM_SESSIONS
+            if INFLIGHT_LOCK.acquire(timeout=0.02):
+                try:
+                    state = dict(STATE)
+                    conv_snap = {
+                        "busy_subagents": BUSY_SUBAGENTS,
+                        "inflight_tags": dict(INFLIGHT),
+                        "tag_conversations": {k: list(v) for k, v in TAG_CONVS.items()},
+                        "inflight_conversations": {k: dict(v) for k, v in INFLIGHT_CONVS.items()},
+                        "recent_conversations": {k: dict(v) for k, v in RECENT_CONVS.items()},
+                    }
+                finally:
+                    INFLIGHT_LOCK.release()
+            else:
                 state = dict(STATE)
-            with PREFIX_LOCK:
-                usage = dict(USAGE)
-            return self.send_json(200, {**state, **usage, **latency_snapshot(), "version": VERSION,
-                                        "uptime": int(time.time() - state["started"]),
-                                        "port": PORT, "app_url": APP_URL, "dir": str(HERE)})
+                conv_snap = dict(_LAST_HEALTH_CONVS)
+            if PREFIX_LOCK.acquire(timeout=0.02):
+                try:
+                    usage = dict(USAGE)
+                finally:
+                    PREFIX_LOCK.release()
+            else:
+                usage = {k: USAGE[k] for k in ("est_usd", "est_low", "est_high", "est_input", "est_cached", "est_output")}
+            if SESS_LOCK.acquire(timeout=0.02):
+                try:
+                    warm_sessions = len(SESSIONS)
+                    _LAST_WARM_SESSIONS = warm_sessions
+                finally:
+                    SESS_LOCK.release()
+            else:
+                warm_sessions = _LAST_WARM_SESSIONS
+            return self.send_json(200, {
+                **state, **usage, **conv_snap,
+                "warm_sessions": warm_sessions,
+                "version": VERSION,
+                "uptime": int(time.time() - state["started"]),
+                "port": PORT, "app_url": APP_URL, "dir": str(HERE),
+            })
         info = lambda k: {"name": f"models/{k}", "displayName": MODELS[k], "baseModelId": k,
                           "inputTokenLimit": int(load_config()["context_tokens"]), "outputTokenLimit": 65536,
                           "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]}
@@ -4182,7 +4592,11 @@ class H(BaseHTTPRequestHandler):
                          busy=STATE["busy"] + 1)
         tag = re.match(r"/s/([\w-]+)/", path)
         tag = tag[1] if tag else None
+        cid = _extract_conv_id(body)
+        is_sub = bool(_is_delegated_subagent(body) or _is_native_subagent(body))
         inflight(tag, 1)
+        _track_conv_start(cid, tag, model, is_sub)
+        stop_kind, resp_tool_calls = "error", 0
         kept = {}
         is_sse = verb == "streamGenerateContent" and "alt=sse" in self.path
         sse_started = False
@@ -4307,8 +4721,9 @@ class H(BaseHTTPRequestHandler):
                         except Blocked:
                             if summary and len(q) > SAFE_SIZE and web_model(model) == FALLBACK and fb_prompt is not None and not result_spots(b):
                                 sq, sf = fb_prompt()
-                                t = complete(sq, FALLBACK, tries=2, files=sf, out=out, fallback=False)
-                                return t, shrink(b, SAFE_SIZE), sq
+                                if len(sq) < len(q):
+                                    t = complete(sq, FALLBACK, tries=2, files=sf, out=out, fallback=False)
+                                    return t, shrink(b, SAFE_SIZE), sq
                             if limit < limit0:  # a block is an answer: this size went through
                                 _ensure_usage_keys()
                                 record_limit(original, model, limit, usage_key_map)
@@ -4330,6 +4745,7 @@ class H(BaseHTTPRequestHandler):
                         kept["file_tokens"] = timing.get("session_file_tokens", 0)
                     else:  # a cut chat is kept too: the next fresh step would cut the same outputs again
                         prompt, files = build_prompt(body)
+                        timing.setdefault("prep_done", time.perf_counter())
                         full = prompt
                         text, body, prompt = fresh(body, out=kept if keep else None, built=(prompt, files))
                 except Blocked:  # never end the user's session on a block: withhold the newest output, else explain
@@ -4361,11 +4777,12 @@ class H(BaseHTTPRequestHandler):
                                 log(f"{model}: doctor could not clear compaction block; shrinking from {len(cur_p):,} to <= {SAFE_SIZE:,}")
                                 sb = shrink(body, SAFE_SIZE)
                                 sp, sf = build_prompt(sb)
-                                try:
-                                    text = complete(sp, FALLBACK, tries=2, files=sf, fallback=False)
-                                    body, prompt = sb, sp
-                                except Blocked:
-                                    pass
+                                if len(sp) < len(cur_p):
+                                    try:
+                                        text = complete(sp, FALLBACK, tries=2, files=sf, fallback=False)
+                                        body, prompt = sb, sp
+                                    except Blocked:
+                                        pass
                         if text is None and info.get("error"):
                             log(f"{model}: filter recovery cut short ({info['error']}); answered with a note")
                             text = RECOVERY_CUT
@@ -4477,6 +4894,8 @@ class H(BaseHTTPRequestHandler):
                 usage_keys = prefix_keys(original, model, range(1, len(original.get("contents", [])) + 1))
             billed = not short_circuit and (timing["attempts"] > 0 or assist is not _REAL_ASSIST)
             out = gemini_response(text, model, full, summary=summary, keys=usage_keys, bill=billed)
+            resp_tool_calls = sum("functionCall" in p for p in out["candidates"][0]["content"]["parts"])
+            stop_kind = "tool_call" if resp_tool_calls > 0 else "end_turn"
             if kept.get("session") and not keep:  # a summary answered in a kept chat: that chat is done
                 discard(kept.pop("session"))
             if kept.get("session"):
@@ -4501,6 +4920,8 @@ class H(BaseHTTPRequestHandler):
                     usage_keys = prefix_keys(original, model, range(1, len(original.get("contents", [])) + 1))
                 billed = timing["attempts"] > 0 or assist is not _REAL_ASSIST
                 out = gemini_response(text, model, full, keys=usage_keys, bill=billed)
+                resp_tool_calls = 0
+                stop_kind = "end_turn"
             else:
                 with INFLIGHT_LOCK:
                     STATE.update(errors=STATE["errors"] + 1, last_error=f"{time.strftime('%H:%M:%S')} {e}"[:300])
@@ -4511,6 +4932,8 @@ class H(BaseHTTPRequestHandler):
             with INFLIGHT_LOCK:
                 STATE["busy"] -= 1
             inflight(tag, -1)  # before replying, so the T3 shim's keepalive stops even if the reply write stalls
+            _track_conv_end(cid, tag, model, is_sub, stop_kind, tool_calls=resp_tool_calls,
+                            is_side_call=(not main_step and not summary))
         if fail:
             if sse_started:
                 try:
@@ -4524,7 +4947,8 @@ class H(BaseHTTPRequestHandler):
             return self.send_json(502, fail)
         parts = out["candidates"][0]["content"]["parts"]
         finished = time.perf_counter()
-        prep_s = max(0.0, t0 - started)
+        prep_end = timing.get("prep_done") or t0
+        prep_s = max(0.0, prep_end - started)
         post_stream_s = max(0.0, finished - stream_end)
         lat = record_step_latency(
             prep_s, post_stream_s, started=started,
@@ -4789,7 +5213,7 @@ def setup_t3():
 
 
 def main():
-    global AUTH, SESSION_POOL, SESSIONS_FILE
+    global AUTH, SESSION_POOL, SESSIONS_FILE, BADCALLS_DIR
     cmd = sys.argv[1] if len(sys.argv) > 1 else "serve"
     if cmd == "shim":
         return shim(sys.argv[2:])
@@ -4826,11 +5250,13 @@ def main():
         return
     try:  # bind before opening the browser: a second copy exits here instead of fighting over the profile
         ThreadingHTTPServer.allow_reuse_address = False  # on Windows reuse lets two servers share a port
-        ThreadingHTTPServer.request_queue_size = 128  # default 5: 20+ agents connecting at once could be refused
+        ThreadingHTTPServer.daemon_threads = True
+        ThreadingHTTPServer.request_queue_size = 512  # default 5: 30-90+ agents + /health probes connecting at once
         server = ThreadingHTTPServer(("127.0.0.1", PORT), H)
     except OSError:
         return log(f"port {PORT} is already in use (connector already running?); exiting")
     SESSIONS_FILE = HERE / "sessions_state.json"
+    BADCALLS_DIR = HERE / "badcalls"
     restored = load_sessions_state()
     if restored:
         log(f"restored {restored} warm session(s)")
@@ -4840,7 +5266,7 @@ def main():
     log(f"gemproxy listening on http://127.0.0.1:{PORT}")
     threading.Thread(target=reap_sessions, daemon=True).start()
     try:
-        server.serve_forever()
+        server.serve_forever(poll_interval=0.05)
     finally:
         save_sessions_state()
         SESSION_POOL.shutdown()
