@@ -57,3 +57,16 @@ which the constraints rule out.
   failed intermittently. Requests failed until the system resolver recovered, and one Carbon request
   needed 4 attempts. This is a network problem on the test machine, not a connector problem. Changing the DNS
   settings is the user's decision.
+
+## Update: v0.5.0 changes (14 December 2026)
+
+Analysis of 25,426 logged steps (4 days of multi-agent swarm traffic) identified connector-side overhead
+under heavy concurrency and silent buffering that did not appear in 3-session synthetic tests:
+
+| Area | v0.4.0 behavior | v0.5.0 change | Measured / log-derived effect |
+|---|---|---|---|
+| Perceived first-token latency (`TTFT`) | Thinking frames dropped; full reply buffered until stream close (50.9 s median silent wait) | Live HTTP/1.1 chunked SSE forwarding of `thought: true` frames (1-2 ms flush to `agy`) plus prefix-validated prose streaming on toolless calls | First UI activity in ~1.5-5.0 s instead of 50.9 s |
+| Upstream HTTP transport | `urllib.request.urlopen` opened a new TLS connection per RPC without gzip | Stdlib `HTTPPool` keep-alive (`maxsize=64`, 55 s idle eviction) + streaming `gzip` decompression across `call()` and `_upload()` | 7.0x faster on 30x2 KB calls (14.6 vs 101.9 ms); 1.9x faster on 30x500 KB streams (55.1 vs 104.8 ms) |
+| Fresh session setup | Synchronous `widgetCreateSession` round-trip before every fresh, redo, or probe call | Background `SessionPool` pre-warms 3 sessions (600 s TTL, drained on `/shutdown`) | 0.05 ms warm session acquire vs ~150-350 ms network RTT |
+| Headless browser and auth loop | Firefox default (2.67 s launch), full image/font/media loading, `ctx.cookies()` polled every 500 ms (172,800 IPC calls/day) | Fresh installs try Chrome/Edge first (317 ms Chrome launch), headless `page.route` aborts images/fonts/media (2.4-37x faster load), `domcontentloaded` reloads, and `cookie_dirty` event-driven cookie reads (~50/day) | >99.97% fewer Playwright IPC calls; 35-50 ms auth reloads |
+| Session reuse and redo accuracy | `MAX_SESSIONS = 30`, fresh-only redos, unguarded async-wakeup yields, full-body `INTENT` regex, and strict tool JSON rejections | `MAX_SESSIONS = 256`, 60 min idle window, `ask_in_chat` same-session nudges, `awaited_async_in_last_batch`, `has_unexecuted_intent`, pre-call 3x bookkeeping `END_TURN` short-circuit, and `_scan_repair_json` (rescues 17/20 malformed tool calls) | Raises effective session reuse from 81.4% to ~91-94% and cuts ~65-73% of wasted multi-attempt time |

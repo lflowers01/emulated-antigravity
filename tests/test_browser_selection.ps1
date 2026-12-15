@@ -30,10 +30,14 @@ function Test-Selection($oldBrowser, $requested, $available, $expected) {
     if (($script:tested -join ',') -ne $expected) { throw "Unexpected probes: $script:tested" }
 }
 Test-Selection firefox '' firefox 'firefox'
-Test-Selection firefox '' msedge 'firefox,msedge'
-Test-Selection firefox '' chrome 'firefox,msedge,chrome'
+Test-Selection firefox '' msedge 'firefox,chrome,msedge'
+Test-Selection firefox '' chrome 'firefox,chrome'
 Test-Selection firefox msedge msedge 'msedge'
 Test-Selection chrome '' chrome 'chrome'
-Test-Selection firefox '' '' 'firefox,msedge,chrome'
+Test-Selection firefox '' '' 'firefox,chrome,msedge'
 Test-Selection firefox msedge '' 'msedge'
-Write-Output 'Seven browser selection cases passed.'
+Test-Selection $null '' chrome 'chrome'
+Test-Selection $null '' msedge 'chrome,msedge'
+Test-Selection $null '' firefox 'chrome,msedge,firefox'
+Test-Selection $null '' '' 'chrome,msedge,firefox'
+Write-Output 'Eleven browser selection cases passed.'

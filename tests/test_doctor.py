@@ -85,8 +85,9 @@ print("probe without fallback OK")
 
 # the same bad output read twice: one search covers both copies
 reset(["POISON-A"])
-assert g.doctor(body(["a", "POISON-A", "b", "POISON-A", "c"]), "m") == "fine reply" and len(g.BAD) == 1
-assert len(calls) <= 6, len(calls)
+_r = g.doctor(body(["a", "POISON-A", "b", "POISON-A", "c"]), "m")
+assert _r == "fine reply" and len(g.BAD) == 1, (_r, g.BAD, calls)
+assert len(calls) <= 8, len(calls)  # 2 probes a step (the loser may start before it is stopped) + check + answer
 print("re-read copies withheld together OK")
 
 # a probe stops reading once it's clearly an answer (doesn't wait out a long reply), and its chat is closed
@@ -243,7 +244,7 @@ print("network blip mid-search retried; cut-short search reported OK")
 reset(["POISON-A"])
 alive = [0]
 def hang(prompt, model=None, files=(), **kw):
-    if "probe" in threading.current_thread().name and any(p in prompt for p in POISON):
+    if any(p in prompt for p in POISON):  # a block that never comes: only a stop ends it
         alive[0] += 1
         try:
             for _ in range(200):  # 10 s of thinking frames unless stopped
@@ -279,3 +280,47 @@ for n in g.NOTES:
 assert g.TRANSIENT.search("widgetStreamAssist 429: quota") and g.TRANSIENT.search("widgetStreamAssist 504: x")
 assert not g.TRANSIENT.search("widgetStreamAssist 400: bad request")
 print("deadline re-raised, notes not redone, 429 transient OK")
+
+# blocks come back in seconds and passes take PROBE_PASS: a step whose trigger is in the first half is decided by the
+# fast "second half withheld still blocked" answer instead of waiting out the slow pass (live 12/14: 147 outputs took
+# 6.4 min at ~45 s a level)
+def fast_block_slow_pass(prompt, model=None, files=(), **kw):
+    if any(p in prompt for p in POISON):
+        yield g.BLOCKED
+        return
+    _pause(0.4)
+    yield "fine reply"
+for where in (0, 63):  # trigger always in the first half / always in the second half
+    reset(["POISON-A"])
+    g.assist = fast_block_slow_pass
+    outs = [f"o{i}" for i in range(64)]
+    outs[where] = "POISON-A"
+    t0 = _t.time()
+    assert g.doctor(body(outs), "m") == "fine reply"
+    took = _t.time() - t0
+    print(f"trigger at {where}: {took:.2f}s")
+    # 6 levels. First half: each decided by a fast block (~0 s) -> start check + confirm only (~0.8 s).
+    # Second half: "first half withheld" blocks at once too, so the same.
+    assert took < 1.4, took  # either half: each step ends at the first (fast) block
+# two triggers, one per half: both are found (the fast path keeps h2 out of the way, then narrows it next round)
+reset(["POISON-A", "POISON-B"])
+outs = [f"o{i}" for i in range(16)]
+outs[2], outs[13] = "POISON-A", "POISON-B"
+assert g.doctor(body(outs), "m") == "fine reply"
+g.assist = _fake2
+print("fast-block bisection OK")
+
+# a probe that fails (server error) doesn't end the search when the other half answered
+import concurrent.futures
+def ok_fail(sub, stop=None):
+    if sub == ["a"]:
+        raise RuntimeError("widgetStreamAssist 503: unavailable")
+    return False  # withholding "b" still blocks: something is in "a"
+pool = concurrent.futures.ThreadPoolExecutor(4)
+assert g.pick_half(pool, [], ok_fail, lambda: None, [], ["a"], ["b"]) == (["a"], ["b"])
+try:
+    g.pick_half(pool, [], lambda sub, stop=None: (_ for _ in ()).throw(RuntimeError("both down")), lambda: None, [], ["a"], ["b"])
+    raise AssertionError("both failing must raise")
+except RuntimeError as e:
+    assert "both down" in str(e)
+print("probe failure handled OK")

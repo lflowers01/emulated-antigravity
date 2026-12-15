@@ -106,7 +106,7 @@ Everything runs on your computer. Your sign-in never leaves your PC except to ta
 
 1. Installs Python 3.12 if you don't have 3.10 or newer, using `winget` or else python.org's installer.
 2. Copies this project to `%LOCALAPPDATA%\EmulatedAntigravity`.
-3. Checks Playwright with a temporary browser profile before replacing connector files. By default it tries the configured browser (initially Firefox), then installed Microsoft Edge or Google Chrome.
+3. Checks Playwright with a temporary browser profile before replacing connector files. Existing installs keep their configured browser; fresh installs try Google Chrome, Microsoft Edge, then Playwright Firefox.
 4. Installs the Antigravity CLI with Google's official installer if `agy` is missing.
 5. Writes `bin\agy.cmd` (the launcher runs Python and remains subject to local policy) and builds `EmulatedAntigravityTray.exe` with the C# compiler that comes with Windows. If Windows Application Control blocks the tray app, the connector runs without the tray icon.
 6. Opens the selected browser so you can sign in.
@@ -128,7 +128,7 @@ Everything runs on your computer. Your sign-in never leaves your PC except to ta
   log, open the last prompt, open Gemini Enterprise on the web, and add the provider to T3 Code.
   Below the buttons: *Start with Windows* (on by default), *Reuse web chats (faster)* (on by default: each
   step continues the previous step's web chat and sends only what's new; off resends the whole chat every step),
-  *Drop idle chats after* (default 15 min: a kept chat unused that long is deleted, and the next step starts a fresh
+  *Drop idle chats after* (default 60 min: a kept chat unused that long is deleted, and the next step starts a fresh
   one, which is slower), and *Compact chats near*: a slider or number box
   (10k to 1000k tokens, default 1000k = 1M). Antigravity summarizes a long chat as it gets close to this size, so a lower
   value keeps long chats faster but summarizes older detail. It applies to new chats.
@@ -152,9 +152,10 @@ Everything runs on your computer. Your sign-in never leaves your PC except to ta
 
 ## Good to know
 
-- **Speed:** each agent step takes about 10-40 s, and writing a big file can take 2-3 minutes. Replies arrive
-  whole, not streamed. With *Reuse web chats* on, each step sends only what's new (in a test, 15k-47k chars
-  per step instead of 145k-337k).
+- **Speed:** thinking updates stream live within a few seconds, while tool-enabled steps hold the final reply
+  until tool calls and checks finish (about 10-45 s on a kept chat, 2-3 minutes when writing a big file).
+  With *Reuse web chats* on, each step sends only what's new (up to 256 chats kept at once, with pooled
+  keep-alive connections, gzip streaming, and pre-warmed chats for fresh turns).
   Several sessions can run at once without waiting on each other.
 - **Context:** up to 1M tokens (see *Compact chats near*). Prompts of about 750k tokens were tested. If steps
   drag in a very long chat, lower the compaction size or start a new chat.
@@ -271,8 +272,9 @@ after local preparation. The additional fields use seconds from the beginning of
 the HTTP body read. `prep_s` measures request parsing and prompt preparation,
 `first_upstream_text_s` marks the first visible upstream text across all attempts
 (including discarded answers), and `ready_s` marks the validated response before
-writing it to the client. The client still receives a single completed reply.
-`attempts` counts upstream assistant invocations started. `attempted_chars` sums
+writing the final frame to the client (`streamGenerateContent?alt=sse` streams
+thinking chunks as they arrive, and `fresh_reason` records why a step did not reuse
+a kept chat). `attempts` counts upstream assistant invocations started. `attempted_chars` sums
 their text lengths before attachment processing. Neither field measures billed
 tokens, cache hits, or bytes delivered. Debug snapshots can contain private data.
 Keep the snapshots local.

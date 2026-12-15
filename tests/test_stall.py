@@ -12,7 +12,7 @@ class Slow(http.server.BaseHTTPRequestHandler):
 srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Slow)
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 g.API, g.STALL = f"http://127.0.0.1:{srv.server_port}", 1
-g.AUTH = type("A", (), {"get": lambda self: ({}, "k")})()
+g.AUTH = type("A", (), {"gen": 0, "get": lambda self: ({}, "k")})()
 t = time.time()
 try:
     list(g.iter_json_array(g.call("m", {}, stream=True)))

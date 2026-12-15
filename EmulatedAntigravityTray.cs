@@ -736,7 +736,7 @@ class StatusForm : Form {
         reports.Checked = app.ConfigValue("report_blocks") != "false";
         routing.Checked = app.ConfigValue("hide_routing") != "false";
         if (!idleBox.Focused) {
-            int m; if (!int.TryParse(app.ConfigValue("reuse_idle_minutes"), out m)) m = 15;
+            int m; if (!int.TryParse(app.ConfigValue("reuse_idle_minutes"), out m)) m = 60;
             syncing = true; idleBox.Text = m.ToString(); syncing = false;
         }
         if (!context.Focused && !contextBox.Focused) {  // don't fight the user's drag or typing

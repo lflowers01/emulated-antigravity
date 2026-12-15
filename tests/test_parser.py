@@ -1,7 +1,11 @@
 """Offline check of tool-call parsing (no proxy or sign-in needed): python tests/test_parser.py"""
-import sys, pathlib
+import sys, pathlib, tempfile
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 import gemproxy as g
+_TMP = pathlib.Path(tempfile.mkdtemp())
+g.HERE = _TMP
+g.CONFIG = _TMP / "config.json"
+g.BAD_FILE = _TMP / "bad_outputs.json"
 
 md = '{"Path": "C:\\\\r\\\\README.md", "Content": "# Title\n\n```python\nprint(1)\n```\n\nend"}'
 t = (f'Writing.\n\n```call write_file\n{md}\n```\n```call read_file\n{{"Path": "C:\\Users\\x"}}\n```\n'
@@ -257,3 +261,178 @@ r = g.gemini_response(summ, "m", "x" * 4_000_000, summary=True)
 assert r["candidates"][0]["content"]["parts"] == [{"text": summ}], "summary must pass through untouched"
 assert r["usageMetadata"]["promptTokenCount"] < 510_000, "a summary must not trigger another compaction"
 print("compaction summary ok")
+
+# Conservative JSON repair: unescaped inner quotes, nested markdown fences, trailing commas & Python literals
+inner_q = '```call edit_file\n{"Path": "C:/a.py", "Target": "msg = \"hello\"", "Replacement": "msg = \"world\""}' + '\n```'
+p_iq = g.to_parts(inner_q)
+assert p_iq[0]["functionCall"]["args"] == {"Path": "C:/a.py", "Target": 'msg = "hello"', "Replacement": 'msg = "world"'}, p_iq
+
+nested_fence_iq = (
+    '```call write_file\n'
+    '{"Path": "C:/doc.md", "Overwrite": True, "Content": "# Doc\n```json\n{\"a\": \"b\"}\n```\nShe said "hi" there.",}'
+    '\n```'
+)
+p_nf = g.to_parts(nested_fence_iq)
+assert p_nf[0]["functionCall"]["name"] == "write_file" and 'She said "hi" there.' in p_nf[0]["functionCall"]["args"]["Content"], p_nf
+assert p_nf[0]["functionCall"]["args"]["Overwrite"] is True
+
+# Truncated write_file and unquoted syntax errors MUST stay rejected
+trunc = '```call write_file\n{"Path": "C:/cut.py", "Content": "def f():\n    return "unterminated'
+p_tr = g.to_parts(trunc)
+assert not any("functionCall" in p for p in p_tr) and "Connector note" in p_tr[0]["text"], p_tr
+assert g.loads_lenient('{"a": "say "hi"", "123": "val", "$schema": "s"}') == {"a": 'say "hi"', "123": "val", "$schema": "s"}
+print("lenient inner-quote repair ok")
+
+# HTTPPool keep-alive + streaming gzip (including split 10-byte gzip header) + early close discard
+import gzip, http.client, http.server, threading, time, zlib
+gz_conns = []
+class GzHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def do_POST(self):
+        gz_conns.append(id(self.connection))
+        _ = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        assert "gzip" in (self.headers.get("Accept-Encoding") or "")
+        payload = json.dumps([{"ok": self.path}]).encode()
+        comp = gzip.compress(payload)
+        if self.path == "/split":
+            self.send_response(200)
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            try:
+                for part in (comp[:5], comp[5:10], comp[10:]):
+                    self.wfile.write(f"{len(part):x}\r\n".encode() + part + b"\r\n")
+                    self.wfile.flush()
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            except OSError:
+                return
+        elif self.path == "/multi":
+            multi = gzip.compress(b'[{"a":1},') + gzip.compress(b'{"b":2}]')
+            self.send_response(200)
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(multi)))
+            self.end_headers()
+            self.wfile.write(multi)
+        else:
+            self.send_response(200)
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(comp)))
+            self.end_headers()
+            self.wfile.write(comp)
+
+with http.server.ThreadingHTTPServer(("127.0.0.1", 0), GzHandler) as gz_srv:
+    threading.Thread(target=gz_srv.serve_forever, daemon=True).start()
+    pool = g.HTTPPool(maxsize=8)
+    u_base = f"http://127.0.0.1:{gz_srv.server_port}"
+    b1, _ = pool.request("POST", u_base + "/one", b"{}")
+    r_sp = pool.request("POST", u_base + "/split", b"{}", stream=True)
+    assert list(g.iter_json_array(r_sp)) == [{"ok": "/split"}]
+    b_multi, _ = pool.request("POST", u_base + "/multi", b"{}")
+    assert json.loads(b_multi) == [{"a": 1}, {"b": 2}]
+    assert json.loads(b1) == [{"ok": "/one"}] and len(set(gz_conns)) == 1, gz_conns
+    # Early close before EOF discards socket instead of poisoning pool
+    r_early = pool.request("POST", u_base + "/split", b"{}", stream=True)
+    r_early.close()
+    assert pool._q(("http", "127.0.0.1", gz_srv.server_port)).qsize() == 0, "aborted stream must not return to pool"
+    b3, _ = pool.request("POST", u_base + "/three", b"{}")
+    assert json.loads(b3) == [{"ok": "/three"}] and len(set(gz_conns)) == 2, gz_conns
+    # >=2 (5) peer-closed stale pooled sockets drained cleanly before opening a fresh connection
+    import socket
+    pool.clear()
+    q_stale = pool._q(("http", "127.0.0.1", gz_srv.server_port))
+    for _ in range(5):
+        s_cli, s_srv = socket.socketpair()
+        s_srv.close()
+        c_st = http.client.HTTPConnection("127.0.0.1", gz_srv.server_port, timeout=5)
+        c_st.sock = s_cli
+        q_stale.put((c_st, time.monotonic()))
+    b_st, _ = pool.request("POST", u_base + "/after-stale", b"{}")
+    assert json.loads(b_st) == [{"ok": "/after-stale"}]
+    pool.clear()
+    gz_srv.shutdown()
+print("http pool + streaming gzip ok")
+
+# SessionPool pre-warming, TTL reaping, and clean shutdown
+import time
+sp_created, sp_deleted = [], []
+saved_sp = g.AUTH, g.STATE["status"], g.call, g.CREATED
+g.AUTH = type("ReadyAuth", (), {"ready": threading.Event()})()
+g.AUTH.ready.set()
+g.STATE["status"] = "ready"
+g.CREATED = set()
+def sp_call(method, body, stream=False):
+    if method == "widgetCreateSession":
+        nm = f"sessions/sp-{len(sp_created) + 1}"
+        sp_created.append(nm)
+        return {"session": {"name": nm}}
+    if method == "widgetDeleteSession":
+        sp_deleted.append(body["deleteSessionRequest"]["name"])
+        return {}
+    return {}
+g.call = sp_call
+try:
+    sp = g.SessionPool(target=3, ttl=60.0)
+    sp.start()
+    deadline = time.time() + 3
+    while len(sp_created) < 3 and time.time() < deadline:
+        time.sleep(0.02)
+    t0 = time.perf_counter()
+    s_a, s_b = sp.acquire(), sp.acquire()
+    acq_ms = (time.perf_counter() - t0) * 1000
+    assert s_a != s_b and acq_ms < 20, (s_a, s_b, acq_ms)
+    sp.shutdown(timeout=2.0)
+    assert not (g.CREATED - {s_a, s_b}), (g.CREATED, sp_deleted)
+finally:
+    g.AUTH, g.STATE["status"], g.call, g.CREATED = saved_sp
+print("session pool ok")
+
+# Live SSE thought:True chunks + ProseStreamer over HTTP/1.1 keep-alive
+sse_frames = [
+    {"streamAssistResponse": {"answer": {"replies": [{"groundedContent": {"content": {"text": "Thinking step 1...", "thought": True}}}]}}},
+    {"streamAssistResponse": {"answer": {"replies": [{"groundedContent": {"content": {"text": "Hello! I'm Antigravity.\n\n"}}}]}}},
+    {"streamAssistResponse": {"answer": {"replies": [{"groundedContent": {"content": {"text": "Plain streamed answer.\n\nMore text till the end."}}}]}}},
+]
+saved_sse = g.call, g.discard
+g.call = lambda m, b, stream=False: {"session": {"name": "s-sse"}} if m == "widgetCreateSession" else io.BytesIO(json.dumps(sse_frames).encode())
+g.discard = lambda n: None
+try:
+    with g.ThreadingHTTPServer(("127.0.0.1", 0), g.H) as sse_srv:
+        threading.Thread(target=sse_srv.serve_forever, daemon=True).start()
+        hc = http.client.HTTPConnection(*sse_srv.server_address, timeout=10)
+        hc.request("POST", "/v1beta/models/gemini-4-carbon:streamGenerateContent?alt=sse",
+                   json.dumps({"contents": [{"role": "user", "parts": [{"text": "explain clearly"}]}]}),
+                   {"Content-Type": "application/json"})
+        hr = hc.getresponse()
+        raw_sse = hr.read().decode("utf-8")
+        events = [json.loads(blk[6:]) for blk in raw_sse.split("\r\n\r\n") if blk.startswith("data: ")]
+        assert any(p.get("thought") is True and "Thinking step 1" in p.get("text", "")
+                   for ev in events for p in ev["candidates"][0]["content"]["parts"]), events
+        non_thought = "".join(p.get("text", "") for ev in events
+                              for p in ev["candidates"][0]["content"]["parts"] if not p.get("thought"))
+        assert non_thought == "Plain streamed answer.\n\nMore text till the end.", repr(non_thought)
+        assert events[-1]["candidates"][0].get("finishReason") == "STOP"
+        # Verify persistent HTTP/1.1 socket stays open for a second request
+        hc.request("GET", "/health")
+        assert hc.getresponse().status == 200
+        hc.close()
+        sse_srv.shutdown()
+finally:
+    g.call, g.discard = saved_sse
+
+# Double-greeting prefix parity between ProseStreamer and gemini_response (count=1)
+dbl_em = []
+ps_dbl = g.ProseStreamer(dbl_em.append, enabled=True, keep_greeting=False)
+raw_dbl = "Hello! I'm Antigravity.\n\nHello! I'm Antigravity. " + ("word " * 100)
+ps_dbl.feed(raw_dbl)
+final_dbl = g.gemini_response(raw_dbl, "gemini-4-carbon", prompt="[USER] hi")["candidates"][0]["content"]["parts"][0]["text"]
+assert ps_dbl.emitted_text and final_dbl.startswith(ps_dbl.emitted_text), (ps_dbl.emitted_text, final_dbl)
+for p2_tail in ("\n\nHello! I'm Antigravity. Second paragraph.", "\n\nI will transfer this to the file and coding agent.\nSecond paragraph."):
+    ps_p2 = g.ProseStreamer([].append, enabled=True, keep_greeting=False)
+    c_p1 = "First paragraph with enough text to clear prefix.\n\n" + ("B" * 40)
+    ps_p2.feed(c_p1)
+    ps_p2.feed(p2_tail)
+    fin_p2 = g.gemini_response(c_p1 + p2_tail, "gemini-4-carbon", prompt="[USER] hi")["candidates"][0]["content"]["parts"][0]["text"]
+    assert ps_p2.emitted_text and fin_p2.startswith(ps_p2.emitted_text), (ps_p2.emitted_text, fin_p2)
+print("live sse thought + prose streaming ok")

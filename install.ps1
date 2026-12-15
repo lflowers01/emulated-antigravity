@@ -87,7 +87,7 @@ if ($env:EMULATED_ANTIGRAVITY_UPDATE -ne '1' -and $PSScriptRoot -and (Test-Path 
 Step "Testing the connector browser in a temporary profile"
 $cfgPath = Join-Path $Dir 'config.json'
 $previous = if (Test-Path $cfgPath) { Get-Content $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json }
-$oldBrowser = if ($previous.browser) { $previous.browser } else { 'firefox' }
+$oldBrowser = if ($previous.browser) { $previous.browser } elseif (Test-Path (Join-Path $Dir 'profile')) { 'firefox' } elseif (Test-Path (Join-Path $Dir 'profile-chrome')) { 'chrome' } elseif (Test-Path (Join-Path $Dir 'profile-msedge')) { 'msedge' } else { $null }
 $requested = $env:EMULATED_ANTIGRAVITY_BROWSER
 $validBrowsers = @('firefox', 'msedge', 'chrome')
 if ($requested -and $requested -cnotin $validBrowsers) { Fail "Choose firefox, msedge or chrome." }
@@ -95,8 +95,9 @@ if ($requested -and $requested -cnotin $validBrowsers) { Fail "Choose firefox, m
 if ($LASTEXITCODE -ne 0) { Fail "pip install playwright imageio-ffmpeg failed" }
 
 function Select-ConnectorBrowser {
-    # Respect an explicit choice. Otherwise retain a working profile, then test installed channels.
-    $order = if ($requested) { @($requested) } else { @($oldBrowser, 'msedge', 'chrome', 'firefox') | Select-Object -Unique }
+    # Respect an explicit choice. Otherwise retain a working profile, or prefer Chrome/Edge before Firefox on fresh installs.
+    $defaultOrder = if ($oldBrowser) { @($oldBrowser, 'chrome', 'msedge', 'firefox') } else { @('chrome', 'msedge', 'firefox') }
+    $order = if ($requested) { @($requested) } else { $defaultOrder | Select-Object -Unique }
     foreach ($candidate in $order) {
         if ($candidate -cnotin $validBrowsers) { continue }
         if ($candidate -eq 'firefox') {
@@ -187,7 +188,8 @@ import json, sys, pathlib
 f = pathlib.Path(sys.argv[1])
 try: c = json.loads(f.read_text(encoding="utf-8"))
 except Exception: c = {}
-if c.get("browser", "firefox") != sys.argv[4]:
+old = sys.argv[5] if len(sys.argv) > 5 and sys.argv[5] else c.get("browser")
+if old and old != sys.argv[4]:
     c["app_url"] = None
 c.update(python=sys.argv[2], agy=sys.argv[3], browser=sys.argv[4])
 c.setdefault("full_access", True)  # terminal agent runs tools without approval prompts; set false to be asked
@@ -196,14 +198,15 @@ f.write_text(json.dumps(c, indent=2), encoding="utf-8")
 # run from a file: Windows PowerShell 5.1 strips the double quotes from a script passed with -c
 $cfgFile = Join-Path $env:TEMP 'emulated-antigravity-config.py'
 Set-Content -Path $cfgFile -Value $cfgScript -Encoding ASCII
-& $Python $cfgFile (Join-Path $Dir 'config.json') $Python $Agy $browser
+$oldBrowserArg = if ($oldBrowser) { $oldBrowser } else { '' }
+& $Python $cfgFile (Join-Path $Dir 'config.json') $Python $Agy $browser $oldBrowserArg
 $cfgExit = $LASTEXITCODE
 Remove-Item $cfgFile -ErrorAction SilentlyContinue
 if ($cfgExit -ne 0) { Fail "writing config.json failed" }
 
 # --- 8. Sign in ----------------------------------------------------------------------------
 $profileDir = if ($browser -eq 'firefox') { 'profile' } else { "profile-$browser" }
-if ($browser -ne $oldBrowser -or -not $previous.app_url -or -not (Test-Path (Join-Path $Dir $profileDir))) {
+if (($oldBrowser -and $browser -ne $oldBrowser) -or -not $previous.app_url -or -not (Test-Path (Join-Path $Dir $profileDir))) {
     Step "Sign in: a $browser window will open. Sign in with your Purdue account (Gemini Enterprise)."
     & $Python (Join-Path $Dir 'gemproxy.py') login
     if ($LASTEXITCODE -ne 0) { Write-Host "    Sign-in didn't finish. You can do it later from the tray icon: Sign in / switch account." -ForegroundColor Red }

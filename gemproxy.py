@@ -13,7 +13,7 @@ as ```call code blocks, because the web backend has no function calling.
   python gemproxy.py agy [args]       # run the real agy against the proxy (what bin\agy.cmd does)
   python gemproxy.py shim <agy> ...   # internal: ACP model-list translator used by the launcher
 """
-import base64, codecs, functools, hashlib, mimetypes, json, os, re, select, shutil, socket, sys, threading, time, queue, urllib.request, urllib.error
+import base64, codecs, collections, functools, hashlib, io, mimetypes, json, os, re, select, shutil, socket, ssl, sys, threading, time, queue, urllib.parse, urllib.request, urllib.error, zlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -31,7 +31,7 @@ DEFAULTS = {
     "delete_chats": True,  # delete each agent step's temporary web chat afterwards (tray checkbox)
     "context_tokens": 1000000,  # window reported to Antigravity; it compacts (summarizes) as a chat nears it (tray slider)
     "reuse_sessions": True,  # keep a step's web chat and send only what's new next step (much faster in long chats)
-    "reuse_idle_minutes": 15,  # a kept chat unused this long is dropped (and deleted); the next step starts fresh
+    "reuse_idle_minutes": 60,  # a kept chat unused this long is dropped (and deleted); the next step starts fresh
     "report_blocks": True,
     "hide_routing": True,  # cut Gemini Enterprise's "I will transfer ... to the file and coding agent" notes (tray checkbox)  # tray offers to file a GitHub issue when a step stays blocked after every recovery
 }
@@ -87,11 +87,24 @@ def inflight(tag, n):
 TIMING = threading.local()
 
 
+def set_fresh_reason(reason, overwrite=False):
+    t = getattr(TIMING, "request", None)
+    if t is not None and (overwrite or not t.get("fresh_reason")):
+        t["fresh_reason"] = reason
+
+
 def log(msg):
     sys.stderr.write(f"[gemproxy {time.strftime('%H:%M:%S')}] {msg}\n")
 
 
 # ---------------------------------------------------------------- browser auth
+CHROMIUM_HEADLESS_ARGS = (
+    "--disable-gpu", "--disable-extensions", "--disable-background-networking",
+    "--disable-component-update", "--disable-sync", "--mute-audio",
+    "--no-first-run", "--no-default-browser-check",
+)
+
+
 def launch_browser(p, browser, profile, headless, **options):
     """Use a connector-owned directory, never the user's regular browser profile."""
     if browser not in PROFILE_DIRS:
@@ -148,7 +161,8 @@ class Auth:
             while True:  # relaunch on show/hide, or if someone closes the visible window
                 for attempt in range(6):  # right after a restart the old browser may still hold the profile
                     try:
-                        ctx = launch_browser(p, BROWSER, PROFILE, self.headless)
+                        extra = {"args": list(CHROMIUM_HEADLESS_ARGS)} if self.headless and BROWSER != "firefox" else {}
+                        ctx = launch_browser(p, BROWSER, PROFILE, self.headless, **extra)
                         break
                     except Exception as e:
                         if attempt == 5 or any(s in str(e).lower() for s in
@@ -169,34 +183,70 @@ class Auth:
         """Keep the web app open and harvest its auth. Returns when the browser should be relaunched.
         Requests keep using the last captured headers meanwhile, so show/hide doesn't interrupt anything."""
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        cookie_dirty = [True]
+        if self.headless and hasattr(page, "route"):
+            page.route("**/*", lambda route: route.abort()
+                       if route.request.resource_type in ("image", "media", "font") else route.continue_())
 
         def on_req(req):
             if "discoveryengine" in req.url and "authorization" in req.headers:
+                old = (self.headers or {}).get("authorization")
                 self.headers = {k: v for k, v in req.headers.items() if k in KEEP}
                 m = re.search(r"[?&]key=([^&]+)", req.url)
                 self.key = m.group(1) if m else self.key
+                # new headers: a changed token, or the first ones after a reload asked for by a 401 (the page's own
+                # polls resend the same token and aren't news). Requests that got a 401 on older ones retry with these.
+                if self.headers.get("authorization") != old or self.reloading:
+                    self.reloading = False
+                    self.gen += 1
+                    cookie_dirty[0] = True
                 self.ready.set()
 
         page.on("request", on_req)
+        if hasattr(page, "route"):
+            page.on("response", lambda r: any(k.lower() == "set-cookie" for k in (getattr(r, "headers", None) or ()))
+                    and cookie_dirty.__setitem__(0, True))
+            if hasattr(page, "main_frame"):
+                page.on("framenavigated", lambda f: f == page.main_frame and cookie_dirty.__setitem__(0, True))
         page.goto(APP_URL)
-        last, seen = time.time(), False
+        last, seen, reloaded = time.time(), False, -1
         while True:
-            try:
-                cmd = self.cmds.get_nowait()
-            except queue.Empty:
-                cmd = None
-            if cmd in ("show", "hide"):
-                if self.headless != (cmd == "hide"):
-                    self.headless = cmd == "hide"
-                    return
-                continue
+            cmds = []  # all queued at once: a burst of stale refreshes must not cost 0.5 s each
+            while True:
+                try:
+                    cmds.append(self.cmds.get_nowait())
+                except queue.Empty:
+                    break
+            show = [c for c in cmds if c in ("show", "hide")]
+            if show and self.headless != (show[-1] == "hide"):
+                self.headless = show[-1] == "hide"
+                for c in cmds:  # the relaunched browser still owes these requests a reload
+                    if c not in ("show", "hide"):
+                        self.cmds.put(c)
+                return
+            # ("refresh", gen): a 401/403 on headers of that generation. 20 requests hitting one expired token need
+            # one reload, not 20: newer headers are the fix, and a reload already started for these headers is still
+            # loading (if it never sends new ones, `stuck` reloads again)
+            cmd = "refresh" if any(c[1] >= self.gen and c[1] > reloaded for c in cmds if isinstance(c, tuple)) else None
+            # after a 401 the headers are cleared until the page sends new ones; if it doesn't, reload again
+            stuck = not self.ready.is_set() and page.url.startswith(APP_HOST) and time.time() - last > 30
             # ponytail: blind reload every 30 min keeps the bearer token fresh; reload-on-401 covers drift
-            if cmd == "refresh" or time.time() - last > 1800:
-                self.ready.clear()
-                page.reload()
+            if cmd == "refresh" or stuck or time.time() - last > 1800:
+                if cmd == "refresh":  # the headers we have are bad, so requests wait for new ones
+                    self.ready.clear()
+                    reloaded, self.reloading = self.gen, True
+                # the scheduled reload keeps serving the current (still valid) headers: clearing them here used to
+                # hold every request until the page came back, up to 90 s if the reload was slow
+                try:
+                    page.reload(wait_until="domcontentloaded", timeout=30000)
+                except TypeError:
+                    page.reload()
+                cookie_dirty[0] = True
                 last = time.time()
-            page.wait_for_timeout(500)
-            self.cookie = "; ".join(f"{c['name']}={c['value']}" for c in ctx.cookies(API))
+            page.wait_for_timeout(250)
+            if cookie_dirty[0] or not self.cookie:
+                cookie_dirty[0] = False
+                self.cookie = "; ".join(f"{c['name']}={c['value']}" for c in ctx.cookies(API))
             if not page.url.startswith(APP_HOST):  # bounced to Google/Purdue SSO: session expired
                 self.ready.clear()
                 STATE["status"] = "signed_out"
@@ -226,30 +276,230 @@ class Auth:
             time.sleep(0.2)
         return {**self.headers, "cookie": self.cookie}, self.key
 
-    def refresh(self):
-        self.cmds.put("refresh")
-        time.sleep(1)
+    gen = 0  # bumped each time the page sends new auth headers
+    reloading = False  # a 401's reload is in flight: its first headers count as new even if the token is the same
+
+    def refresh(self, gen):
+        """Headers of generation `gen` got a 401/403: wait (up to 60 s) for newer ones, reloading the page once."""
+        if self.gen > gen:  # another request's reload already brought new headers
+            return
+        self.cmds.put(("refresh", gen))
+        end = time.monotonic() + 60
+        while self.gen <= gen and time.monotonic() < end and STATE["status"] not in ("error", "signed_out"):
+            time.sleep(0.2)
 
 
 AUTH = None
 
 
 STALL = 300  # a stream silent this long is stuck (T3 drops a turn after 15 min of nothing): drop it, complete() retries
+POOL_IDLE = 55.0  # s: evict pooled upstream sockets before Google's idle close (~60-300 s)
+
+
+class _PooledResponse:
+    def __init__(self, pool, key, conn, resp):
+        self._pool, self._key, self._conn, self._resp = pool, key, conn, resp
+        self.status, self.headers = resp.status, resp.headers
+        enc = (resp.getheader("Content-Encoding") or "").strip().lower()
+        self._gz = enc == "gzip"
+        self._decomp = zlib.decompressobj(16 + zlib.MAX_WBITS) if self._gz else None
+        self._gz_pending = b""
+        self._eof = self._closed = False
+
+    def read1(self, n=8192):
+        if self._closed or self._eof:
+            return b""
+        try:
+            if not self._gz:
+                chunk = self._resp.read1(n)
+                if not chunk:
+                    self._resp.read()
+                    self._eof = True
+                    self._release(True)
+                return chunk
+            out_parts = []
+            while True:
+                if self._gz_pending:
+                    raw, self._gz_pending = self._gz_pending, b""
+                else:
+                    raw = self._resp.read1(n)
+                    if not raw:
+                        self._resp.read()
+                        if self._decomp is not None:
+                            tail = self._decomp.flush()
+                            if tail:
+                                out_parts.append(tail)
+                        self._eof = True
+                        self._release(True)
+                        return b"".join(out_parts)
+                if self._decomp is None:
+                    self._decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                piece = self._decomp.decompress(raw)
+                if piece:
+                    out_parts.append(piece)
+                if self._decomp.eof:
+                    tail = self._decomp.flush()
+                    if tail:
+                        out_parts.append(tail)
+                    self._gz_pending = self._decomp.unused_data
+                    self._decomp = None
+                    if self._gz_pending:
+                        continue
+                if out_parts:
+                    return b"".join(out_parts)
+        except BaseException:
+            self._release(False)
+            raise
+
+    def read(self):
+        chunks = []
+        while True:
+            c = self.read1(65536)
+            if not c:
+                break
+            chunks.append(c)
+        return b"".join(chunks)
+
+    def close(self):
+        if not self._closed:
+            self._release(self._eof)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def _release(self, clean):
+        if self._closed:
+            return
+        self._closed = True
+        conn, self._conn = self._conn, None
+        if conn is None:
+            return
+        if clean and not self._resp.will_close:
+            self._pool._put(self._key, conn)
+        else:
+            self._pool._close_quiet(conn)
+
+
+class HTTPPool:
+    """Thread-safe keep-alive connection pool with streaming gzip decompression."""
+
+    def __init__(self, maxsize=64):
+        self._maxsize = maxsize
+        self._pools = {}
+        self._lock = threading.Lock()
+        self._ssl = ssl.create_default_context()
+
+    def _q(self, key):
+        with self._lock:
+            q = self._pools.get(key)
+            if q is None:
+                q = self._pools[key] = queue.LifoQueue(maxsize=self._maxsize)
+            return q
+
+    def _close_quiet(self, conn):
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def _acquire(self, scheme, host, port, timeout, allow_reuse=True):
+        if allow_reuse:
+            q = self._q((scheme, host, port))
+            now = time.monotonic()
+            while True:
+                try:
+                    conn, ts = q.get_nowait()
+                except queue.Empty:
+                    break
+                if conn.sock is not None and now - ts <= POOL_IDLE:
+                    conn.timeout = timeout
+                    try:
+                        conn.sock.settimeout(timeout)
+                        return conn, True
+                    except OSError:
+                        pass
+                self._close_quiet(conn)
+        if scheme == "https":
+            return http.client.HTTPSConnection(host, port, timeout=timeout, context=self._ssl), False
+        return http.client.HTTPConnection(host, port, timeout=timeout), False
+
+    def _put(self, key, conn):
+        if conn.sock is None:
+            return
+        try:
+            self._q(key).put_nowait((conn, time.monotonic()))
+        except queue.Full:
+            self._close_quiet(conn)
+
+    def clear(self):
+        with self._lock:
+            qs = list(self._pools.values())
+            self._pools.clear()
+        for q in qs:
+            while True:
+                try:
+                    conn, _ = q.get_nowait()
+                    self._close_quiet(conn)
+                except queue.Empty:
+                    break
+
+    def request(self, method, url, body=b"", headers=None, timeout=60, stream=False):
+        u = urllib.parse.urlsplit(url)
+        scheme = (u.scheme or "https").lower()
+        host = u.hostname or "127.0.0.1"
+        port = u.port or (443 if scheme == "https" else 80)
+        target = (u.path or "/") + (f"?{u.query}" if u.query else "")
+        hdrs = {"accept-encoding": "gzip", "connection": "keep-alive", **(headers or {})}
+        allow_reuse = True
+        stale_tries = 0
+        while True:
+            conn, reused = self._acquire(scheme, host, port, timeout, allow_reuse=allow_reuse)
+            sent_req = False
+            try:
+                conn.request(method, target, body=body, headers=hdrs)
+                sent_req = True
+                resp = conn.getresponse()
+                break
+            except (OSError, http.client.HTTPException) as e:
+                self._close_quiet(conn)
+                if reused:
+                    stale_tries += 1
+                    if stale_tries >= 4:
+                        allow_reuse = False
+                    continue
+                if not sent_req and isinstance(e, OSError):
+                    raise urllib.error.URLError(e) from e
+                raise
+        wrapped = _PooledResponse(self, (scheme, host, port), conn, resp)
+        if resp.status >= 400:
+            err_bytes = wrapped.read()
+            raise urllib.error.HTTPError(url, resp.status, resp.reason, resp.headers, io.BytesIO(err_bytes))
+        if stream:
+            return wrapped
+        return wrapped.read(), resp.headers
+
+
+HTTP_POOL = HTTPPool()
 
 
 def call(method, body, stream=False, _retry=True):
     headers, key = AUTH.get()
+    gen = AUTH.gen  # read after: if newer headers land in between, a 401 costs one extra reload, never a skipped one
     headers.update({"content-type": "application/json", "origin": "https://vertexaisearch.cloud.google.com",
                     "referer": APP_HOST})
-    req = urllib.request.Request(f"{API}/{method}?key={key}", json.dumps(body).encode(), headers, method="POST")
+    payload = json.dumps(body, separators=(",", ":")).encode()
     try:
-        resp = urllib.request.urlopen(req, timeout=STALL if stream else 1800)
+        res = HTTP_POOL.request("POST", f"{API}/{method}?key={key}", payload, headers,
+                                timeout=STALL if stream else 1800, stream=stream)
     except urllib.error.HTTPError as e:
         if e.code in (401, 403) and _retry:
-            AUTH.refresh()
+            AUTH.refresh(gen)
             return call(method, body, stream, False)
         raise RuntimeError(f"{method} {e.code}: {e.read()[:500].decode(errors='replace')}")
-    return resp if stream else json.loads(resp.read())
+    return res if stream else json.loads(res[0])
 
 
 def iter_json_array(resp):
@@ -374,16 +624,34 @@ def list_sessions():
 def upload(session, name, data, mime):
     """Attach a file to a web session the way the web app does (resumable upload); returns its fileId."""
     headers, key = AUTH.get()
+    gen = getattr(AUTH, "gen", 0)
+    try:
+        return _upload(session, name, data, mime, headers, key)
+    except urllib.error.HTTPError as e:
+        e.auth_gen = gen
+        raise
+
+
+def _upload(session, name, data, mime, headers, key):
     base = {**headers, "origin": "https://vertexaisearch.cloud.google.com", "referer": APP_HOST,
             "content-type": "application/x-www-form-urlencoded;charset=utf-8"}
-    start = urllib.request.Request(f"{UPLOAD}{session}:uploadFile?key={key}", b"", {
+    _, start_hdrs = HTTP_POOL.request("POST", f"{UPLOAD}{session}:uploadFile?key={key}", b"", {
         **base, "x-goog-upload-protocol": "resumable", "x-goog-upload-command": "start",
         "x-goog-upload-file-name": name, "x-goog-upload-header-content-length": str(len(data)),
-        "x-goog-upload-header-content-type": mime}, method="POST")
-    url = urllib.request.urlopen(start, timeout=120).headers["x-goog-upload-url"]
-    put = urllib.request.Request(url, data, {**base, "x-goog-upload-command": "upload, finalize",
-                                             "x-goog-upload-offset": "0"}, method="POST")
-    return json.loads(urllib.request.urlopen(put, timeout=600).read())["fileId"]
+        "x-goog-upload-header-content-type": mime}, timeout=120)
+    url = start_hdrs["x-goog-upload-url"]
+    put_body, _ = HTTP_POOL.request("POST", url, data, {
+        **base, "x-goog-upload-command": "upload, finalize", "x-goog-upload-offset": "0"}, timeout=600)
+    return json.loads(put_body)["fileId"]
+
+
+def _create_session_now():
+    name = call("widgetCreateSession", {"configId": CID, "additionalParams": {"token": "-"},
+                                        "createSessionRequest": {"session": {"name": "-", "displayName": ""}}}
+                )["session"]["name"]
+    with CREATED_LOCK:
+        CREATED.add(name)
+    return name
 
 
 def assist(prompt, model=None, files=(), session=None, keep=False, out=None, known_ids=(), tools=None, tick=None):
@@ -396,10 +664,16 @@ def assist(prompt, model=None, files=(), session=None, keep=False, out=None, kno
         check_request(timing, again=timing["attempts"] > 0)
         timing["attempts"] += 1
         timing["input_chars"] += len(prompt)
-    name = session or call("widgetCreateSession", {"configId": CID, "additionalParams": {"token": "-"},
-                                                   "createSessionRequest": {"session": {"name": "-", "displayName": ""}}}
-                           )["session"]["name"]
-    CREATED.add(name)
+        if timing.get("on_attempt"):
+            timing["on_attempt"]()
+    if session:
+        name = session
+        with CREATED_LOCK:
+            CREATED.add(name)
+    elif SESSION_POOL is not None:
+        name = SESSION_POOL.acquire()
+    else:
+        name = _create_session_now()
     if out is not None:
         out["session"] = name
     ids = []
@@ -410,14 +684,22 @@ def assist(prompt, model=None, files=(), session=None, keep=False, out=None, kno
                 return upload(name, *f)
             except urllib.error.HTTPError as e:  # refused (type/size): skip this file, don't fail the step
                 if e.code in (401, 403):
+                    if again:  # expired sign-in: reload it like call() does, then try once more
+                        AUTH.refresh(getattr(e, "auth_gen", 0))  # gen of the headers that failed: one reload per token
+                        return up(f, False)
                     raise
                 if e.code >= 500 and again:  # transient server error: one more try
                     time.sleep(1)
                     return up(f, False)
                 log(f"upload refused for {f[0]} ({f[2]}, {len(f[1]):,} bytes): HTTP {e.code}")
                 return None
-        with ThreadPoolExecutor(4) as ex:
-            got = list(ex.map(up, files))
+        try:
+            with ThreadPoolExecutor(4) as ex:
+                got = list(ex.map(up, files))
+        except BaseException:
+            if not keep and not session:  # the stream's finally never runs: don't leave this chat behind
+                discard(name)
+            raise
         ids = [i for i in got if i]
         refused = [f"[file {f[0]} ({f[2]}) could not be attached: Gemini Enterprise refused it (unsupported or too large)]"
                    for f, i in zip(files, got) if not i]
@@ -435,11 +717,14 @@ def assist(prompt, model=None, files=(), session=None, keep=False, out=None, kno
     model = model and web_model(model)
     if model:
         req["assistGenerationConfig"] = {"modelId": model}
+    on_thought = timing.get("on_thought") if timing is not None else None
+    on_delta = timing.get("on_delta") if timing is not None else None
     # With files attached, the web app's root_agent may announce a hand-off ("I will transfer ... to the file and coding
     # agent"), call transfer_to_agent, and let file_and_coding_agent answer (raw stream, live 12/2026). Hold the root
     # agent's text until it's clear whether a hand-off follows; drop it if one does.
     hold = bool(ids) and load_config()["hide_routing"]
     held = []
+    resp = None
     try:
         resp = call("widgetStreamAssist", {"configId": CID, "additionalParams": {"token": "-"},
                                            "streamAssistRequest": req}, stream=True)
@@ -460,17 +745,32 @@ def assist(prompt, model=None, files=(), session=None, keep=False, out=None, kno
                 if root and r.get("functionCall", {}).get("functionName") == "transfer_to_agent":
                     held.clear()  # the hand-off note, not the answer
                 c = r.get("groundedContent", {}).get("content", {})
-                if c.get("text") and not c.get("thought"):
+                if c.get("text") and c.get("thought"):
+                    if timing is not None and "first_thought" not in timing:
+                        timing["first_thought"] = time.perf_counter()
+                    if on_thought is not None:
+                        on_thought(c["text"])
+                elif c.get("text") and not c.get("thought"):
                     if timing is not None and "first" not in timing:
                         timing["first"] = time.perf_counter()
                     if root:
                         held.append(c["text"])
                         continue
-                    yield from held
+                    for h in held:
+                        if on_delta is not None:
+                            on_delta(h)
+                        yield h
                     held.clear()
+                    if on_delta is not None:
+                        on_delta(c["text"])
                     yield c["text"]
-        yield from held  # no hand-off: the root agent's text was the answer
+        for h in held:  # no hand-off: the root agent's text was the answer
+            if on_delta is not None:
+                on_delta(h)
+            yield h
     finally:  # don't litter the user's Recent list with agent steps
+        if resp is not None and hasattr(resp, "close"):
+            resp.close()
         if not keep:
             discard(name)
 
@@ -484,19 +784,131 @@ SECTION = re.compile(r"\[\[section:[^\]]*\]\]")  # headings the web app's file a
 
 
 CREATED = set()  # chats this process created; the only ones it may ever delete
+CREATED_LOCK = threading.Lock()
 
 
 def delete_session(name):
-    if name not in CREATED:  # never touch the user's own chats, whatever a bug passes in
-        log(f"refused to delete a chat the connector didn't create: {name}")
-        return
+    with CREATED_LOCK:
+        if name not in CREATED:  # never touch the user's own chats, whatever a bug passes in
+            log(f"refused to delete a chat the connector didn't create: {name}")
+            return
     try:
         call("widgetDeleteSession", {"configId": CID, "additionalParams": {"token": "-"},
                                      "deleteSessionRequest": {"name": name}})
-        CREATED.discard(name)
+        with CREATED_LOCK:
+            CREATED.discard(name)
         log(f"deleted connector chat {name.rsplit('/', 1)[-1]}")
     except Exception as e:
         log(f"session cleanup failed: {e}")
+
+
+class SessionPool:
+    """Pre-warms temporary web sessions in the background so fresh steps skip widgetCreateSession RTT."""
+
+    def __init__(self, target=3, ttl=600.0):
+        self.target, self.ttl = target, ttl
+        self._q = collections.deque()
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self._inflight = 0
+        self._backoff = 2.0
+        self._started = False
+
+    def start(self):
+        with self._lock:
+            if self._started:
+                return
+            self._started = True
+        threading.Thread(target=self._filler, name="session-pool", daemon=True).start()
+
+    def _ready(self):
+        return AUTH is not None and AUTH.ready.is_set() and STATE.get("status") == "ready"
+
+    def _reap_expired(self):
+        now = time.monotonic()
+        expired = []
+        with self._lock:
+            kept = collections.deque()
+            for name, ts in self._q:
+                if now - ts > self.ttl:
+                    expired.append(name)
+                else:
+                    kept.append((name, ts))
+            self._q = kept
+        for name in expired:
+            discard(name)
+
+    def _filler(self):
+        while not self._stop.is_set():
+            if not self._ready():
+                self._wake.wait(timeout=1.0)
+                self._wake.clear()
+                continue
+            self._reap_expired()
+            failed = False
+            filled = False
+            while not self._stop.is_set() and self._ready():
+                with self._lock:
+                    if self._stop.is_set() or len(self._q) + self._inflight >= self.target:
+                        break
+                    self._inflight += 1
+                try:
+                    name = _create_session_now()
+                except Exception:
+                    with self._lock:
+                        self._inflight -= 1
+                    failed = True
+                    break
+                filled = True
+                with self._lock:
+                    self._inflight -= 1
+                    stopped = self._stop.is_set()
+                    if not stopped:
+                        self._q.append((name, time.monotonic()))
+                if stopped:
+                    discard(name)
+            if failed:
+                self._stop.wait(timeout=self._backoff)
+                self._backoff = min(self._backoff * 2.0, 30.0)
+            else:
+                if filled:
+                    self._backoff = 2.0
+                self._wake.wait(timeout=5.0)
+                self._wake.clear()
+
+    def acquire(self):
+        now = time.monotonic()
+        expired, got = [], None
+        with self._lock:
+            while self._q:
+                name, ts = self._q.popleft()
+                if now - ts <= self.ttl:
+                    got = name
+                    break
+                expired.append(name)
+        for name in expired:
+            discard(name)
+        self._wake.set()
+        return got if got is not None else _create_session_now()
+
+    def shutdown(self, timeout=1.5):
+        self._stop.set()
+        self._wake.set()
+        with self._lock:
+            leftovers = [n for n, _ in self._q]
+            self._q.clear()
+        if leftovers and load_config()["delete_chats"]:
+            from concurrent.futures import ThreadPoolExecutor, wait as wait_futs
+            ex = ThreadPoolExecutor(min(4, len(leftovers)))
+            try:
+                futs = [ex.submit(delete_session, n) for n in leftovers]
+                wait_futs(futs, timeout=timeout)
+            finally:
+                ex.shutdown(wait=False, cancel_futures=True)
+
+
+SESSION_POOL = None
 
 
 # ------------------------------------------------------- Gemini API translation
@@ -716,6 +1128,7 @@ def save_blocked(prompt, model, keep=20):
 # turns (tool results, user message). Measured: Carbon at ~700k chars, step 2 took 18.6s reused vs 69.1s fresh;
 # tool-call format and recall of early context held. Any change to earlier history (compaction, edits, model or
 # tool changes) misses the cache and falls back to a fresh full prompt, as does a block or error in a reused chat.
+MAX_SESSIONS = 256  # live: up to 93 requests in flight; at 30, swarms evicted chats still in use (105 misses)
 SESSIONS = {}  # prefix hash -> {"session", "n": turns covered, "used": time, "files": ids attached last step}
 SESS_LOCK = threading.Lock()
 
@@ -768,12 +1181,20 @@ def request_keys(body, model):
 
 
 def claim_session(body, model, keys=None):
-    if not load_config()["reuse_sessions"]:
-        return None
     contents = body.get("contents", [])
+    if not load_config()["reuse_sessions"]:
+        set_fresh_reason("reuse_off")
+        return None
+    if len(contents) <= 1 and not body.get("tools"):
+        set_fresh_reason("side_call")
+        return None
+    if not any(c.get("role") == "model" for c in contents[:-1]):
+        set_fresh_reason("first_turn")
+        return None
     if keys is None:
         keys = request_keys(body, model)
     idle = idle_seconds()
+    saw_expired = False
     for n, digest in reversed(keys.items()):
         if n + 1 >= len(contents) or contents[n].get("role") != "model":
             continue
@@ -783,7 +1204,19 @@ def claim_session(body, model, keys=None):
         if e:
             if time.time() - e["used"] <= idle:
                 return e
+            saw_expired = True
             discard(e["session"])
+    if saw_expired:
+        set_fresh_reason("idle_expired")
+    else:
+        with SESS_LOCK:
+            empty = not SESSIONS
+            mismatch = not empty and any(
+                sn in keys and sd == keys[sn] and sn + 1 < len(contents) and contents[sn].get("role") == "model"
+                for sn, sd, _ in SESSIONS
+            )
+        set_fresh_reason("sessions_empty" if empty else ("reply_mismatch" if mismatch else "prefix_miss"))
+    return None
 
 
 def remember(body, model, session, reply, file_ids=(), keys=None):
@@ -794,7 +1227,7 @@ def remember(body, model, session, reply, file_ids=(), keys=None):
     with SESS_LOCK:
         olds = [SESSIONS.pop(key, None)]
         SESSIONS[key] = {"session": session, "n": n, "used": time.time(), "files": list(file_ids)}
-        if len(SESSIONS) > 30:
+        if len(SESSIONS) > MAX_SESSIONS:
             olds.append(SESSIONS.pop(next(iter(SESSIONS))))
     for old in olds:
         if old and old["session"] != session:
@@ -836,16 +1269,32 @@ def reuse(body, model, keys=None):
     o = {}
     try:
         delta, files = build_delta(body, e["n"])
-        text = SECTION.sub("", "".join(assist(delta, model, files, session=e["session"], keep=True, out=o,
-                                              known_ids=e.get("files", []))))
+        for net in range(1, 5):  # 3 retries (2+4+8 s); a longer outage goes to complete()'s own backoff
+            try:
+                text = SECTION.sub("", "".join(assist(delta, model, files, session=e["session"], keep=True, out=o,
+                                                      known_ids=e.get("files", []))))
+                break
+            except urllib.error.URLError as ex:
+                # urlopen raises URLError (not HTTPError) only while sending: the request never reached Google, so
+                # the kept chat is unchanged and retrying it is exact. Errors after that (reset mid-reply, 500,
+                # stall) may have added the turn to the chat, so those still go to a fresh chat.
+                if isinstance(ex, urllib.error.HTTPError) or net == 4:
+                    raise
+                log(f"{model}: couldn't send to the reused chat, retrying it ({net}/3): {ex}")
+                timing = getattr(TIMING, "request", None)
+                if timing is not None:
+                    check_request(timing, again=True)  # client gone or out of time: don't sleep for nobody
+                time.sleep(2 ** net)
     except Exception as ex:  # network, auth, expired chat: the fresh path has its own retries
         discard(e["session"])
-        if isinstance(ex, ClientGone):
+        if isinstance(ex, (ClientGone, RequestDeadline)):  # a fresh chat would stop the same way
             raise
+        set_fresh_reason(f"reuse_error:{type(ex).__name__}", overwrite=True)
         log(f"{model}: reused chat failed ({ex}); sending the full prompt")
         return None
     if BLOCKED in text:
         STATE["blocked"] += 1
+        set_fresh_reason("reuse_blocked", overwrite=True)
         log(f"{model}: reply blocked in reused chat; retrying with the full prompt in a fresh chat")
         discard(e["session"])
         return None
@@ -990,7 +1439,7 @@ def record_limit(body, model, limit):
     with SESS_LOCK:
         REJECTED_PREFIXES.pop(key, None)
         REJECTED_PREFIXES[key] = (limit, time.monotonic() + 900)
-        if len(REJECTED_PREFIXES) > 8:
+        if len(REJECTED_PREFIXES) > 64:  # one per oversized thread; 8 thrashed under swarms
             REJECTED_PREFIXES.pop(next(iter(REJECTED_PREFIXES)))
 
 
@@ -1009,37 +1458,78 @@ def shrink(body, limit):
     return _shrink(_shrink(body, limit, last_user), limit, len(contents))
 
 
+def _even_cap(lens, left):
+    """The largest cap such that cutting every output to it leaves `left` chars in all (small ones stay whole)."""
+    for i, n in enumerate(sorted(lens)):
+        share = left / (len(lens) - i)
+        if n > share:
+            return int(share)
+        left -= n
+    return None
+
+
+def _cut_to(s, budget):
+    """The longest s[:k] plus the cut notice whose JSON fits in `budget` chars. JSON escaping varies along the text
+    (emoji, quotes, control characters), so an average ratio can overshoot: search for k instead."""
+    fits = lambda k: len(json.dumps(s[:k] + CUT.format(n=len(s) - k))) <= budget
+    lo, hi = 0, min(len(s), max(0, budget))  # every char takes at least one char of JSON
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if fits(mid):
+            lo = mid
+        else:
+            hi = mid - 1
+    return s[:lo] + CUT.format(n=len(s) - lo)
+
+
 def _shrink(body, limit, before):
-    for _ in range(6):
+    stuck = set()
+    for _ in range(12):
         over = len(build_prompt(body)[0]) - limit
         if over <= 0:
             return body
         found = [(ci, pi) for ci, c in enumerate(body.get("contents") or []) for pi, p in enumerate(c.get("parts", []))
-                 if "functionResponse" in p and ci < before]
-        lens = [len(json.dumps(body["contents"][ci]["parts"][pi]["functionResponse"].get("response", {})))
+                 if "functionResponse" in p and ci < before and (ci, pi) not in stuck]
+        # the prompt shows at most 500k chars of each output (part_text): size the cut on what is actually sent
+        lens = [min(500_000, len(json.dumps(body["contents"][ci]["parts"][pi]["functionResponse"].get("response", {}))))
                 for ci, pi in found]
         if not found:
             return body
-        left, cap = max(0, sum(lens) - over - 250 * len(found)), None
-        for i, n in enumerate(sorted(lens)):  # even cap: small outputs stay whole
-            share = left / (len(lens) - i)
-            if n > share:
-                cap = int(share)
-                break
-            left -= n
+        cap = _even_cap(lens, max(0, sum(lens) - over))
         if cap is None:
             return body
+        prev_stuck = len(stuck)
         contents = [{**c, "parts": list(c.get("parts", []))} for c in body["contents"]]
+        changed = False
         for (ci, pi), n in zip(found, lens):
             fr = contents[ci]["parts"][pi]["functionResponse"]
             resp = dict(fr.get("response") or {})
-            key = max((k for k, v in resp.items() if isinstance(v, str)), key=lambda k: len(resp[k]), default=None)
-            if n <= cap or key is None:
+            if n <= cap or not resp:
+                if not resp and n > cap:
+                    stuck.add((ci, pi))
                 continue
-            ratio = len(json.dumps(resp[key])) / max(1, len(resp[key]))  # JSON escaping grows the text this much
-            keep = max(0, len(resp[key]) - int((n - cap) / ratio) - 1)
-            resp[key] = resp[key][:keep] + CUT.format(n=len(resp[key]) - keep)
+            # share the output's cap across its fields like _even_cap shares the prompt across outputs: big fields
+            # are cut evenly, small ones (flags, exit codes) stay whole
+            sizes = {k: len(json.dumps(v)) for k, v in resp.items()}
+            fcap = _even_cap(list(sizes.values()), max(0, cap - (len(json.dumps(resp)) - sum(sizes.values()))))
+            if fcap is None:
+                stuck.add((ci, pi))
+                continue
+            out_changed = False
+            for k, m in sizes.items():
+                if m <= fcap:
+                    continue
+                v = resp[k] if isinstance(resp[k], str) else json.dumps(resp[k])  # structured (MCP list): cut its JSON
+                v = _cut_to(v, fcap)
+                if len(json.dumps(v)) < m:  # never grow a field that is smaller than the cut notice
+                    resp[k] = v
+                    changed = True
+                    out_changed = True
+            if not out_changed:
+                stuck.add((ci, pi))
             contents[ci]["parts"][pi] = {**contents[ci]["parts"][pi], "functionResponse": {**fr, "response": resp}}
+        if not changed and len(stuck) == prev_stuck:
+            return body
         body = {**body, "contents": contents}
     return body
 
@@ -1149,6 +1639,48 @@ def _probe_once(prompt, model, t, tick):
     return BLOCKED not in text
 
 
+def pick_half(pool, stops, ok, check, extra, h1, h2):
+    """One bisection step: probe "h1 withheld" and "h2 withheld" at once and decide on the FIRST answer.
+    Everything that trips the filter lies in extra + h1 + h2 (withholding all of them passed), so any one answer
+    is enough:
+      h1 withheld passes  -> it's all in h1                       (cand h1)
+      h2 withheld passes  -> it's all in h2                       (cand h2)
+      h1 withheld blocked -> something is in h2; h1 may hold more  (cand h2, h1 kept out while narrowing)
+      h2 withheld blocked -> something is in h1; h2 may hold more  (cand h1, h2 kept out while narrowing)
+    A block comes back in seconds (live: 76% within 5 s) while a pass takes up to PROBE_PASS, so a step usually
+    ends at the first block. A half kept out (extra) is narrowed in a later round only if the answer still blocks.
+    Returns (cand, extra)."""
+    import concurrent.futures
+    s1, s2 = threading.Event(), threading.Event()
+    stops += [s1, s2]
+    f1, f2 = pool.submit(ok, extra + h1, s1), pool.submit(ok, extra + h2, s2)
+    def answer(f):  # a probe that failed (server error) gives no answer; the other one can still decide
+        return f.result() if f.done() and not f.exception() else None
+    while True:
+        r1, r2 = answer(f1), answer(f2)
+        if r1 is not None or r2 is not None:
+            s1.set(), s2.set()  # the other answer isn't needed: free its chat now
+            if r1:
+                return h1, extra
+            if r2:
+                return h2, extra
+            if r1 is False:
+                return h2, extra + h1
+            return h1, extra + h2
+        if f1.done() and f2.done():  # neither answered: a failure goes up as before; else (stopped) keep both out
+            errs = [f.exception() for f in (f1, f2) if f.exception()]
+            for e in errs:  # the client leaving or the step's deadline outranks a server error
+                if isinstance(e, (ClientGone, RequestDeadline)):
+                    raise e
+            if errs:
+                raise errs[0]
+            return h1, extra + h2
+        # only the one still running: a finished (failed) one would end every wait at once and spin
+        concurrent.futures.wait([f for f in (f1, f2) if not f.done()], timeout=5,
+                                return_when=concurrent.futures.FIRST_COMPLETED)
+        check()  # the client left or the search ran out of time: stop waiting
+
+
 def doctor(body, model, rounds=3, gone=lambda: False, info=None):
     """Every retry was blocked even with the newest output withheld: the trigger is older. Bisect the earlier tool
     outputs (one short request per probe, about 1.5*log2(n)) for the one that trips the filter, answer with it
@@ -1157,15 +1689,18 @@ def doctor(body, model, rounds=3, gone=lambda: False, info=None):
     import concurrent.futures
     # this search's own pool. An abandoned probe is told to stop, but it can still be waiting on its first frame,
     # so the pool has room for one per bisection level and a stale probe never holds up the next level's.
-    pool = concurrent.futures.ThreadPoolExecutor(16, "probe")
+    pool = concurrent.futures.ThreadPoolExecutor(64, "probe")
     stops = []  # one per background probe; all set when the search ends
     spots, found, extra = result_spots(body), [], []
     deadline = time.monotonic() + DOCTOR_BUDGET
+    timing = getattr(TIMING, "request", None)  # probe threads don't have it: check the step's own budget here
     try:
         for r in range(rounds):
             def check():
                 if gone():
                     raise ClientGone("client disconnected")
+                if timing is not None:
+                    check_request(timing, again=True)
                 if time.monotonic() > deadline:
                     raise TimeoutError(f"no answer within {DOCTOR_BUDGET}s")
 
@@ -1183,15 +1718,7 @@ def doctor(body, model, rounds=3, gone=lambda: False, info=None):
             extra = []  # withheld while narrowing: a half that also holds a bad output (found in a later round)
             while len(cand) > 1:
                 h1, h2 = cand[:len(cand) // 2], cand[len(cand) // 2:]
-                stops.append(threading.Event())
-                second = pool.submit(ok, extra + h2, stops[-1])  # same decisions as one at a time, in half the wait
-                if ok(extra + h1):
-                    stops[-1].set()  # h2's answer isn't needed: free its chat now
-                    cand = h1
-                elif second.result():
-                    cand = h2
-                else:  # both halves hold one: chase h1 with h2 out of the way
-                    extra, cand = extra + h2, h1
+                cand, extra = pick_half(pool, stops, ok, check, extra, h1, h2)
             h = out_hash(body["contents"][cand[0][0]]["parts"][cand[0][1]])
             found += [s for s in spots if out_hash(body["contents"][s[0]]["parts"][s[1]]) == h]  # re-reads too
             log(f"{model}: doctor: tool output in turn {cand[0][0]} trips the filter; answering with it withheld")
@@ -1238,30 +1765,209 @@ def _fix_paths(o):
     return o
 
 
-def loads_lenient(s):
-    """Models often put raw newlines or Windows paths in JSON strings; accept both."""
+_KEY_NEXT = re.compile(r'\s*"(?:[^"\\\r\n]|\\.){0,120}"\s*:\s*(?:["{\[\-0-9]|(?:true|false|null|True|False|None)\b)')
+_PY_LIT = {"True": "true", "False": "false", "None": "null"}
+
+
+def _scan_repair_json(s, force_escape=()):
+    """Escape unescaped inner quotes in JSON string values and normalize outside-string trailing commas/literals."""
+    n = len(s)
+    out, closes, out_len, i, stack = [], [], 0, 0, []
+
+    def emit(tok):
+        nonlocal out_len
+        out.append(tok)
+        out_len += len(tok)
+
+    def skip_ws(idx):
+        while idx < n and s[idx] in " \t\r\n":
+            idx += 1
+        return idx
+
+    def is_valid_close(quote_idx, role):
+        if quote_idx in force_escape:
+            return False
+        j = skip_ws(quote_idx + 1)
+        if role == "KEY":
+            return j < n and s[j] == ":"
+        if j >= n:
+            return False
+        ch = s[j]
+        if role == "OBJ_VAL":
+            if ch == "}":
+                k = skip_ws(j + 1)
+                if len(stack) == 1:
+                    return k == n
+                return k < n and s[k] in (",]" if stack[-2][0] == "ARR" else ",}")
+            if ch == ",":
+                k = skip_ws(j + 1)
+                if k < n and s[k] == "}":
+                    k2 = skip_ws(k + 1)
+                    return k2 == n if len(stack) == 1 else (k2 < n and s[k2] in (",]" if stack[-2][0] == "ARR" else ",}"))
+                return bool(_KEY_NEXT.match(s, j + 1))
+            return False
+        if role == "ARR_VAL":
+            if ch == "]":
+                k = skip_ws(j + 1)
+                if len(stack) == 1:
+                    return k == n
+                return k < n and s[k] in (",]" if stack[-2][0] == "ARR" else ",}")
+            if ch == ",":
+                k = skip_ws(j + 1)
+                if k < n and s[k] == "]":
+                    k2 = skip_ws(k + 1)
+                    return k2 == n if len(stack) == 1 else (k2 < n and s[k2] in (",]" if stack[-2][0] == "ARR" else ",}"))
+                return k < n and (s[k] in '"{[-tfnTFN' or s[k].isdigit())
+            return False
+        return False
+
+    while i < n:
+        ch = s[i]
+        if ch in " \t\r\n":
+            emit(ch)
+            i += 1
+        elif ch == "{":
+            if stack and (stack[-1] in (("OBJ", "VAL"), ("ARR", "VAL_OR_END"))):
+                stack[-1] = (stack[-1][0], "COMMA_OR_END")
+            stack.append(("OBJ", "KEY_OR_END"))
+            emit(ch)
+            i += 1
+        elif ch == "}":
+            if stack and stack[-1][0] == "OBJ":
+                stack.pop()
+            emit(ch)
+            i += 1
+        elif ch == "[":
+            if stack and (stack[-1] in (("OBJ", "VAL"), ("ARR", "VAL_OR_END"))):
+                stack[-1] = (stack[-1][0], "COMMA_OR_END")
+            stack.append(("ARR", "VAL_OR_END"))
+            emit(ch)
+            i += 1
+        elif ch == "]":
+            if stack and stack[-1][0] == "ARR":
+                stack.pop()
+            emit(ch)
+            i += 1
+        elif ch == ":":
+            if stack and stack[-1] == ("OBJ", "COLON"):
+                stack[-1] = ("OBJ", "VAL")
+            emit(ch)
+            i += 1
+        elif ch == ",":
+            k = skip_ws(i + 1)
+            if k < n and s[k] in "}]":
+                i += 1
+                continue
+            if stack:
+                stack[-1] = ("OBJ", "KEY_OR_END") if stack[-1][0] == "OBJ" else ("ARR", "VAL_OR_END")
+            emit(ch)
+            i += 1
+        elif ch == '"':
+            role = "TOP"
+            if stack:
+                kind, st = stack[-1]
+                if kind == "OBJ" and st == "KEY_OR_END":
+                    role = "KEY"
+                    stack[-1] = ("OBJ", "COLON")
+                elif kind == "OBJ" and st == "VAL":
+                    role = "OBJ_VAL"
+                    stack[-1] = ("OBJ", "COMMA_OR_END")
+                elif kind == "ARR":
+                    role = "ARR_VAL"
+                    stack[-1] = ("ARR", "COMMA_OR_END")
+            emit('"')
+            i += 1
+            while i < n:
+                c = s[i]
+                if c == "\\":
+                    emit(s[i:i + 2])
+                    i += 2
+                    continue
+                if c == '"':
+                    if role == "TOP" or is_valid_close(i, role):
+                        if role in ("OBJ_VAL", "ARR_VAL"):
+                            closes.append((i, out_len))
+                        emit('"')
+                        i += 1
+                        break
+                    emit('\\"')
+                    i += 1
+                    continue
+                emit(c)
+                i += 1
+        else:
+            in_val = bool(stack) and (stack[-1] in (("OBJ", "VAL"), ("ARR", "VAL_OR_END")))
+            if in_val:
+                stack[-1] = (stack[-1][0], "COMMA_OR_END")
+            start = i
+            while i < n and s[i] not in " \t\r\n,}]":
+                i += 1
+            tok = s[start:i]
+            emit(_PY_LIT[tok] if in_val and tok in _PY_LIT else tok)
+    return "".join(out), closes
+
+
+def loads_lenient(s, repair=True):
+    """Models often put raw newlines, Windows paths or unescaped inner quotes in JSON strings; accept recoverable forms."""
     try:
         return _fix_paths(json.loads(s, strict=False))
     except json.JSONDecodeError:
-        return _fix_paths(json.loads(BAD_ESCAPE.sub(lambda m: m.group(0) if m.group(1) else "\\\\", s), strict=False))
+        pass
+    fixed = BAD_ESCAPE.sub(lambda m: m.group(0) if m.group(1) else "\\\\", s)
+    try:
+        return _fix_paths(json.loads(fixed, strict=False))
+    except json.JSONDecodeError as first_err:
+        if not repair:
+            raise
+        forced, last_err = set(), first_err
+        for _ in range(16):
+            repaired, closes = _scan_repair_json(fixed, forced)
+            try:
+                return _fix_paths(json.loads(repaired, strict=False))
+            except json.JSONDecodeError as e:
+                last_err = e
+                cand = [src_i for src_i, out_i in closes if out_i <= e.pos and src_i not in forced]
+                if not cand:
+                    break
+                forced.add(cand[-1])
+        raise last_err
 
 
 def find_calls(text):
     """Yield (start, end, name, args_or_None). Written file contents may contain their own ``` fences,
-    so try each closing fence in turn until the body parses."""
+    so try strict+escape parsing forward first, then conservative inner-quote repair from the outer fence."""
     pos = 0
     while (m := CALL_HEAD.search(text, pos)):
         args, end = None, None
-        for f in FENCE_END.finditer(text, m.end() - 1):
+        nxt = CALL_HEAD.search(text, m.end())
+        bound = nxt.start() if nxt else len(text)
+        fences = [f for f in FENCE_END.finditer(text, m.end() - 1) if f.start() <= bound]
+        for f in fences:
             try:
-                args = loads_lenient(text[m.end():f.start()].strip() or "{}")
+                args = loads_lenient(text[m.end():f.start()].strip() or "{}", repair=False)
                 end = f.end()
                 break
             except json.JSONDecodeError:
                 continue
+        if end is None:
+            for f in reversed(fences):
+                raw_body = text[m.end():f.start()].strip() or "{}"
+                try:
+                    args = loads_lenient(raw_body, repair=True)
+                    end = f.end()
+                    break
+                except json.JSONDecodeError:
+                    continue
+        if end is None and not fences:
+            raw_body = text[m.end():bound].strip()
+            if raw_body.startswith("{") and raw_body.endswith("}"):
+                try:
+                    args = loads_lenient(raw_body, repair=True)
+                    end = bound
+                except json.JSONDecodeError:
+                    pass
         if end is None:  # nothing parses: treat up to the first fence as the (broken) block
-            f = FENCE_END.search(text, m.end() - 1)
-            end = f.end() if f else len(text)
+            end = fences[0].end() if fences else bound
         yield m.start(), end, m.group(1), args
         pos = end
     for m in LEGACY_RE.finditer(text):
@@ -1370,8 +2076,46 @@ def trim_restatement(text, body):
             if res - BOOKKEEPING:
                 break
             streak += 1
-    if streak >= 3 or CALL_BLOCK.sub("", text).strip():  # restating its answer, or ticking its checklist in a loop:
+    if streak >= 3 or CALL_BLOCK.sub("", text).strip() or (text and stale_checklist(text, body)):
         return END_TURN  # end the turn now. ("Done." showed up as a reply; agy rejects an empty one)
+    return text
+
+
+# Stopping early (checklist unfinished, a step announced but not called) leaves the chat fine: the model only needs a
+# nudge. Asked in the same chat it sees its own draft and the note, and the 0.5-2M char conversation isn't resent
+# (live: ~80 s to first text fresh vs ~35 s kept, and the next step had to go fresh too). Repeats, claims, the web
+# app's error and stale checklists poison the chat itself (live), so those still go to a fresh one.
+IN_CHAT_NOTES = (UNFINISHED_NOTE[:60], INTENT_NOTE[:60])
+
+
+FALLBACK_BANNER = re.compile(r"^\(Your organization's security policy blocked .*?\)\s*", re.S)
+
+
+def bad_summary(text):
+    """A compaction reply that must not replace the conversation: judged on what agy would get (thinking tags and
+    the fallback banner removed), since a note, an error or a blank accepted as the summary wipes the agent's memory."""
+    seen = FALLBACK_BANNER.sub("", THOUGHT.sub("", text))
+    seen = strip_routing(GREETING.sub(r"\1", seen, count=1) or seen).strip()  # as gemini_response() delivers it
+    return text in NOTES or seen in NOTES or bool(WEB_FAILURE.match(seen)) or len(seen) < 200
+
+
+def ask_in_chat(note, model, kept, body):
+    """Send the note as a follow-up in the kept chat. Returns the new reply if it no longer needs asking again,
+    else None (the kept chat is then dropped and the caller asks in a fresh chat, as before)."""
+    if not kept.get("session"):
+        return None
+    o = {}
+    try:
+        text = SECTION.sub("", "".join(assist(note.strip(), model, session=kept["session"], keep=True, out=o,
+                                              known_ids=kept.get("file_ids", []))))
+    except (ClientGone, RequestDeadline):  # out of time: the caller keeps the first reply and its chat
+        raise
+    except Exception as e:
+        log(f"{model}: asking again in the same chat failed ({e})")
+        return None
+    if not THOUGHT.sub("", text).strip() or BLOCKED in text or WEB_FAILURE.match(text) or redo_note(text, body) is not None:
+        return None
+    kept["file_ids"] = o.get("file_ids", kept.get("file_ids", []))
     return text
 
 
@@ -1408,7 +2152,9 @@ def redo_note(text, body):
     prose = THOUGHT.sub("", CALL_BLOCK.sub("", text)).strip()
     if prose.endswith("?"):
         return None  # a question means it's waiting for the user
-    if INTENT.search(prose):
+    if awaited_async_in_last_batch(body):
+        return None  # yielded for reactive wakeup after launching async work in the last batch
+    if has_unexecuted_intent(prose):
         return INTENT_NOTE  # announced its next step but didn't take it
     turn = this_turn(body)
     if READ_ALL.search(turn["request"]):
@@ -1423,6 +2169,183 @@ def redo_note(text, body):
     if steps and "```call update_steps" not in text:  # ponytail: a checklist call in the reply means it's re-planning
         return UNFINISHED_NOTE.format(steps="; ".join(steps))
     return None
+
+
+MD_TABLE = re.compile(r"^\s*\|.+\|\s*\n\s*\|[-:| ]+\|", re.M)
+COND_PREFIX = re.compile(r"\b(?:if|when|whenever|once|unless|until|should|whether|after|before|otherwise|or)\b", re.I)
+INLINE_CODE = re.compile(r"`[^`]+`")
+INTENT_MAX_CHARS = 600
+
+
+def has_unexecuted_intent(prose):
+    """True only for short unformatted stubs whose final paragraph announces an unconditioned immediate action."""
+    if "```" in prose or MD_TABLE.search(prose) or len(prose) > INTENT_MAX_CHARS:
+        return False
+    tail = INLINE_CODE.sub("", re.split(r"\n\s*\n", prose)[-1].strip())
+    for m in INTENT.finditer(tail):
+        prefix = re.split(r"[.!?\n;]", tail[:m.start()])[-1]
+        if not COND_PREFIX.search(prefix):
+            return True
+    return False
+
+
+ASYNC_BG_CMD = re.compile(r"^\s*Tool is running as a background task\b")
+ASYNC_ERR_TEXT = re.compile(
+    r"^\s*(?:error\b|tool (?:call )?(?:failed|error)\b|invalid (?:argument|parameter)s?\b|"
+    r"unknown (?:tool|subagent)\b|failed to (?:launch|invoke|schedule|start|delegate|run)\b)",
+    re.I,
+)
+ASYNC_DONE_STATUS = {
+    "completed", "done", "succeeded", "finished",
+    "failed", "error", "cancelled", "canceled", "rejected", "denied", "invalid",
+}
+ASYNC_LIVE_STATUS = {
+    "running", "started", "accepted", "queued", "pending", "in_progress", "background", "async",
+}
+WAKEUP_MSG = re.compile(r"\[Message\]\s+timestamp=\S+\s+sender=(\S+)")
+
+
+def _resp_details(resp):
+    if resp is None:
+        return "", True, "error"
+    if isinstance(resp, str):
+        return resp, bool(ASYNC_ERR_TEXT.search(resp)), ""
+    if not isinstance(resp, dict):
+        return json.dumps(resp), False, ""
+    status = str(resp.get("status") or "").strip().lower()
+    is_err = (
+        resp.get("isError") is True
+        or resp.get("ok") is False
+        or bool(resp.get("error"))
+        or status in ("error", "failed", "rejected", "cancelled", "canceled", "denied", "invalid")
+    )
+    chunks = [resp[k] for k in ("output", "text", "message", "next") if isinstance(resp.get(k), str)]
+    res_field = resp.get("result")
+    if isinstance(res_field, str):
+        chunks.append(res_field)
+    elif isinstance(res_field, dict):
+        if not status and res_field.get("status"):
+            status = str(res_field["status"]).strip().lower()
+        if res_field.get("isError") is True or res_field.get("error"):
+            is_err = True
+        chunks.extend(res_field[k] for k in ("output", "text", "message", "next") if isinstance(res_field.get(k), str))
+    content = resp.get("content")
+    if isinstance(content, list):
+        for item in content:
+            if isinstance(item, dict) and isinstance(item.get("text"), str):
+                chunks.append(item["text"])
+            elif isinstance(item, str):
+                chunks.append(item)
+    txt = "\n".join(chunks)
+    if txt and ASYNC_ERR_TEXT.search(txt):
+        is_err = True
+    return txt, is_err, status
+
+
+def awaited_async_in_last_batch(body):
+    """True when the newest turn is a tool-result batch with a live async launch awaiting reactive wakeup."""
+    contents = body.get("contents") or []
+    if not contents:
+        return False
+    i = len(contents) - 1
+    resp_parts = []
+    while i >= 0:
+        parts = contents[i].get("parts") or []
+        if not parts or not any("functionResponse" in p for p in parts) or any("functionCall" in p for p in parts):
+            break
+        resp_parts[:0] = [p["functionResponse"] for p in parts if "functionResponse" in p]
+        i -= 1
+    if not resp_parts:
+        return False
+    call_parts = [
+        p["functionCall"] for p in (contents[i].get("parts") or []) if "functionCall" in p
+    ] if i >= 0 and speaker(contents[i]) == "ASSISTANT" else []
+    by_id = {fc["id"]: fc for fc in call_parts if isinstance(fc, dict) and fc.get("id")}
+    by_name = {}
+    for fc in call_parts:
+        if isinstance(fc, dict):
+            by_name.setdefault(fc.get("name"), []).append(fc)
+    used_fc, woken_senders, paired = set(), set(), []
+    for fr in resp_parts:
+        if not isinstance(fr, dict):
+            continue
+        name, resp = fr.get("name") or "", fr.get("response")
+        txt, is_err, status = _resp_details(resp)
+        for m in WAKEUP_MSG.finditer(txt):
+            woken_senders.add(m.group(1))
+        fc, fid = None, fr.get("id")
+        if fid and fid in by_id and id(by_id[fid]) not in used_fc:
+            fc = by_id[fid]
+        else:
+            fc = next((c for c in by_name.get(name, ()) if id(c) not in used_fc), None)
+        if fc is not None:
+            used_fc.add(id(fc))
+        args = (fc.get("args") if isinstance(fc, dict) else None) or {}
+        paired.append((name, args if isinstance(args, dict) else {}, resp, txt, is_err, status))
+    for name, args, resp, txt, is_err, status in paired:
+        if is_err or not resp or status in ASYNC_DONE_STATUS:
+            continue
+        handle = (
+            resp.get("conversationId") or resp.get("taskId") or resp.get("childThreadId") or resp.get("workflowId")
+        ) if isinstance(resp, dict) else None
+        if not handle:
+            m = re.search(r"task id:\s*(\S+)", txt, re.I)
+            handle = m.group(1) if m else None
+        if handle and str(handle) in woken_senders:
+            continue
+        if name == "invoke_subagent":
+            return True
+        if name == "schedule":
+            if args.get("IsDaemon") is True:
+                continue
+            return True
+        if name == "run_workflow":
+            if re.match(r"^\s*(?:workflow (?:completed|finished|succeeded|failed)|command exited with code)\b", txt, re.I) and "background" not in txt.lower():
+                continue
+            wait_ms = args.get("WaitMsBeforeAsync")
+            if isinstance(wait_ms, (int, float)) and not isinstance(wait_ms, bool) and wait_ms > 0:
+                if (ASYNC_BG_CMD.search(txt) or "running in the background" in txt.lower()
+                        or status in ASYNC_LIVE_STATUS
+                        or (isinstance(resp, dict) and ("workflowId" in resp or "taskId" in resp))):
+                    return True
+                continue
+            return True
+        if name == "run_command":
+            if args.get("IsDaemon") is True:
+                continue
+            if ASYNC_BG_CMD.search(txt):
+                return True
+            cmd_line = str(args.get("CommandLine") or "")
+            if (re.search(r"(?:\bacp-mcp-call|T3_ACP_MCP_CALL)\s+delegate_task\b", cmd_line)
+                    and "Completion wakes this thread" in txt
+                    and not re.search(r'"mode"\s*:\s*"sync"', cmd_line, re.I)):
+                return True
+        if name in ("call_mcp_tool", "tool_call", "delegate_task"):
+            if name == "delegate_task":
+                inner_tool, inner_args = "delegate_task", args
+            elif name == "tool_call":
+                inner_tool, inner_args = args.get("name"), args.get("arguments") or args.get("args") or {}
+            else:
+                tname = args.get("ToolName") or args.get("tool_name") or args.get("name")
+                targs = args.get("Arguments") or args.get("arguments") or {}
+                if tname == "tool_call" and isinstance(targs, dict):
+                    inner_tool, inner_args = targs.get("name"), targs.get("arguments") or targs.get("args") or {}
+                else:
+                    inner_tool, inner_args = tname, targs if isinstance(targs, dict) else {}
+            if not isinstance(inner_args, dict):
+                inner_args = {}
+            if inner_tool not in (None, "delegate_task") or str(inner_args.get("mode") or "").lower() == "sync":
+                continue
+            if "Completion wakes this thread" in txt:
+                return True
+            if inner_tool == "delegate_task" and str(inner_args.get("mode") or "").lower() == "async" and (
+                status in ASYNC_LIVE_STATUS
+                or (isinstance(resp, dict) and ("childThreadId" in resp or "taskId" in resp))
+            ):
+                return True
+        if name == "swarm" and args.get("action") == "add":
+            return True
+    return False
 
 
 RAN_CLAIM = re.compile(r"(?<!should )(?<!could )(?<!would )(?<!can )(?<!do )(?<!did )(?<!shall )(?<!may )(?<!might )(?<!will )(?<!if )\bI(?:'ve| have)?\s+(?:now\s+|just\s+|already\s+)?(?:ran|run|executed)\b(?!\s+(?:into|across)\b)", re.I)
@@ -1650,6 +2573,133 @@ def gemini_response(text, model, prompt="", summary=False, keys=()):
 
 
 # ---------------------------------------------------------------- HTTP server
+LEADING_THOUGHT = re.compile(r"^\s*(?:\x3cthought\x3e.*?\x3c/thought\x3e\s*)+", re.S)
+LEADING_SECTION = re.compile(r"^\s*(?:\[\[section:[^\]]*\]\]\s*)+")
+
+
+class ProseStreamer:
+    """Streams safe non-thought prose deltas once prefix cleaners clear, stopping before fences or tags."""
+    STOP_MARKERS = ("```", "\x3cthought", "\x3c/thought", "\x3ctool_call", "[[section:")
+
+    def __init__(self, emit, enabled=False, keep_greeting=False):
+        self.emit = emit
+        self.enabled = enabled
+        self.keep_greeting = keep_greeting
+        self.buf = ""
+        self.emitted_text = ""
+        self._greeting_stripped = False
+        self.prefix_cleared = False
+        self.stopped = False
+
+    def reset_attempt(self):
+        if self.emitted_text:
+            raise RuntimeError("stream interrupted after partial prose delivery")
+        self.buf = ""
+        self._greeting_stripped = False
+        self.prefix_cleared = False
+        self.stopped = False
+
+    def _clean_prefixes(self, text):
+        cleaned = LEADING_SECTION.sub("", LEADING_THOUGHT.sub("", text))
+        if not self.keep_greeting and not self._greeting_stripped:
+            cleaned, n = GREETING.subn(r"\1", cleaned, count=1)
+            if n:
+                self._greeting_stripped = True
+        if load_config()["hide_routing"]:
+            cleaned = ROUTING.sub(r"\1", cleaned)
+        return UPLOAD_NOTE.sub("", ECHO_SPAN.sub("", ECHO.sub("", cleaned)))
+
+    def feed(self, delta):
+        if not self.enabled or self.stopped or not delta:
+            return
+        self.buf += delta
+        while not self.prefix_cleared:
+            s = self.buf.lstrip()
+            if not s:
+                self.buf = ""
+                return
+            if s.startswith("\x3cthought") and "\x3c/thought\x3e" not in s:
+                return
+            if s.startswith("\x5b\x5bsection:") and "\x5d\x5d" not in s:
+                return
+            if s.startswith("[USER]") and "[ASSISTANT]" not in s:
+                return
+            if s.startswith("\x3cstart_of_user_uploaded_file") and "\n" not in s:
+                return
+            if "\n\n" not in self.buf and len(self.buf) < 350:
+                return
+            if "\n" not in s and len(s) < 660 and "file and coding" in s.lower() and load_config()["hide_routing"]:
+                return
+            if BLOCKED in self.buf or WEB_FAILURE.match(s):
+                self.stopped = True
+                return
+            cleaned = self._clean_prefixes(self.buf)
+            if BLOCKED in cleaned or WEB_FAILURE.match(cleaned.lstrip()):
+                self.stopped = True
+                return
+            stripped = cleaned.lstrip()
+            if stripped != s:
+                self.buf = stripped
+                continue
+            self.buf = stripped
+            self.prefix_cleared = True
+        emit_len = len(self.emitted_text)
+        tail = self.buf[emit_len:]
+        extra_stops = ("\x3cstart_of_user_uploaded_file", "\n[USER]")
+        cuts = [tail.find(m) for m in (*self.STOP_MARKERS, *extra_stops) if m in tail]
+        hide_routing = bool(load_config()["hide_routing"])
+        check_greeting = not self.keep_greeting and not self._greeting_stripped
+        hold_cut = None
+        nl = self.buf.find("\n", max(0, emit_len - 1))
+        while nl >= 0:
+            rest = self.buf[nl + 1:]
+            rel = max(0, nl - emit_len)
+            if (rest.startswith("[USER]") or rest.startswith("\x3cstart_of_user_uploaded_file")
+                    or (check_greeting and GREETING.match(rest))
+                    or (hide_routing and ROUTING.match(rest))):
+                cuts.append(rel)
+                break
+            if "\n" not in rest:
+                ls = rest.lstrip(" \t")
+                low = ls.lower()
+                norm = " ".join(low.split())
+                first_sent = re.split(r"[.!?]", low, maxsplit=1)[0]
+                hold = not ls or "[USER]".startswith(rest) or "\x3cstart_of_user_uploaded_file".startswith(rest)
+                if not hold and check_greeting:
+                    if "antigravity" in norm and len(ls) < 130 and not re.search(r"antigravity\b[^.!?\n]*[.!?]", low):
+                        hold = True
+                    elif len(norm) < 40 and any(p.startswith(norm) or norm.startswith(p) for p in ("hello", "hi", "hey", "i'm", "i am")):
+                        hold = True
+                if not hold and hide_routing:
+                    if "file and coding" in first_sent and len(ls) < 660:
+                        hold = True
+                    elif not re.search(r"[.!?]", low) and len(ls) < 330:
+                        hold = True
+                if hold:
+                    hold_cut = rel
+                    break
+            nl = self.buf.find("\n", nl + 1)
+        if cuts:
+            cut = min(cuts)
+            if hold_cut is not None:
+                cut = min(cut, hold_cut)
+            safe_part = tail[:cut].rstrip(" \t\r\n")
+            if safe_part:
+                self.emit(safe_part)
+                self.emitted_text += safe_part
+            self.stopped = True
+            return
+        safe = min(len(tail) - 16, len(tail.rstrip(" \t\r\n")))
+        if "\x3cstart_of_user" in tail[-28:]:
+            safe = min(safe, tail.rfind("\x3cstart_of_user"))
+        if hold_cut is not None:
+            safe = min(safe, len(tail[:hold_cut].rstrip(" \t\r\n")))
+        if safe > 0:
+            part = tail[:safe]
+            self.emit(part)
+            self.emitted_text += part
+
+
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -1705,7 +2755,13 @@ class H(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         if path == "/shutdown":
             self.send_json(200, {"ok": True})
-            threading.Timer(0.3, lambda: os._exit(0)).start()
+            def _stop():
+                time.sleep(0.15)
+                if SESSION_POOL is not None:
+                    SESSION_POOL.shutdown(timeout=1.5)
+                HTTP_POOL.clear()
+                os._exit(0)
+            threading.Thread(target=_stop, daemon=True).start()
             return
         m = re.search(r"/models/([^/:]+):(\w+)$", path)
         started = time.perf_counter()
@@ -1734,7 +2790,30 @@ class H(BaseHTTPRequestHandler):
         tag = tag[1] if tag else None
         inflight(tag, 1)
         kept = {}
-        timing = TIMING.request = {"attempts": 0, "input_chars": 0, "t0": time.monotonic(),
+        is_sse = verb == "streamGenerateContent" and "alt=sse" in self.path
+        sse_started = False
+
+        def send_sse_frame(payload):
+            nonlocal sse_started
+            if client_gone(self.connection):
+                raise ClientGone("client disconnected")
+            try:
+                if not sse_started:
+                    self.send_response(200)
+                    self.send_header("content-type", "text/event-stream")
+                    self.send_header("cache-control", "no-cache")
+                    self.send_header("transfer-encoding", "chunked")
+                    self.end_headers()
+                    sse_started = True
+                raw_frame = f"data: {json.dumps(payload)}\r\n\r\n".encode("utf-8")
+                self.wfile.write(f"{len(raw_frame):x}\r\n".encode("ascii") + raw_frame + b"\r\n")
+                self.wfile.flush()
+            except OSError as exc:
+                raise ClientGone("client disconnected") from exc
+
+        prose_streamer = ProseStreamer(lambda _: None)
+        full, usage_keys = "", ()
+        timing = TIMING.request = {"attempts": 0, "input_chars": 0, "t0": time.monotonic(), "fresh_reason": None,
                                    "gone": lambda: client_gone(self.connection)}
         fail = None
         try:
@@ -1745,14 +2824,22 @@ class H(BaseHTTPRequestHandler):
                 body = with_compact_note(body)
             prompt, files = build_prompt(body)
             original = body
-            keys = request_keys(body, model)
+            full = prompt
             usage_keys = prefix_keys(body, model, range(1, len(body.get("contents", [])) + 1))
-            limit = learned_limit(body, model, keys)
-            fits = len(prompt) <= limit
-            if not fits:
-                body = shrink(body, limit)
-                log(f"{model}: {len(prompt):,} chars is over Gemini Enterprise's size limit; cut the largest tool outputs")
-                prompt, files = build_prompt(body)
+            has_tools = bool(original.get("tools")) or any("functionCall" in p for c in original.get("contents") or []
+                                                           for p in c.get("parts", []))
+            keep_greeting = bool(re.search(r"\b(?:who|what) are you\b|\byour name\b", prompt[prompt.rfind("[USER]"):], re.I))
+            prose_streamer = ProseStreamer(
+                lambda txt: send_sse_frame({"candidates": [{"content": {"role": "model", "parts": [{"text": txt}]}, "index": 0}]}),
+                enabled=(is_sse and not summary and not has_tools),
+                keep_greeting=keep_greeting,
+            )
+            if is_sse:
+                timing["on_thought"] = lambda txt: send_sse_frame(
+                    {"candidates": [{"content": {"role": "model", "parts": [{"text": txt, "thought": True}]}, "index": 0}]}
+                )
+                timing["on_delta"] = prose_streamer.feed
+                timing["on_attempt"] = prose_streamer.reset_attempt
             (HERE / "last_prompt.txt").write_text(prompt, encoding="utf-8")  # debugging aid; overwritten each call
             # Keep the original JSON when no filtering or shortening changed the body.
             # Avoid re-encoding a multi-megabyte transcript for the debug snapshot.
@@ -1760,52 +2847,90 @@ class H(BaseHTTPRequestHandler):
             del incoming, raw
             t0 = time.perf_counter()
             sent, sent_files = None, 0
-            try:
-                r = reuse(body, model, keys) if fits else None  # a cut body never matches the kept chat
-                if r:
-                    text, kept["session"], sent, sent_files, kept["file_ids"] = r
-                else:
+            # Compaction summaries and one-turn toolless side calls (titles) never continue: keeping them only
+            # evicted live chats and cost a delete each (live: 977 side calls, 140 summaries).
+            keep = (load_config()["reuse_sessions"] and not summary
+                    and (original.get("tools") or len(original.get("contents") or []) > 1))
+            if not summary and trim_restatement("", body) == END_TURN:
+                set_fresh_reason("short_circuit")
+                log(f"{model}: ended a 3x checklist-only loop before calling upstream")
+                keys = {}
+                text = END_TURN
+            else:
+                keys = request_keys(body, model)
+                limit = learned_limit(body, model, keys)
+                cut, limit0 = body, limit
+                def fresh(b, note="", out=None, built=None):
+                    """complete() in a fresh chat on body b (note goes before the reply), cut to fit Gemini Enterprise's
+                    size limit, learning the limit on a rejection. Every fresh path uses this: a reused chat can grow
+                    past the limit, and a redo or retry of it used to fail the step. Returns (text, cut body, prompt)."""
+                    nonlocal limit, cut
                     for attempt in range(4):
+                        p, f = built if built and not attempt else build_prompt(b)
+                        if len(p) > limit:
+                            log(f"{model}: {len(p):,} chars is over Gemini Enterprise's size limit; "
+                                f"cut the largest tool outputs to fit {limit:,}")
+                            b = shrink(b, limit)
+                            p, f = build_prompt(b)
+                        cut = b  # what was sent, even if it then raises (a block's recovery must not resend more)
+                        (HERE / "last_prompt.txt").write_text(p, encoding="utf-8")
+                        i = p.rfind("[ASSISTANT]")
+                        q = (p[:i] + note + p[i:] if i >= 0 else note + p) if note else p
                         try:
-                            text = complete(prompt, model, files=files,
-                                            out=kept if load_config()["reuse_sessions"] and fits else None)
-                            if attempt:
+                            t = complete(q, model, files=f, out=out)
+                            if limit < limit0:  # lowered here or by an earlier call this step
                                 record_limit(original, model, limit)
-                            break
+                            return t, b, p
+                        except Blocked:
+                            if limit < limit0:  # a block is an answer: this size went through
+                                record_limit(original, model, limit)
+                            raise
                         except RuntimeError as e:
                             if TOO_BIG not in str(e) or attempt == 3:
                                 raise
-                            limit = min(limit, SAFE_SIZE, int(len(prompt) * 0.7))
-                            fits = False
+                            limit = min(limit, SAFE_SIZE, int(len(q) * 0.7))
+
+                try:
+                    # The size limit is per message, not per chat (reused chats passed 1M chars): a kept chat only
+                    # gets the new turns, so try it even when the full prompt would have to be cut.
+                    r = reuse(original, model, keys)
+                    if r:
+                        text, kept["session"], sent, sent_files, kept["file_ids"] = r
+                    else:  # a cut chat is kept too: the next fresh step would cut the same outputs again
+                        text, body, prompt = fresh(body, out=kept if keep else None, built=(prompt, files))
+                except Blocked:  # never end the user's session on a block: withhold the newest output, else explain
+                    body = cut  # the size-cut copy the block came from
+                    alt = without_last_results(body)
+                    text = None
+                    if alt is not None:
+                        log(f"{model}: still blocked; retrying with the newest tool output withheld")
+                        try:
+                            text, body, prompt = fresh(alt)  # later checks and redos use the withheld copy too
+                        except Blocked:
+                            pass
+                        except RuntimeError as e:  # still too big with the note in: the doctor tries smaller pieces
+                            if TOO_BIG not in str(e):
+                                raise
+                    if text is None:
+                        log(f"{model}: still blocked with the newest output withheld; looking for an older output that trips it")
+                        info = {}
+                        if len(build_prompt(body)[0]) > limit:  # fresh(alt) may have learned a lower limit
                             body = shrink(body, limit)
-                            log(f"{model}: over Gemini Enterprise's size limit at {len(prompt):,} chars; "
-                                f"cut the largest tool outputs to fit {limit:,}")
-                            prompt, files = build_prompt(body)
-                            (HERE / "last_prompt.txt").write_text(prompt, encoding="utf-8")
-            except Blocked:  # never end the user's session on a block: withhold the newest output, else explain
-                alt = without_last_results(body)
-                text = None
-                if alt is not None:
-                    log(f"{model}: still blocked; retrying with the newest tool output withheld")
-                    prompt, files = build_prompt(alt)
-                    try:
-                        text = complete(prompt, model, files=files)
-                    except Blocked:
-                        pass
-                if text is None:
-                    log(f"{model}: still blocked with the newest output withheld; looking for an older output that trips it")
-                    info = {}
-                    text = doctor(body, model, gone=lambda: client_gone(self.connection), info=info)
-                    if text is None and info.get("error"):
-                        log(f"{model}: filter recovery cut short ({info['error']}); answered with a note")
-                        text = RECOVERY_CUT
-                    if text == GAVE_UP_TEXT:
-                        log(f"{model}: doctor: blocked with every tool output withheld; the trigger is in the conversation text")
+                        text = doctor(body, model, gone=lambda: client_gone(self.connection), info=info)
+                        body = strip_bad(body)  # what the doctor answered on: later redos must not resend the trigger
+                        # the next step's body loses the trigger the same way: remember this chat under those keys
+                        original = strip_bad(original)
+                        keys = request_keys(original, model)
+                        if text is None and info.get("error"):
+                            log(f"{model}: filter recovery cut short ({info['error']}); answered with a note")
+                            text = RECOVERY_CUT
+                        if text == GAVE_UP_TEXT:
+                            log(f"{model}: doctor: blocked with every tool output withheld; the trigger is in the conversation text")
+                            STATE.update(gave_up=STATE["gave_up"] + 1, gave_up_model=model)
+                    if text is None:
+                        log(f"{model}: blocked even with output withheld; answered with a note instead of an error")
+                        text = GAVE_UP
                         STATE.update(gave_up=STATE["gave_up"] + 1, gave_up_model=model)
-                if text is None:
-                    log(f"{model}: blocked even with output withheld; answered with a note instead of an error")
-                    text = GAVE_UP
-                    STATE.update(gave_up=STATE["gave_up"] + 1, gave_up_model=model)
             trimmed = text if summary else trim_restatement(text, body)
             if trimmed != text:
                 log(f"{model}: dropped a restatement of this turn's answer after a checklist update")
@@ -1819,33 +2944,68 @@ class H(BaseHTTPRequestHandler):
                     "stopped before reading all the files" if note.startswith(READ_ALL_NOTE[:60]) else
                     "ended with checklist steps unfinished" if note.startswith(UNFINISHED_NOTE[:60]) else
                     "was the web app's error")
-                log(f"{model}: reply {why}; asking again in a fresh chat")
+                try:
+                    again = ask_in_chat(note, model, kept, body) if note.startswith(IN_CHAT_NOTES) else None
+                except RequestDeadline:  # nothing was sent: the first reply and its chat stand
+                    log(f"{model}: reply {why}; out of time to ask again, kept it")
+                    note = again = None
+                if note is None:
+                    pass
+                elif again is not None:
+                    log(f"{model}: reply {why}; asked again in the same chat, which fixed it")
+                    text = again
+                else:
+                    log(f"{model}: reply {why}; asking again in a fresh chat")
+                    if kept.get("session"):
+                        discard(kept.pop("session"))
+                    try:
+                        # Kept like any fresh step: an in-chat ask already leaves its note in the chat, and this
+                        # one only adds the note to the last turn. Dropping it made the next step resend everything.
+                        text, _, _ = fresh(body, note, out=kept if keep else None)
+                        if sent is not None:
+                            set_fresh_reason("redo_fresh", overwrite=True)
+                        sent = None  # the answer came from the fresh chat: don't log it as a reused one
+                    except (Blocked, RequestDeadline):
+                        pass  # keep the first reply rather than fail the step
+                    except RuntimeError as e:  # still over the size limit after 4 cuts: same
+                        if TOO_BIG not in str(e):
+                            raise
+            if summary and text not in NOTES and bad_summary(text):  # one more try in a fresh chat (an error keeps the chat); a note already tried everything
+                log(f"{model}: no usable compaction summary; writing it again in a fresh chat")
                 if kept.get("session"):
                     discard(kept.pop("session"))
-                i = prompt.rfind("[ASSISTANT]")
-                try:
-                    text = complete(prompt[:i] + note + prompt[i:] if i >= 0 else note + prompt, model, files=files)
-                except (Blocked, RequestDeadline):
-                    pass  # keep the first reply rather than fail the step
+                text, _, _ = fresh(body)
+                if sent is not None:
+                    set_fresh_reason("bad_summary_retry", overwrite=True)
+                sent = None
             if WEB_FAILURE.match(text):  # live: failed twice in fresh chats; the canned text ended the agent's turn
+                if kept.get("session"):  # its chat ends in the failure, not in the reply agy gets
+                    discard(kept.pop("session"))
                 alt = without_last_results(body)
                 if alt is not None:
                     log(f"{model}: web app's error again; retrying with the newest tool output withheld")
-                    p, f = build_prompt(alt)
                     try:
-                        text = complete(p, model, files=f)
+                        text, _, _ = fresh(alt)
+                        if sent is not None:
+                            set_fresh_reason("web_failure_retry", overwrite=True)
+                        sent = None
                     except (Blocked, RequestDeadline):
                         pass
+                    except RuntimeError as e:
+                        if TOO_BIG not in str(e):
+                            raise
                 if WEB_FAILURE.match(text):
                     log(f"{model}: web app's error every time; answered with a note instead")
                     text = WEB_GAVE_UP
             (HERE / "last_reply.txt").write_text(text, encoding="utf-8")
-            if summary and (text in NOTES or len(text.strip()) < 200):
+            if summary and bad_summary(text):
                 # Accepted as the summary, a note or a blank would wipe the agent's memory of the chat; an error keeps it.
                 raise RuntimeError(f"no usable compaction summary (got {len(text.strip())} chars); keeping the full chat")
-            out = gemini_response(text, model, prompt, summary=summary, keys=usage_keys)
+            out = gemini_response(text, model, full, summary=summary, keys=usage_keys)
+            if kept.get("session") and not keep:  # a summary answered in a kept chat: that chat is done
+                discard(kept.pop("session"))
             if kept.get("session"):
-                remember(body, model, kept["session"], out["candidates"][0]["content"], kept.get("file_ids", []), keys)
+                remember(original, model, kept["session"], out["candidates"][0]["content"], kept.get("file_ids", []), keys)
         except Exception as e:
             if kept.get("session"):
                 discard(kept["session"])
@@ -1856,7 +3016,7 @@ class H(BaseHTTPRequestHandler):
             if isinstance(e, RequestDeadline) and not summary:  # the turn goes on with an explanation, not an error
                 log(f"{model}: {e}; answered with a note instead")
                 text = DEADLINE_NOTE
-                out = gemini_response(text, model, prompt, keys=usage_keys)
+                out = gemini_response(text, model, full, keys=usage_keys)
             else:
                 STATE.update(errors=STATE["errors"] + 1, last_error=f"{time.strftime('%H:%M:%S')} {e}"[:300])
                 log(f"upstream error: {e}")
@@ -1867,6 +3027,15 @@ class H(BaseHTTPRequestHandler):
                 STATE["busy"] -= 1
             inflight(tag, -1)  # before replying, so the T3 shim's keepalive stops even if the reply write stalls
         if fail:
+            if sse_started:
+                try:
+                    send_sse_frame(fail)
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                except (OSError, ClientGone):
+                    pass
+                self.close_connection = True
+                return
             return self.send_json(502, fail)
         parts = out["candidates"][0]["content"]["parts"]
         finished = time.perf_counter()
@@ -1875,10 +3044,22 @@ class H(BaseHTTPRequestHandler):
             + (f" + {sent_files if sent else len(files)} files" if (sent_files if sent else files) else "") + f", {len(text):,} out, "
             f"{sum('functionCall' in p for p in parts)} tool calls, {finished - t0:.1f}s"
             f" prep_s={t0 - started:.3f} first_upstream_text_s={first} ready_s={finished - started:.3f}"
-            f" attempts={timing['attempts']} attempted_chars={timing['input_chars']}")
+            f" attempts={timing['attempts']} attempted_chars={timing['input_chars']}"
+            + (f" fresh_reason={timing['fresh_reason']}" if not sent and timing.get("fresh_reason") else ""))
         if verb == "generateContent":
             return self.send_json(200, out)
-        # ponytail: single SSE chunk after the full answer; true token streaming if latency bothers you
+        if sse_started:
+            if prose_streamer.emitted_text and parts and "text" in parts[0] and parts[0]["text"].startswith(prose_streamer.emitted_text):
+                rem = parts[0]["text"][len(prose_streamer.emitted_text):]
+                tail_parts = ([{"text": rem}] if rem else []) + parts[1:]
+                out["candidates"][0]["content"]["parts"] = tail_parts or [{"text": ""}]
+            try:
+                send_sse_frame(out)
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            except (OSError, ClientGone):
+                self.close_connection = True
+            return
         sse = "alt=sse" in self.path
         data = (f"data: {json.dumps(out)}\r\n\r\n" if sse else json.dumps([out])).encode()
         self.send_response(200)
@@ -2081,7 +3262,7 @@ def setup_t3():
 
 
 def main():
-    global AUTH
+    global AUTH, SESSION_POOL
     cmd = sys.argv[1] if len(sys.argv) > 1 else "serve"
     if cmd == "shim":
         return shim(sys.argv[2:])
@@ -2111,13 +3292,19 @@ def main():
         return
     try:  # bind before opening the browser: a second copy exits here instead of fighting over the profile
         ThreadingHTTPServer.allow_reuse_address = False  # on Windows reuse lets two servers share a port
+        ThreadingHTTPServer.request_queue_size = 128  # default 5: 20+ agents connecting at once could be refused
         server = ThreadingHTTPServer(("127.0.0.1", PORT), H)
     except OSError:
         return log(f"port {PORT} is already in use (connector already running?); exiting")
     AUTH = Auth(headless=not CFG["show_browser"])
+    SESSION_POOL = SessionPool()
+    SESSION_POOL.start()
     log(f"gemproxy listening on http://127.0.0.1:{PORT}")
     threading.Thread(target=reap_sessions, daemon=True).start()
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    finally:
+        SESSION_POOL.shutdown()
 
 
 if __name__ == "__main__":

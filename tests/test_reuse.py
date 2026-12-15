@@ -3,10 +3,13 @@ import json, sys, pathlib, tempfile, threading, urllib.request, itertools
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 sys.stdout.reconfigure(encoding="utf-8")
 import gemproxy as g
+SUMMARY_SENDS = 4  # first try, newest withheld, then the doctor's probes: never one more fresh try
 from http.server import ThreadingHTTPServer
 
 g.HERE = pathlib.Path(tempfile.mkdtemp())
 g.CONFIG = g.HERE / "config.json"
+g.BAD_FILE = g.HERE / "bad_outputs.json"  # never the repo's: a leftover would change later runs
+g.BAD.clear()
 g.time.sleep = lambda s: None
 ids = itertools.count(1)
 sent, deleted, replies = [], [], []
@@ -174,7 +177,7 @@ for said_only in (live, "Let me check the tests first.", "I'm going to start by 
     replies[:] = [said_only, "```call read_file\n{\"Path\": \"C:/x/CLAUDE.md\"}\n```"]
     n = len(sent)
     parts = post({"contents": [ask]})["candidates"][0]["content"]["parts"]
-    assert parts[0]["functionCall"]["name"] == "read_file" and g.INTENT_NOTE in sent[-1][1], (said_only, parts)
+    assert parts[0]["functionCall"]["name"] == "read_file" and g.INTENT_NOTE.strip() in sent[-1][1], (said_only, parts)
 # not re-asked: asking the user before acting, or announcing with the call attached
 for fine_reply in ("I'll read the logs once you tell me which day. Which one?",
                    "I'll read CLAUDE.md first.\n```call read_file\n{\"Path\": \"C:/x/CLAUDE.md\"}\n```"):
@@ -272,7 +275,31 @@ n = len(seen)  # the next step fits on the first try: the limit was learned
 replies[:] = ["Next."]
 post({"contents": big + [{"role": "model", "parts": [{"text": "Summary."}]}, {"role": "user", "parts": [{"text": "thanks"}]}]})
 assert len(seen) == n + 1 and seen[-1] <= 300_000, seen[n:]
+# 14b. The cut chat is kept: the step that continues from its delivered reply sends only the new turn, even though
+#      the full transcript is still over the learned limit (the limit is per message, not per chat).
+cut_chat = sent[-1][0]
+assert cut_chat not in deleted
+replies[:] = ["Done."]
+whole = big + [{"role": "model", "parts": [{"text": "Summary."}]}, {"role": "user", "parts": [{"text": "thanks"}]},
+               {"role": "model", "parts": [{"text": "Next."}]}, {"role": "user", "parts": [{"text": "go on"}]}]
+out = post({"contents": whole})
+assert len(seen) == n + 2 and sent[-1][0] == cut_chat and seen[-1] < 1000, (sent[-1][0], seen[n:])
+# usage reports the whole conversation, not a cut copy nobody sent: agy must still see when to compact
+est = len(g.build_prompt({"contents": whole, "tools": TOOLS})[0]) // 4
+assert out["usageMetadata"]["promptTokenCount"] == g.reported_tokens(est), (out["usageMetadata"], est)
+assert out["usageMetadata"]["promptTokenCount"] > 300_000 // 4  # more than any cut copy (<= 300k chars) reports
 g.assist, g.SIZE_LIMIT[0] = real_assist, 10 ** 9
+# 14c. Side calls (one turn, no tools: titles) and compaction summaries are never kept: they never continue, and
+#      keeping them evicted live chats and cost a delete each.
+say = lambda t: {"role": "user", "parts": [{"text": t}]}
+n = len(sent)
+urllib.request.urlopen(urllib.request.Request(url, json.dumps({"contents": [say("title this chat")]}).encode(),
+                                              {"content-type": "application/json"})).read()
+assert len(sent) == n + 1 and sent[-1][0] in deleted, sent[-1][0]
+before = set(e["session"] for e in g.SESSIONS.values())
+replies[:] = ["x" * 300]
+post({"contents": [say("hi"), {"role": "model", "parts": [{"text": "hello"}]}, say(g.COMPACT_ASK)]})
+assert sent[-1][0] in deleted and sent[-1][0] not in {e["session"] for e in g.SESSIONS.values()} - before
 # 15. Every reply opened "Hello! I'm Antigravity." because the header said it "introduces itself" (live, 2/2)
 assert "introduces itself" not in g.HEADER and "never Gemini Enterprise" in g.HEADER
 # 16. ...and it still greeted in a kept chat (old header + copies in history, live): cut from replies and history
@@ -301,7 +328,7 @@ open_tick = {"role": "model", "parts": [{"functionCall": {"name": "update_steps"
 replies[:] = [UPD]
 n = len(sent)
 parts = post({"contents": [ask, asked, ok_as_model, open_tick, ok_as_model, open_tick, ok_as_model]})["candidates"][0]["content"]["parts"]
-assert len(sent) == n + 1 and parts == [{"text": g.END_TURN}], (parts, sent[n:])
+assert len(sent) == n and parts == [{"text": g.END_TURN}], (parts, sent[n:])
 # 19. Live: it wrote a long message, asked via ask_question, the user answered "1", it ticked its checklist, then its
 #     real reply to the answer was dropped as a "restatement" and the user got "Done.". A tool result is new input.
 long_q = {"role": "model", "parts": [{"text": "Packaging this is hard. " * 20},
@@ -419,4 +446,339 @@ assert g.WITHHELD in sent[-1][1] and g.WITHHELD not in sent[-2][1], "newest outp
 replies[:] = [FAIL, FAIL, FAIL]
 txt = post({"contents": step})["candidates"][0]["content"]["parts"][0]["text"]
 assert txt == g.WEB_GAVE_UP and not g.WEB_FAILURE.match(txt), txt
+# 24. A reply that stops early (announced a step, no tool call) is asked again IN THE SAME CHAT first: only the short
+#     note is sent, the chat is kept for the next step, and no 0.5-2M char resend. If that answer still stops early,
+#     it falls back to the fresh-chat redo exactly as before.
+CALL = "```call read_file\n{\"Path\": \"C:/a.txt\"}\n```"
+ask = [user("fix the bug in a.txt")]
+post({"contents": ask})  # first step: fresh chat, kept
+replies[:] = ["Done reading the task. I'll read a.txt next.", CALL]
+n = len(sent)
+nxt = ask + did("read_file", {"Path": "C:/a.txt"})  # continues from the call it delivered: the kept chat
+out = post({"contents": nxt})
+assert out["candidates"][0]["content"]["parts"][0]["functionCall"]["name"] == "read_file", out
+assert len(sent) == n + 2 and sent[-1][0] == sent[-2][0], sent[-2:]  # same chat both times
+assert sent[-1][1].startswith("(Note from the connector") and len(sent[-1][1]) < 400, sent[-1][1][:80]
+assert sent[-1][0] not in deleted  # kept for the next step
+same = sent[-1][0]
+replies[:] = ["I'll read a.txt next.", "I'll read it now.", CALL]  # the nudge in the chat doesn't help
+n = len(sent)
+out = post({"contents": nxt + did("read_file", {"Path": "C:/a.txt"})})
+assert out["candidates"][0]["content"]["parts"][0]["functionCall"]["name"] == "read_file", out
+assert len(sent) == n + 3, sent[n:]
+assert sent[n + 1][0] == sent[n][0] and sent[n + 2][0] != sent[n][0]  # in chat, then a fresh chat
+assert g.INTENT_NOTE in sent[n + 2][1] and "fix the bug in a.txt" in sent[n + 2][1]  # full prompt + note
+assert sent[n][0] in deleted  # the chat that didn't recover is dropped
+# 25. A fresh-chat redo keeps its chat: the next step continues there with only the new turn.
+ask = [user("fix the bug in b.txt")]
+replies[:] = ["I'll read b.txt next.", "I'll read it now.", CALL]  # in-chat nudge fails, fresh redo works
+n = len(sent)
+post({"contents": ask})
+assert len(sent) == n + 3 and g.INTENT_NOTE in sent[-1][1] and sent[-1][0] not in deleted, sent[n:]
+step2 = ask + did("read_file", {"Path": "C:/a.txt"})
+redo_chat = sent[-1][0]
+post({"contents": step2})
+assert sent[-1][0] == redo_chat and "fix the bug in b.txt" not in sent[-1][1], sent[-1]
+# 26. Couldn't send (URLError: the request never reached Google): retried in the SAME kept chat, no full resend.
+#     A reset after sending may have added the turn, so that still goes to a fresh chat.
+import urllib.error
+plain = g.assist
+def flaky(errs):
+    def f(prompt, *a, **k):
+        if errs and k.get("session"):
+            raise errs.pop(0)
+        return plain(prompt, *a, **k)
+    return f
+chat = sent[-1][0]
+step3 = step2 + did("read_file", {"Path": "C:/a.txt"})
+g.assist = flaky([urllib.error.URLError(ConnectionResetError(10054, "reset"))])
+n = len(sent)
+post({"contents": step3})
+assert len(sent) == n + 1 and sent[-1][0] == chat and "fix the bug in b.txt" not in sent[-1][1], sent[n:]
+step4 = step3 + did("read_file", {"Path": "C:/a.txt"})
+g.assist = flaky([ConnectionResetError(10054, "reset mid-reply")])
+post({"contents": step4})
+assert sent[-1][0] != chat and "fix the bug in b.txt" in sent[-1][1] and chat in deleted, sent[-1]
+g.assist = plain
+# 27. A nudge answered with nothing is not a fix: it falls back to the fresh-chat redo.
+ask = [user("fix the bug in c.txt")]
+post({"contents": ask})
+replies[:] = ["I'll read c.txt next.", "", CALL]
+n = len(sent)
+out = post({"contents": ask + did("read_file", {"Path": "C:/a.txt"})})
+assert len(sent) == n + 3 and g.INTENT_NOTE in sent[-1][1], sent[n:]
+assert out["candidates"][0]["content"]["parts"][0]["functionCall"]["name"] == "read_file"
+# 28. A compaction summary answered in a kept chat: that chat is deleted afterwards, not kept under a dead key.
+first = [user("start the summary test")]
+post({"contents": first})
+chat = sent[-1][0]
+replies[:] = ["x" * 300]
+post({"contents": first + did("read_file", {"Path": "C:/a.txt"}) + [user(g.COMPACT_ASK)]})
+assert sent[-1][0] == chat and chat in deleted and chat not in {e["session"] for e in g.SESSIONS.values()}
+# 29. A reused chat can grow past the size limit (only new turns are sent). When a step there must be asked again in
+#     a fresh chat (web app error), the full prompt is too big: it is cut to fit and the limit learned, not a 502.
+def sized(prompt, *a, **k):
+    if len(prompt) > 300_000:
+        raise RuntimeError('widgetStreamAssist 400: "Your request couldn\u2019t be completed because it exceeded the size limit."')
+    return plain(prompt, *a, **k)
+g.assist = sized
+g.REJECTED_PREFIXES.clear()
+grow = [user("review the big files")]
+post({"contents": grow})
+for i in range(2):
+    grow = grow + did("read_file", {"Path": "C:/a.txt"}, f"part{i} " + "y" * 200_000)
+    post({"contents": grow})  # reused: only the new 200k output is sent
+grow = grow + did("read_file", {"Path": "C:/a.txt"}, "small")
+replies[:] = [FAIL, FAIL, "Reviewed both parts."]
+n = len(sent)
+txt = post({"contents": grow})["candidates"][0]["content"]["parts"][0]["text"]
+assert txt == "Reviewed both parts.", txt
+assert g.REJECTED_PREFIXES and all(len(p) <= 300_000 for _, p in sent[n:]), [len(p) for _, p in sent[n:]]
+g.assist = plain
+# 30. A nudge answered with only <thought> tags is not a fix either (agy would get an empty reply).
+ask = [user("fix the bug in d.txt")]
+post({"contents": ask})
+replies[:] = ["I'll read d.txt next.", "<thought>should read it</thought>", CALL]
+n = len(sent)
+out = post({"contents": ask + did("read_file", {"Path": "C:/a.txt"})})
+assert len(sent) == n + 3 and out["candidates"][0]["content"]["parts"][0]["functionCall"]["name"] == "read_file"
+# 31. A summary that fails in the reused chat (web app error) is written in a fresh chat, not a 502.
+first = [user("start summary test two")]
+post({"contents": first})
+chat = sent[-1][0]
+replies[:] = [FAIL, "S" * 300]
+out = post({"contents": first + did("read_file", {"Path": "C:/a.txt"}) + [user(g.COMPACT_ASK)]})
+assert out["candidates"][0]["content"]["parts"][0]["text"] == "S" * 300 and sent[-1][0] != chat and chat in deleted
+# 32. Out of time while retrying a send to the kept chat: the step answers with the deadline note, no fresh resend.
+ask = [user("deadline test")]
+post({"contents": ask})
+g.assist, budget = flaky([urllib.error.URLError(ConnectionResetError(10054, "reset"))]), g.RETRY_BUDGET
+g.RETRY_BUDGET = -1
+n = len(sent)
+txt = post({"contents": ask + did("read_file", {"Path": "C:/a.txt"})})["candidates"][0]["content"]["parts"][0]["text"]
+g.assist, g.RETRY_BUDGET = plain, budget
+assert txt == g.DEADLINE_NOTE and len(sent) == n, (txt[:60], sent[n:])
+# 33. Over the size limit AND blocked: the cut copy gets blocked, so recovery (withhold newest, then the doctor) works
+#     on that cut copy. It used to get the uncut conversation and every probe and answer failed as too big.
+def sized_block(prompt, *a, **k):
+    k.pop("tick", None)  # the doctor's probes pass a progress hook the plain fake doesn't take
+    if len(prompt) > 300_000:
+        raise RuntimeError('widgetStreamAssist 400: "Your request couldn\u2019t be completed because it exceeded the size limit."')
+    if "POISON" in prompt:
+        replies.insert(0, g.BLOCKED)  # through the normal fake, so the chat exists like a real blocked one
+    return plain(prompt, *a, **k)
+g.assist = sized_block
+g.REJECTED_PREFIXES.clear()
+step = [user("check the logs")] + did("read_file", {"Path": "C:/p.txt"}, "POISON here")
+for i in range(3):
+    step = step + did("read_file", {"Path": "C:/a.txt"}, f"log{i} " + "z" * 150_000)
+step = step + did("read_file", {"Path": "C:/b.txt"}, "last small output")
+replies[:] = ["Checked the logs."] * 40
+n = len(sent)
+txt = post({"contents": step})["candidates"][0]["content"]["parts"][0]["text"]
+assert txt == "Checked the logs.", txt
+assert all(len(p) <= 300_000 for _, p in sent[n:]), [len(p) for _, p in sent[n:]]
+assert g.REJECTED_PREFIXES, "the limit learned before the block is remembered"
+replies[:] = []
+g.assist = plain
+# 34. A summary is judged on what agy would get: thinking tags, the fallback banner and the web app's error don't count.
+assert g.bad_summary("<thought>" + "x" * 300 + "</thought>")
+assert g.bad_summary("(Your organization's security policy blocked gemini-4-neon's reply 3x; this step used gemini-4-carbon.)\n\n" + FAIL)
+assert g.bad_summary(g.DEADLINE_NOTE) and not g.bad_summary("## Task\n" + "Detail. " * 40)
+# ...and one failed summary in a FRESH chat gets one more try too
+replies[:] = [FAIL, "T" * 300]
+out = post({"contents": [user("summary fresh"), {"role": "model", "parts": [{"text": "ok"}]}, user(g.COMPACT_ASK)]})
+assert out["candidates"][0]["content"]["parts"][0]["text"] == "T" * 300, out
+# 35. Out of time when the nudge would go out: nothing was sent, so the first reply AND its kept chat stand.
+ask = [user("deadline nudge test")]
+post({"contents": ask})
+def timed(prompt, *a, **k):  # the real assist() checks the step's budget before every attempt after the first
+    t = getattr(g.TIMING, "request", None)
+    if t is not None:
+        g.check_request(t, again=t["attempts"] > 0)
+        t["attempts"] += 1
+    return plain(prompt, *a, **k)
+budget, g.assist = g.RETRY_BUDGET, timed
+g.RETRY_BUDGET = -1
+replies[:] = ["I'll read a.txt next."]
+n = len(sent)
+txt = post({"contents": ask + did("read_file", {"Path": "C:/a.txt"})})["candidates"][0]["content"]["parts"][0]["text"]
+g.RETRY_BUDGET, g.assist = budget, plain
+assert txt == "I'll read a.txt next." and len(sent) == n + 1 and sent[-1][0] not in deleted, (txt, sent[n:])
+assert sent[-1][0] in {e["session"] for e in g.SESSIONS.values()}
+# 36. Newest output blocked, recovered with it withheld, then that answer needs asking again: the redo uses the
+#     withheld copy too (it used to resend the blocked output and burn 3 more blocked tries).
+def block_newest(prompt, *a, **k):
+    if "NEWPOISON" in prompt:
+        replies.insert(0, g.BLOCKED)
+    return plain(prompt, *a, **k)
+g.assist = block_newest
+step = [user("new poison test")] + did("read_file", {"Path": "C:/n.txt"}, "NEWPOISON")
+replies[:] = [g.BLOCKED] * 0 + ["I'll read n.txt again next.", CALL]
+n = len(sent)
+out = post({"contents": step})
+g.assist = plain
+assert out["candidates"][0]["content"]["parts"][0]["functionCall"]["name"] == "read_file", out
+assert sum("NEWPOISON" in p for _, p in sent[n:]) == 3, [("NEWPOISON" in p) for _, p in sent[n:]]
+# 37. Cutting oversized outputs works on huge (over 500k) and structured (MCP content list) outputs.
+huge = {"contents": [user("x")] + did("read_file", {"Path": "C:/h"}, "h" * 3_500_000) + [user("go")]}
+mcp = {"contents": [user("x"), {"role": "model", "parts": [{"functionCall": {"name": "mcp", "args": {}}}]},
+       {"role": "user", "parts": [{"functionResponse": {"name": "mcp", "response": {"content": [{"type": "text", "text": "m" * 420_000}]}}}]},
+       user("go")]}
+for b in (huge, mcp):
+    assert len(g.build_prompt(g.shrink(b, 300_000))[0]) <= 300_000, len(g.build_prompt(g.shrink(b, 300_000))[0])
+# 38. More cutting shapes: a short string next to a big structured field (cut the big one), escaping-heavy text at
+#     the front, many small outputs beside one big one (only the big one is cut), and empty responses left alone.
+def tool(name, resp):
+    return [{"role": "model", "parts": [{"functionCall": {"name": name, "args": {}}}]},
+            {"role": "user", "parts": [{"functionResponse": {"name": name, "response": resp}}]}]
+mixed = {"contents": [user("x")] + tool("mcp", {"status": "ok", "content": [{"type": "text", "text": "m" * 420_000}]}) + [user("go")]}
+cut = g.shrink(mixed, 300_000)
+assert len(g.build_prompt(cut)[0]) <= 300_000
+assert cut["contents"][2]["parts"][0]["functionResponse"]["response"]["status"] == "ok"
+for front in ("\U0001F600" * 60_000, "\x00" * 60_000, '"\\\n' * 30_000):
+    b = {"contents": [user("x")] + tool("read_file", {"output": front + "a" * 400_000}) + [user("go")]}
+    assert len(g.build_prompt(g.shrink(b, 300_000))[0]) <= 300_000
+many = {"contents": [user("x")] + sum((tool("read_file", {"output": f"s{i} " + "q" * 170}) for i in range(1500)), [])
+        + tool("read_file", {"output": "B" * 50_000}) + tool("read_file", {}) + [user("go")]}
+limit = len(g.build_prompt(many)[0]) - 10_000
+cut = g.shrink(many, limit)
+assert len(g.build_prompt(cut)[0]) <= limit
+small = [c for c in cut["contents"] if "functionResponse" in c["parts"][0]][:1500]
+assert all("cut by the connector" not in json.dumps(c) for c in small)  # only the big one was cut
+assert cut["contents"][-2]["parts"][0]["functionResponse"]["response"] == {}
+# 39. The doctor found an older output that trips the filter; its answer then needed asking again: that redo must
+#     not resend the output the doctor just withheld.
+def old_poison(prompt, *a, **k):
+    k.pop("tick", None)
+    if "OLDPOISON" in prompt:
+        replies.insert(0, g.BLOCKED)
+    elif "(Note from the connector" in prompt:
+        replies.insert(0, CALL)
+    else:
+        replies.insert(0, "I'll read a.txt next.")
+    return plain(prompt, *a, **k)
+g.assist = old_poison
+step = [user("old poison test")] + did("read_file", {"Path": "C:/o.txt"}, "OLDPOISON") \
+    + did("read_file", {"Path": "C:/c.txt"}, "clean") + did("read_file", {"Path": "C:/d.txt"}, "clean too")
+n = len(sent)
+out = post({"contents": step})
+g.assist, replies[:] = plain, []
+assert out["candidates"][0]["content"]["parts"][0]["functionCall"]["name"] == "read_file", out
+note_sends = [(c, p) for c, p in sent[n:] if "(Note from the connector" in p]
+assert note_sends and not any("OLDPOISON" in p for _, p in note_sends), len(note_sends)
+# ...and the redo's chat is kept under the keys the NEXT step has (its body loses OLDPOISON the same way)
+redo_chat = note_sends[-1][0]
+n = len(sent)
+post({"contents": step + [{"role": "model", "parts": out["candidates"][0]["content"]["parts"]}]
+      + [{"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": "after doctor"}}}]}]})
+assert len(sent) == n + 1 and sent[-1][0] == redo_chat and "old poison test" not in sent[-1][1], (sent[n:], redo_chat)
+g.BAD.clear()
+# 40. An empty tool response is left alone even when everything must go (it used to crash the cut); a summary that
+#     is only long because of a greeting agy never sees is still too short.
+tiny = {"contents": [user("x")] + tool("a", {}) + tool("b", {"output": "x" * 1000}) + [user("go")]}
+cut = g.shrink(tiny, len(g.build_prompt(tiny)[0]) - 2000)
+assert cut["contents"][2]["parts"][0]["functionResponse"]["response"] == {}
+assert g.bad_summary("I'm Antigravity and this is the summary of the work. " + "d" * 170)
+# 41. Per-field cutting: many small fields (flags, exit codes) beside big ones stay whole and are never grown into a
+#     longer cut notice; a response with 20 big fields is cut evenly, not one field to nothing per pass.
+flags = {"output": "F" * 400_000, **{f"flag{i}": True for i in range(30)}, "code": 0, "note": "ok"}
+b = {"contents": [user("x")] + tool("run", flags) + [user("go")]}
+cut = g.shrink(b, 300_000)
+resp = cut["contents"][2]["parts"][0]["functionResponse"]["response"]
+assert len(g.build_prompt(cut)[0]) <= 300_000 and resp["code"] == 0 and resp["note"] == "ok" and resp["flag7"] is True
+wide = {"contents": [user("x")] + tool("mcp", {f"f{i}": "w" * 50_000 for i in range(20)}) + [user("go")]}
+cut = g.shrink(wide, 300_000)
+resp = cut["contents"][2]["parts"][0]["functionResponse"]["response"]
+assert len(g.build_prompt(cut)[0]) <= 300_000
+kept_lens = sorted(len(v) for v in resp.values())
+assert kept_lens[0] > 5_000 and kept_lens[-1] - kept_lens[0] < 1_000, kept_lens  # every field keeps an even share
+fine = {"contents": [user("x")] + tool("mcp", {f"k{i}": "v" * 150 for i in range(300)}) + [user("go")]}
+before = len(g.build_prompt(fine)[0])
+assert len(g.build_prompt(g.shrink(fine, before - 40_000))[0]) <= before  # fields shorter than the notice never grow
+# 42. A compaction summary that comes back as one of the connector's own notes (blocked everywhere): no extra fresh
+#     try (the doctor already tried everything), and the step fails so agy keeps the full chat.
+def all_blocked(prompt, *a, **k):
+    k.pop("tick", None)
+    replies.insert(0, g.BLOCKED)
+    return plain(prompt, *a, **k)
+g.assist = all_blocked
+first = [user("blocked summary test")] + did("read_file", {"Path": "C:/z.txt"}, "zz")
+n = len(sent)
+try:
+    post({"contents": first + [user(g.COMPACT_ASK)]})
+    raise AssertionError("a note was accepted as the summary")
+except urllib.error.HTTPError as e:
+    assert e.code >= 500, e.code
+g.assist, replies[:] = plain, []
+asks = sum(g.COMPACT_ASK[:40] in p for _, p in sent[n:])
+print("summary sends when blocked everywhere:", asks)
+assert asks == SUMMARY_SENDS, asks
+g.BAD.clear()
+# 43. Pre-call 3x bookkeeping loop short-circuits with 0 upstream calls and preserves the warm session + files.
+g.SESSIONS.clear()
+bk_u = user("design it")
+replies[:] = ["A" * 350 + "\n```call update_steps\n" + json.dumps({"steps": [{"title": "T", "status": "in_progress"}]}) + "\n```"]
+r_step1 = post({"contents": [bk_u]})
+m_step1 = r_step1["candidates"][0]["content"]
+warm_chat = sent[-1][0]
+bk_ok = {"role": "model", "parts": [{"functionResponse": {"name": "update_steps", "response": {"output": "OK"}}}]}
+bk_tick = {"role": "model", "parts": [{"functionCall": {"name": "update_steps", "args": {"steps": [{"title": "T", "status": "in_progress"}]}}}]}
+replies[:] = ["```call update_steps\n" + json.dumps({"steps": [{"title": "T", "status": "in_progress"}]}) + "\n```"]
+m_step2 = post({"contents": [bk_u, m_step1, bk_ok]})["candidates"][0]["content"]
+replies[:] = ["```call update_steps\n" + json.dumps({"steps": [{"title": "T", "status": "in_progress"}]}) + "\n```"]
+m_step3 = post({"contents": [bk_u, m_step1, bk_ok, m_step2, bk_ok]})["candidates"][0]["content"]
+n = len(sent)
+r_step4 = post({"contents": [bk_u, m_step1, bk_ok, m_step2, bk_ok, m_step3, bk_ok]})
+m_step4 = r_step4["candidates"][0]["content"]
+assert len(sent) == n and m_step4["parts"] == [{"text": g.END_TURN}] and warm_chat not in deleted
+replies[:] = ["Continuing cleanly after loop."]
+r_step5 = post({"contents": [bk_u, m_step1, bk_ok, m_step2, bk_ok, m_step3, bk_ok, m_step4, user("next question")]})
+assert sent[-1][0] == warm_chat and "design it" not in sent[-1][1], sent[-1]
+# 44. Tightened INTENT guard: long/formatted/conditional complete answers pass; short immediate stubs still redo.
+tool_body = {"tools": TOOLS, "contents": [user("explain")]}
+assert g.redo_note("Here is the full breakdown.\n\n" + ("Detailed explanation sentence. " * 25) + "I'll check logs if needed.", tool_body) is None
+assert g.redo_note("| Col | Val |\n|---|---|\n| a | 1 |\n\nI'll check the next row.", tool_body) is None
+assert g.redo_note("Summary:\n```python\nx = 1\n```\nI'll run this if you want.", tool_body) is None
+assert g.redo_note("Done. If you want, I'll check the other module too.", tool_body) is None
+assert g.redo_note("Let me review the options below.\n\nOption A is fastest and cleanest.", tool_body) is None
+assert g.redo_note("I'll check `config.py` now.", tool_body) == g.INTENT_NOTE
+# 45. Async reactive-wakeup guard: yielding after async launch skips redo and keeps chat; sync tools & daemons still redo.
+open_st = {"functionCall": {"name": "update_steps", "args": {"steps": [{"title": "Wait", "status": "in_progress"}]}}}
+ok_st = {"functionResponse": {"name": "update_steps", "response": {"output": "OK"}}}
+async_turn = {"tools": TOOLS, "contents": [
+    user("audit all files"),
+    {"role": "model", "parts": [open_st, {"functionCall": {"name": "invoke_subagent", "args": {"TypeName": "research", "Role": "R", "Prompt": "x"}}}]},
+    {"role": "user", "parts": [ok_st, {"functionResponse": {"name": "invoke_subagent", "response": {"conversationId": "c1", "status": "running"}}}]},
+]}
+assert g.awaited_async_in_last_batch(async_turn) is True
+assert g.redo_note("Scout launched; I'll review its report once it wakes this thread.", async_turn) is None
+daemon_turn = {"tools": TOOLS, "contents": [
+    user("start dev server"),
+    {"role": "model", "parts": [open_st, {"functionCall": {"name": "run_command", "args": {"CommandLine": "npm start", "IsDaemon": True}}}]},
+    {"role": "user", "parts": [ok_st, {"functionResponse": {"name": "run_command", "response": {"output": "Tool is running as a background task with task id: d1"}}}]},
+]}
+assert g.awaited_async_in_last_batch(daemon_turn) is False
+assert g.redo_note("Started dev server.", daemon_turn).startswith(g.UNFINISHED_NOTE[:40])
+assert g.awaited_async_in_last_batch({"contents": [
+    {"role": "model", "parts": [{"functionCall": {"name": "run_workflow", "args": {"WaitMsBeforeAsync": True}}}]},
+    {"role": "user", "parts": [{"functionResponse": {"name": "run_workflow", "response": {"output": "started"}}}]},
+]}) is True
+assert g.awaited_async_in_last_batch({"contents": [
+    {"role": "model", "parts": [{"functionCall": {"name": "run_workflow", "args": {"WaitMsBeforeAsync": "5000"}}}]},
+    {"role": "user", "parts": [{"functionResponse": {"name": "run_workflow", "response": {"output": "started"}}}]},
+]}) is True
+# 46. _shrink stuck-set invariant: unshrinkable multi-field outputs beside a shrinkable output fit limit cleanly.
+unsh = {f"k{i}": "v" * 140 for i in range(50)}
+stuck_body = {"contents": [user("x")] + sum((tool("mcp", dict(unsh)) for _ in range(15)), []) + tool("r", {"output": "W" * 500_000}) + [user("go")]}
+lim_s = len(g.build_prompt(stuck_body)[0]) - 499_000
+assert len(g.build_prompt(g.shrink(stuck_body, lim_s))[0]) <= lim_s
+# 47. fresh_reason diagnostics classify first_turn, short_circuit, and reuse_blocked.
+logs_fr = []
+orig_log = g.log
+g.log = logs_fr.append
+replies[:] = ["First reply."]
+post({"contents": [user("fresh reason check")]})
+assert any("fresh_reason=first_turn" in l for l in logs_fr), logs_fr
+g.log = orig_log
 print("reuse OK")

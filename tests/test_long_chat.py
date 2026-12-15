@@ -93,12 +93,12 @@ def check_sessions():
     with patch.object(g, "discard", gone.append):
         saved = dict(g.SESSIONS)
         g.SESSIONS.clear()
-        for i in range(30):
+        for i in range(g.MAX_SESSIONS):
             g.remember({"contents": [user(f"q{i}")]}, name, f"s{i}", model("r"))
         g.remember({"contents": [user("q5")]}, name, "new", model("r"))  # replaces s5, no eviction
         g.remember({"contents": [user("q7")]}, name, "s7b", model("r"))  # replaces s7
         g.remember({"contents": [user("x")]}, name, "x", model("r"))      # evicts oldest
-        assert "s5" in gone and "s7" in gone and len(g.SESSIONS) == 30, gone
+        assert "s5" in gone and "s7" in gone and len(g.SESSIONS) == g.MAX_SESSIONS, gone
         g.SESSIONS.clear(); g.SESSIONS.update(saved)
     body = {"contents": [user("a"), model("b"), user("c"), model("d"), user("e")]}
     keys = g.prefix_keys(body, name, range(1, 6))
@@ -190,7 +190,7 @@ def check_http(tmp):
 
         def post(history):
             path = "/v1beta/models/gemini-4-carbon:streamGenerateContent?alt=sse"
-            conn.request("POST", path, json.dumps({"contents": history}), {"Content-Type": "application/json"})
+            conn.request("POST", path, json.dumps({"contents": history, "tools": [{"functionDeclarations": [{"name": "read_file"}]}]}), {"Content-Type": "application/json"})
             r = conn.getresponse()
             data = r.read()
             assert r.status == 200 and data.startswith(b"data: ") and data.endswith(b"\r\n\r\n")
