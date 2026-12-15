@@ -273,6 +273,33 @@ def browser_check(browser):
     print(f"{browser} launched and rendered a blank page.")
 
 
+INPAGE_REFRESH_JS = r"""(cfg) => {
+  const dc = String((typeof document !== "undefined" && document.cookie) || "");
+  if (!/(?:^|;\s*)(?:SAPISID|__Secure-[13]PAPISID)=/.test(dc)) return { ok: false };
+  try {
+    if (window.gapi && window.gapi.client && typeof window.gapi.client.request === "function") {
+      window.gapi.client.request({
+        root: "https://us-discoveryengine.clients6.google.com",
+        path: "/v1alpha/locations/us/widgetListSessions",
+        method: "POST",
+        params: cfg && cfg.key ? { key: cfg.key } : {},
+        body: {
+          configId: (cfg && cfg.cid) || "",
+          additionalParams: { token: "-" },
+          listSessionsRequest: { pageSize: 1, pageToken: "" }
+        }
+      }).then(() => {}, () => {});
+    }
+  } catch (_) {}
+  try {
+    document.dispatchEvent(new Event("visibilitychange"));
+    window.dispatchEvent(new Event("focus"));
+    window.dispatchEvent(new Event("online"));
+  } catch (_) {}
+  return { ok: true };
+}"""
+
+
 class Auth:
     """Owns the Playwright thread; hands out fresh request headers."""
 
@@ -315,11 +342,57 @@ class Auth:
                 except Exception:
                     pass
 
+    def _refresh_in_page(self, page):
+        """Try a fast (4 s timeout) in-page auth trigger; True if fresh discoveryengine headers arrive within 1.5 s."""
+        if not (self.headers and self.key and page.url.startswith(APP_HOST)):
+            return False
+        has_wff, has_eval = hasattr(page, "wait_for_function"), hasattr(page, "evaluate")
+        if not (has_wff or has_eval):
+            return False
+        gen0 = self.gen
+        arg = {"cid": CID, "key": self.key}
+        handle = None
+        try:
+            if has_wff:
+                try:
+                    handle = page.wait_for_function(INPAGE_REFRESH_JS, arg=arg, timeout=4000)
+                except TypeError:
+                    handle = page.wait_for_function(INPAGE_REFRESH_JS)
+                res = handle.json_value() if hasattr(handle, "json_value") else handle
+            else:
+                try:
+                    res = page.evaluate(INPAGE_REFRESH_JS, arg, timeout=4000)
+                except TypeError:
+                    try:
+                        res = page.evaluate(INPAGE_REFRESH_JS, arg)
+                    except TypeError:
+                        res = page.evaluate(INPAGE_REFRESH_JS)
+        except Exception:
+            return False
+        finally:
+            if handle is not None and hasattr(handle, "dispose"):
+                try:
+                    handle.dispose()
+                except Exception:
+                    pass
+        ok = res.get("ok", True) if isinstance(res, dict) else bool(res)
+        if not ok:
+            return False
+        t0, waited_ms = time.monotonic(), 0
+        while self.gen <= gen0 and page.url.startswith(APP_HOST) and waited_ms < 1500 and time.monotonic() - t0 < 1.5:
+            step_ms = min(250, 1500 - waited_ms)
+            page.wait_for_timeout(step_ms)
+            waited_ms += step_ms
+        return self.gen > gen0 and page.url.startswith(APP_HOST)
+
     def _watch(self, ctx):
         """Keep the web app open and harvest its auth. Returns when the browser should be relaunched.
         Requests keep using the last captured headers meanwhile, so show/hide doesn't interrupt anything."""
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         cookie_dirty = [True]
+        waiting_fresh = [False]
+        if not self.ready.is_set() and self.headers is not None:
+            self.reloading = True
         if self.headless and hasattr(page, "route"):
             page.route("**/*", lambda route: route.abort()
                        if route.request.resource_type in ("image", "media", "font") else route.continue_())
@@ -327,16 +400,21 @@ class Auth:
         def on_req(req):
             if "discoveryengine" in req.url and "authorization" in req.headers:
                 old = (self.headers or {}).get("authorization")
+                old_srv = (self.headers or {}).get("x-server-token")
                 self.headers = {k: v for k, v in req.headers.items() if k in KEEP}
                 m = re.search(r"[?&]key=([^&]+)", req.url)
                 self.key = m.group(1) if m else self.key
                 # new headers: a changed token, or the first ones after a reload asked for by a 401 (the page's own
                 # polls resend the same token and aren't news). Requests that got a 401 on older ones retry with these.
-                if self.headers.get("authorization") != old or self.reloading:
+                changed = (self.headers.get("authorization") != old
+                           or self.headers.get("x-server-token") != old_srv)
+                if changed or self.reloading:
                     self.reloading = False
+                    waiting_fresh[0] = False
                     self.gen += 1
                     cookie_dirty[0] = True
-                self.ready.set()
+                if not waiting_fresh[0]:
+                    self.ready.set()
 
         page.on("request", on_req)
         if hasattr(page, "route"):
@@ -366,17 +444,22 @@ class Auth:
             cmd = "refresh" if any(c[1] >= self.gen and c[1] > reloaded for c in cmds if isinstance(c, tuple)) else None
             # after a 401 the headers are cleared until the page sends new ones; if it doesn't, reload again
             stuck = not self.ready.is_set() and page.url.startswith(APP_HOST) and time.time() - last > 30
-            # ponytail: blind reload every 30 min keeps the bearer token fresh; reload-on-401 covers drift
+            # Try a fast in-page auth refresh every 30 min or on 401; fall back to full page.reload() after 1.5 s
             if cmd == "refresh" or stuck or time.time() - last > 1800:
+                can_inpage = not stuck and bool(self.headers and self.key) and page.url.startswith(APP_HOST)
                 if cmd == "refresh":  # the headers we have are bad, so requests wait for new ones
                     self.ready.clear()
-                    reloaded, self.reloading = self.gen, True
-                # the scheduled reload keeps serving the current (still valid) headers: clearing them here used to
+                    reloaded = self.gen
+                    waiting_fresh[0] = True
+                # the scheduled refresh keeps serving the current (still valid) headers: clearing them here used to
                 # hold every request until the page came back, up to 90 s if the reload was slow
-                try:
-                    page.reload(wait_until="domcontentloaded", timeout=30000)
-                except TypeError:
-                    page.reload()
+                if not (can_inpage and self._refresh_in_page(page)):
+                    if cmd == "refresh" or waiting_fresh[0]:
+                        self.reloading = True
+                    try:
+                        page.reload(wait_until="domcontentloaded", timeout=30000)
+                    except TypeError:
+                        page.reload()
                 cookie_dirty[0] = True
                 last = time.time()
             page.wait_for_timeout(250)
@@ -1303,12 +1386,15 @@ SESSIONS_FILE = None  # set to HERE / "sessions_state.json" in serve() so offlin
 
 def prefix_keys(body, model, lengths):
     """Compute all requested prefix digests in a single pass, outside the session lock."""
+    lengths = sorted(set(lengths))
+    if not lengths:
+        return []
     contents = body.get("contents", [])
     settings = {k: v for k, v in body.items() if k != "contents"}
     h = hashlib.sha256(json.dumps([model, settings], sort_keys=True).encode())
     start = 0
     keys = []
-    for n in sorted(lengths):
+    for n in lengths:
         if start:
             h.update(b",")
         # Include turn boundaries without hashing the closing bracket of each slice.
@@ -1333,7 +1419,7 @@ def reply_digest(reply):
     return hashlib.sha256(json.dumps({**reply, "parts": parts}, sort_keys=True).encode()).digest()
 
 
-def request_keys(body, model):
+def request_keys(body, model, precomputed=None):
     """Hash all needed boundaries once. Only digests survive this request's prep."""
     contents = body.get("contents", [])
     reuse_enabled = load_config()["reuse_sessions"]
@@ -1345,7 +1431,15 @@ def request_keys(body, model):
             lengths.add(len(contents))
             lengths.update(n for n, _, _ in SESSIONS
                            if n + 1 < len(contents) and contents[n].get("role") == "model")
-    return dict(prefix_keys(body, model, lengths)) if lengths else {}
+    if not lengths:
+        return {}
+    if precomputed is not None:
+        known = precomputed if isinstance(precomputed, dict) else dict(precomputed)
+        missing = lengths - known.keys()
+        if missing:
+            known = {**known, **dict(prefix_keys(body, model, missing))}
+        return {n: known[n] for n in sorted(lengths)}
+    return dict(prefix_keys(body, model, lengths))
 
 
 def claim_session(body, model, keys=None):
@@ -1770,11 +1864,12 @@ def learned_limit(body, model, keys=None):
     return min([SIZE_LIMIT[0]] + [limits[k] for k in keys.items() if k in limits])
 
 
-def record_limit(body, model, limit):
+def record_limit(body, model, limit, keys=None):
     n = len(body.get("contents", []))
     if not n:
         return
-    key, = prefix_keys(body, model, [n])
+    known = (keys if isinstance(keys, dict) else dict(keys)) if keys is not None else {}
+    key = (n, known[n]) if n in known else prefix_keys(body, model, [n])[0]
     with SESS_LOCK:
         REJECTED_PREFIXES.pop(key, None)
         REJECTED_PREFIXES[key] = (limit, time.monotonic() + 900)
@@ -3255,6 +3350,7 @@ class H(BaseHTTPRequestHandler):
             original = body
             full = prompt
             usage_keys = prefix_keys(body, model, range(1, len(body.get("contents", [])) + 1))
+            usage_key_map = dict(usage_keys)
             has_tools = bool(original.get("tools")) or any("functionCall" in p for c in original.get("contents") or []
                                                            for p in c.get("parts", []))
             keep_greeting = bool(re.search(r"\b(?:who|what) are you\b|\byour name\b", prompt[prompt.rfind("[USER]"):], re.I))
@@ -3296,7 +3392,7 @@ class H(BaseHTTPRequestHandler):
                 text = END_TURN
                 stream_end = time.perf_counter()
             else:
-                keys = request_keys(body, model)
+                keys = request_keys(body, model, usage_key_map)
                 limit = learned_limit(body, model, keys)
                 cut, limit0 = body, limit
                 def fresh(b, note="", out=None, built=None):
@@ -3321,11 +3417,11 @@ class H(BaseHTTPRequestHandler):
                         try:
                             t = complete(q, model, files=f, out=out)
                             if limit < limit0:  # lowered here or by an earlier call this step
-                                record_limit(original, model, limit)
+                                record_limit(original, model, limit, usage_key_map)
                             return t, b, p
                         except Blocked:
                             if limit < limit0:  # a block is an answer: this size went through
-                                record_limit(original, model, limit)
+                                record_limit(original, model, limit, usage_key_map)
                             raise
                         except RuntimeError as e:
                             if TOO_BIG not in str(e) or attempt == 3:
