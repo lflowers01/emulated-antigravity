@@ -43,6 +43,7 @@ class Health {
     public string Status = "offline", Account, LastModel, LastError, GaveUpModel, GaveUpFile;
     public int Requests, Errors, Blocked, Busy, Uptime, GaveUp;
     public double LastRequest, EstUsd, EstLow, EstHigh;
+    public double ProxyMsAvg = -1, ProxyMsP50 = -1, TtftMsP50 = -1, TtftMsAvg = -1, WebExtraMsP50 = -1, ReusePct = -1;
 
     static string S(string json, string key) {
         var m = Regex.Match(json, "\"" + key + "\"\\s*:\\s*(null|\"((?:[^\"\\\\]|\\\\.)*)\"|[-+\\d.eE]+)");
@@ -54,6 +55,18 @@ class Health {
         double d;
         return double.TryParse(S(json, key), NumberStyles.Float, CultureInfo.InvariantCulture, out d) ? d : 0;
     }
+    static double DN(string json, string key) {
+        double d;
+        var s = S(json, key);
+        return s != null && double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out d) ? d : -1;
+    }
+    static string FormatMs(double ms, bool alwaysMs) {
+        if (!alwaysMs && Math.Round(ms) >= 1000.0)
+            return (ms / 1000.0).ToString("0.0", CultureInfo.InvariantCulture) + "s";
+        if (ms > 0 && ms < 10.0)
+            return ms.ToString("0.#", CultureInfo.InvariantCulture) + " ms";
+        return Math.Round(ms).ToString("N0", CultureInfo.InvariantCulture) + " ms";
+    }
     // What this uptime's requests would have cost on the paid Gemini API (connector's estimate, with its range).
     public string ApiCost {
         get {
@@ -61,25 +74,39 @@ class Health {
             return f(EstUsd) + " (" + f(EstLow) + " to " + f(EstHigh) + ")";
         }
     }
+    public string AvgDelay {
+        get {
+            if (ProxyMsAvg < 0) return "-";
+            string s = FormatMs(ProxyMsAvg, true) + " proxy";
+            if (WebExtraMsP50 >= 0) s += "  (+" + FormatMs(WebExtraMsP50, false) + " vs API)";
+            return s;
+        }
+    }
+
+    public static Health Parse(string j) {
+        var h = new Health();
+        if (string.IsNullOrEmpty(j)) return h;
+        h.Status = S(j, "status") ?? "unknown"; h.Account = S(j, "account");
+        h.LastModel = S(j, "last_model"); h.LastError = S(j, "last_error");
+        h.Requests = I(j, "requests"); h.Errors = I(j, "errors"); h.Blocked = I(j, "blocked");
+        h.Busy = I(j, "busy"); h.Uptime = I(j, "uptime");
+        h.GaveUp = I(j, "gave_up"); h.GaveUpModel = S(j, "gave_up_model"); h.GaveUpFile = S(j, "gave_up_file");
+        h.LastRequest = D(j, "last_request");
+        h.EstUsd = D(j, "est_usd"); h.EstLow = D(j, "est_low"); h.EstHigh = D(j, "est_high");
+        h.ProxyMsAvg = DN(j, "proxy_ms_avg"); h.ProxyMsP50 = DN(j, "proxy_ms_p50");
+        h.TtftMsP50 = DN(j, "ttft_ms_p50"); h.TtftMsAvg = DN(j, "ttft_ms_avg");
+        h.WebExtraMsP50 = DN(j, "web_extra_ms_p50"); h.ReusePct = DN(j, "reuse_pct");
+        return h;
+    }
 
     public static Health Fetch(int port) {
-        var h = new Health();
         try {
             var req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + port + "/health");
             req.Timeout = 2000;
             using (var r = req.GetResponse())
-            using (var sr = new StreamReader(r.GetResponseStream())) {
-                var j = sr.ReadToEnd();
-                h.Status = S(j, "status") ?? "unknown"; h.Account = S(j, "account");
-                h.LastModel = S(j, "last_model"); h.LastError = S(j, "last_error");
-                h.Requests = I(j, "requests"); h.Errors = I(j, "errors"); h.Blocked = I(j, "blocked");
-                h.Busy = I(j, "busy"); h.Uptime = I(j, "uptime");
-                h.GaveUp = I(j, "gave_up"); h.GaveUpModel = S(j, "gave_up_model"); h.GaveUpFile = S(j, "gave_up_file");
-                h.LastRequest = D(j, "last_request");
-                h.EstUsd = D(j, "est_usd"); h.EstLow = D(j, "est_low"); h.EstHigh = D(j, "est_high");
-            }
-        } catch { }
-        return h;
+            using (var sr = new StreamReader(r.GetResponseStream()))
+                return Parse(sr.ReadToEnd());
+        } catch { return new Health(); }
     }
 
     public string Label {
@@ -134,6 +161,14 @@ class TrayApp : ApplicationContext {
     ToolStripMenuItem miStatus, miStartStop, miStartup;
 
     public int Port { get { int p; return int.TryParse(ConfigValue("port"), out p) ? p : 48765; } }
+
+    public Bitmap Logo { get { return logo; } }
+
+    internal TrayApp(string testDir) {
+        dir = testDir;
+        var logoPath = Path.Combine(dir, @"assets\icon.png");
+        logo = File.Exists(logoPath) ? new Bitmap(new MemoryStream(File.ReadAllBytes(logoPath))) : null;
+    }
 
     public TrayApp() {
         var forceHandle = ui.Handle;
@@ -487,6 +522,7 @@ class TrayApp : ApplicationContext {
         form.Show(health);
         form.Show();
         form.Activate();
+        form.ClearSelection();
     }
 
     void Quit() {
@@ -527,9 +563,19 @@ class StatusForm : Form {
     readonly TextBox contextBox, idleBox;
     readonly Label contextLabel;
     readonly LinkLabel history;
-    readonly Label version;
+    readonly Label version, toggle;
+    readonly Panel section;
+    readonly ToolTip detailsTip = new ToolTip();
     bool syncing;
     bool updating;
+    bool boxClicked;
+
+    internal TextBox IdleBox { get { return idleBox; } }
+    internal TextBox ContextBox { get { return contextBox; } }
+    internal Label DetailsLabel { get { return details; } }
+    internal Label ToggleLabel { get { return toggle; } }
+    internal Panel DebugSection { get { return section; } }
+    internal string DetailsToolTip { get { return detailsTip.GetToolTip(details); } }
 
     internal static Button Btn(string text, EventHandler click) {
         var b = new Button { Text = text, FlatStyle = FlatStyle.Flat, BackColor = Theme.Panel, ForeColor = Theme.Text,
@@ -547,7 +593,7 @@ class StatusForm : Form {
         BackColor = Theme.Bg; ForeColor = Theme.Text;
         FormBorderStyle = FormBorderStyle.FixedSingle; MaximizeBox = false;
         StartPosition = FormStartPosition.Manual;
-        ClientSize = new Size(440, 636);
+        ClientSize = new Size(440, 652);
         var wa = Screen.PrimaryScreen.WorkingArea;
         Location = new Point(wa.Right - Width - 12, wa.Bottom - Height - 12);
         Font = new Font("Segoe UI", 9.5f);
@@ -568,9 +614,10 @@ class StatusForm : Form {
         };
         dot.Tag = Theme.Dim;
         status = new Label { Location = new Point(42, 92), AutoSize = true, Font = new Font("Segoe UI Semibold", 12f) };
-        details = new Label { Location = new Point(22, 124), Size = new Size(400, 156), ForeColor = Theme.Dim, Font = new Font("Consolas", 9f) };
+        details = new Label { Location = new Point(22, 124), Size = new Size(400, 172), ForeColor = Theme.Dim, Font = new Font("Consolas", 9f) };
+        detailsTip.SetToolTip(details, "Local connector overhead (ms) vs median first-token wait compared to ~1.2s direct Gemini API");
 
-        var flow = new FlowLayoutPanel { Location = new Point(16, 280), Size = new Size(412, 160), BackColor = Theme.Bg };
+        var flow = new FlowLayoutPanel { Location = new Point(16, 296), Size = new Size(412, 160), BackColor = Theme.Bg };
         startStop = Btn("Stop connector", delegate { app.ToggleProxy(); });
         flow.Controls.AddRange(new Control[] {
             startStop,
@@ -583,22 +630,22 @@ class StatusForm : Form {
             Btn("Add to T3 Code", delegate { app.RunPy("setup-t3", true); }),
         });
         // collapsible "Debug settings" section under the buttons
-        var toggle = new Label { Text = "\u25B8  Debug settings", Location = new Point(22, 542), AutoSize = true,
-                                 ForeColor = Theme.Gold, Cursor = Cursors.Hand, Font = new Font("Segoe UI", 9f) };
-        var section = new Panel { Location = new Point(16, 566), Size = new Size(412, 132), BackColor = Theme.Bg, Visible = false };
-        startup = new CheckBox { Text = "Start with Windows", Location = new Point(22, 448), AutoSize = true, ForeColor = Theme.Text };
+        toggle = new Label { Text = "\u25B8  Debug settings", Location = new Point(22, 558), AutoSize = true,
+                             ForeColor = Theme.Gold, Cursor = Cursors.Hand, Font = new Font("Segoe UI", 9f) };
+        section = new Panel { Location = new Point(16, 582), Size = new Size(412, 132), BackColor = Theme.Bg, Visible = false };
+        startup = new CheckBox { Text = "Start with Windows", Location = new Point(22, 464), AutoSize = true, ForeColor = Theme.Text };
         startup.CheckedChanged += delegate { if (!updating) app.SetStartup(startup.Checked); };
-        reuse = new CheckBox { Text = "Reuse web chats (faster)", Location = new Point(220, 448), AutoSize = true, ForeColor = Theme.Text };
+        reuse = new CheckBox { Text = "Reuse web chats (faster)", Location = new Point(220, 464), AutoSize = true, ForeColor = Theme.Text };
         new ToolTip().SetToolTip(reuse, "On: each agent step continues the previous step's Gemini Enterprise chat and sends only\n" +
             "what's new, so long chats stay fast. Off: every step resends the whole conversation. Applies immediately.");
         reuse.CheckedChanged += delegate { if (!updating) app.SetConfig("reuse_sessions", reuse.Checked); };
         // compaction: the context window the connector reports. Antigravity summarizes a chat as it nears it.
-        contextLabel = new Label { Text = "Compact chats near", Location = new Point(22, 480), AutoSize = true, ForeColor = Theme.Text };
-        context = new TrackBar { Location = new Point(160, 474), Size = new Size(176, 30), AutoSize = false, Minimum = 1, Maximum = 10,
+        contextLabel = new Label { Text = "Compact chats near", Location = new Point(22, 496), AutoSize = true, ForeColor = Theme.Text };
+        context = new TrackBar { Location = new Point(160, 490), Size = new Size(176, 30), AutoSize = false, Minimum = 1, Maximum = 10,
                                  TickStyle = TickStyle.None, LargeChange = 1, BackColor = Theme.Bg };
-        contextBox = new TextBox { Location = new Point(344, 477), Size = new Size(54, 22), MaxLength = 4, TextAlign = HorizontalAlignment.Right,
-                                   BackColor = Theme.Panel, ForeColor = Theme.Text, BorderStyle = BorderStyle.FixedSingle };
-        var kLabel = new Label { Text = "k", Location = new Point(405, 480), AutoSize = true, ForeColor = Theme.Dim };
+        contextBox = new TextBox { Location = new Point(344, 493), Size = new Size(54, 22), MaxLength = 4, TextAlign = HorizontalAlignment.Right,
+                                   HideSelection = true, BackColor = Theme.Panel, ForeColor = Theme.Text, BorderStyle = BorderStyle.FixedSingle };
+        var kLabel = new Label { Text = "k", Location = new Point(405, 496), AutoSize = true, ForeColor = Theme.Dim };
         var tip = "Antigravity compacts (summarizes) a chat as it nears this many tokens (in thousands).\n" +
                   "Lower = smaller prompts and faster steps in long chats, but older detail is summarized.\n" +
                   "1000k (1M) is the most context. Drag the slider or type a number. Applies to new chats.";
@@ -611,7 +658,7 @@ class StatusForm : Form {
         };
         context.ValueChanged += delegate {  // slider: 100k steps
             if (syncing) return;
-            syncing = true; contextBox.Text = (context.Value * 100).ToString(); syncing = false;
+            syncing = true; contextBox.Text = (context.Value * 100).ToString(); contextBox.SelectionLength = 0; syncing = false;
             if (!updating) { save.Stop(); save.Start(); }
         };
         contextBox.TextChanged += delegate {  // box: any whole number from 10 to 1000 (thousands of tokens)
@@ -624,10 +671,10 @@ class StatusForm : Form {
         };
         contextBox.KeyPress += (o, e) => { if (!char.IsDigit(e.KeyChar) && !char.IsControl(e.KeyChar)) e.Handled = true; };
         // how long a reused web chat may sit unused before it's dropped (the next step then starts a fresh chat)
-        var idleLabel = new Label { Text = "Drop idle chats after", Location = new Point(22, 512), AutoSize = true, ForeColor = Theme.Text };
-        idleBox = new TextBox { Location = new Point(160, 509), Size = new Size(44, 22), MaxLength = 4, TextAlign = HorizontalAlignment.Right,
-                                BackColor = Theme.Panel, ForeColor = Theme.Text, BorderStyle = BorderStyle.FixedSingle };
-        var minLabel = new Label { Text = "min", Location = new Point(208, 512), AutoSize = true, ForeColor = Theme.Dim };
+        var idleLabel = new Label { Text = "Drop idle chats after", Location = new Point(22, 528), AutoSize = true, ForeColor = Theme.Text };
+        idleBox = new TextBox { Location = new Point(160, 525), Size = new Size(44, 22), MaxLength = 4, TextAlign = HorizontalAlignment.Right,
+                                HideSelection = true, BackColor = Theme.Panel, ForeColor = Theme.Text, BorderStyle = BorderStyle.FixedSingle };
+        var minLabel = new Label { Text = "min", Location = new Point(208, 528), AutoSize = true, ForeColor = Theme.Dim };
         var idleTip = "With 'Reuse web chats' on, a chat unused for this many minutes (1 to 1440) is dropped and deleted.\n" +
                       "The next step then resends the whole conversation in a fresh chat, which is slower.\n" +
                       "Longer = fewer slow restarts after breaks; the kept chat stays in your web history until dropped.";
@@ -645,8 +692,6 @@ class StatusForm : Form {
             if (ok && !updating && !syncing) { saveIdle.Stop(); saveIdle.Start(); }
         };
         idleBox.KeyPress += (o, e) => { if (!char.IsDigit(e.KeyChar) && !char.IsControl(e.KeyChar)) e.Handled = true; };
-        Controls.AddRange(new Control[] { idleLabel, idleBox, minLabel });
-        Controls.Add(kLabel);
         browser = new CheckBox { Text = "Expose browser window", Location = new Point(10, 2), AutoSize = true, ForeColor = Theme.Text };
         new ToolTip().SetToolTip(browser, "Shows the browser window the connector uses to stay signed in.\n" +
             "Toggling it doesn't interrupt running requests. Leave it off for normal use.");
@@ -667,9 +712,9 @@ class StatusForm : Form {
         version = new Label { Location = new Point(13, 108), AutoSize = true, ForeColor = Theme.Dim };
         section.Controls.AddRange(new Control[] { browser, cleanup, reports, routing, version });
         var foot = new Label { Text = "Unofficial student project. Not affiliated with Purdue University or Google.",
-                               Location = new Point(22, 574), AutoSize = true, ForeColor = Color.FromArgb(90, 90, 90), Font = new Font("Segoe UI", 8f) };
+                               Location = new Point(22, 590), AutoSize = true, ForeColor = Color.FromArgb(90, 90, 90), Font = new Font("Segoe UI", 8f) };
         // credits: the author's flower, "Made by Lucas" linking to lucasflowers.com
-        var credit = new Panel { Location = new Point(20, 598), Size = new Size(400, 26), BackColor = Theme.Bg };
+        var credit = new Panel { Location = new Point(20, 614), Size = new Size(400, 26), BackColor = Theme.Bg };
         var flowerPath = Path.Combine(app.Dir, @"assets\flower.png");
         if (File.Exists(flowerPath)) {
             var src = new Bitmap(new MemoryStream(File.ReadAllBytes(flowerPath)));
@@ -697,12 +742,54 @@ class StatusForm : Form {
             foot.Top += d; credit.Top += d; Top -= d; ClientSize = new Size(ClientSize.Width, ClientSize.Height + d);
         };
 
-        Controls.AddRange(new Control[] { logo, title, sub, rule, dot, status, details, flow, startup, reuse, contextLabel, context, contextBox, toggle, section, foot, credit });
-        FormClosing += (s, e) => { if (e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); } };
+        var ordered = new Control[] {
+            logo, title, sub, rule, dot, status, details, flow,
+            startup, reuse, contextLabel, context, contextBox, kLabel,
+            idleLabel, idleBox, minLabel, toggle, section, foot, credit
+        };
+        for (int i = 0; i < ordered.Length; i++) ordered[i].TabIndex = i;
+        Controls.AddRange(ordered);
+        MouseEventHandler onBoxMouseDown = delegate { boxClicked = true; };
+        EventHandler onBoxLeave = delegate {
+            if (!idleBox.Focused && !contextBox.Focused) {
+                boxClicked = false;
+                idleBox.SelectionLength = 0;
+                contextBox.SelectionLength = 0;
+            }
+        };
+        idleBox.MouseDown += onBoxMouseDown;
+        contextBox.MouseDown += onBoxMouseDown;
+        idleBox.Leave += onBoxLeave;
+        contextBox.Leave += onBoxLeave;
+        MouseEventHandler onBgMouseDown = delegate {
+            if (ActiveControl == idleBox || ActiveControl == contextBox) ClearSelection();
+        };
+        MouseDown += onBgMouseDown;
+        details.MouseDown += onBgMouseDown;
+        Shown += delegate { if (!boxClicked && !ClickingBox()) ClearSelection(); };
+        Activated += delegate {
+            if (ClickingBox()) boxClicked = true;
+            else if (!boxClicked) ClearSelection();
+        };
+        FormClosing += (s, e) => { if (e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; ClearSelection(); Hide(); } };
+        Disposed += delegate { detailsTip.Dispose(); };
         HandleCreated += delegate {  // dark title bar (Windows 10 2004+ / 11)
             int on = 1;
             try { DwmSetWindowAttribute(Handle, 20, ref on, 4); } catch { }
         };
+    }
+
+    bool ClickingBox() {
+        if (MouseButtons == MouseButtons.None || !IsHandleCreated) return false;
+        var p = PointToClient(Cursor.Position);
+        return idleBox.Bounds.Contains(p) || contextBox.Bounds.Contains(p);
+    }
+
+    public void ClearSelection() {
+        boxClicked = false;
+        ActiveControl = null;
+        idleBox.SelectionLength = 0;
+        contextBox.SelectionLength = 0;
     }
 
     [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
@@ -722,6 +809,7 @@ class StatusForm : Form {
               "Last model    " + (h.LastModel ?? "-") + "\n" +
               "Last request  " + h.Ago + "\n" +
               "API cost est. " + h.ApiCost + "\n" +
+              "Avg delay     " + h.AvgDelay + "\n" +
               (h.LastError != null ? "Last error    " + (h.LastError.Length > 44 ? h.LastError.Substring(0, 44) + "..." : h.LastError) : "") +
               (h.Status == "signed_out" ? "\nSession expired: click 'Sign in / switch account'." : "");
         startStop.Text = h.Status == "offline" ? "Start connector" : "Stop connector";
@@ -737,13 +825,14 @@ class StatusForm : Form {
         routing.Checked = app.ConfigValue("hide_routing") != "false";
         if (!idleBox.Focused) {
             int m; if (!int.TryParse(app.ConfigValue("reuse_idle_minutes"), out m)) m = 60;
-            syncing = true; idleBox.Text = m.ToString(); syncing = false;
+            syncing = true; idleBox.Text = m.ToString(); idleBox.SelectionLength = 0; syncing = false;
         }
         if (!context.Focused && !contextBox.Focused) {  // don't fight the user's drag or typing
             int tokens; if (!int.TryParse(app.ConfigValue("context_tokens"), out tokens)) tokens = 1000000;
             syncing = true;
             int k = Math.Max(10, Math.Min(1000, tokens / 1000));
             contextBox.Text = k.ToString();
+            contextBox.SelectionLength = 0;
             context.Value = Math.Max(1, Math.Min(10, (int)Math.Round(k / 100.0)));
             syncing = false;
         }

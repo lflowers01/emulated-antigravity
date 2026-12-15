@@ -71,7 +71,76 @@ KEEP = ("authorization", "x-goog-authuser", "x-server-token", "x-goog-api-client
 # Health snapshot served at /health (read by the tray icon).
 STATE = {"status": "starting", "account": None, "started": time.time(), "requests": 0, "errors": 0,
          "blocked": 0, "last_request": None, "last_model": None, "last_error": None, "busy": 0,
-         "gave_up": 0, "gave_up_model": None, "gave_up_file": None}  # unrecoverable blocks (tray offers a report)
+         "gave_up": 0, "gave_up_model": None, "gave_up_file": None,
+         "proxy_ms_avg": None, "proxy_ms_p50": None, "ttft_ms_p50": None,
+         "ttft_ms_avg": None, "web_extra_ms_p50": None, "reuse_pct": None}  # unrecoverable blocks + live latency
+API_TTFT_BASELINE_MS = 1200.0
+LATENCY_WINDOW = 200
+LATENCY_LOCK = threading.Lock()
+LATENCY = {
+    "proxy_overhead_ms": collections.deque(maxlen=LATENCY_WINDOW),
+    "ttft_ms": collections.deque(maxlen=LATENCY_WINDOW),
+    "extra_vs_api_ms": collections.deque(maxlen=LATENCY_WINDOW),
+    "main_reuse": collections.deque(maxlen=LATENCY_WINDOW),
+}
+
+
+def _p50(vals):
+    if not vals:
+        return None
+    s = sorted(vals)
+    mid = len(s) // 2
+    return round(float(s[mid]) if len(s) % 2 else (s[mid - 1] + s[mid]) / 2.0, 1)
+
+
+def _avg(vals):
+    return round(sum(vals) / len(vals), 1) if vals else None
+
+
+def _latency_stats_unlocked():
+    mr = LATENCY["main_reuse"]
+    return {
+        "proxy_ms_avg": _avg(LATENCY["proxy_overhead_ms"]),
+        "proxy_ms_p50": _p50(LATENCY["proxy_overhead_ms"]),
+        "ttft_ms_p50": _p50(LATENCY["ttft_ms"]),
+        "ttft_ms_avg": _avg(LATENCY["ttft_ms"]),
+        "web_extra_ms_p50": _p50(LATENCY["extra_vs_api_ms"]),
+        "reuse_pct": round(100.0 * sum(mr) / len(mr), 1) if mr else None,
+    }
+
+
+def latency_snapshot():
+    with LATENCY_LOCK:
+        return _latency_stats_unlocked()
+
+
+def reset_latency():
+    with LATENCY_LOCK:
+        for dq in LATENCY.values():
+            dq.clear()
+        snap = _latency_stats_unlocked()
+        STATE.update(snap)
+        return snap
+
+
+def record_step_latency(prep_s, post_stream_s, started=None, first_thought=None, first_text=None,
+                        main_step=False, reused=False):
+    proxy_overhead_ms = round(max(0.0, (float(prep_s) + float(post_stream_s)) * 1000.0), 1)
+    first_ts = first_thought if first_thought is not None else first_text
+    ttft_ms = round(max(0.0, (float(first_ts) - float(started)) * 1000.0), 1) if (
+        started is not None and first_ts is not None) else None
+    extra_vs_api_ms = round(max(0.0, ttft_ms - API_TTFT_BASELINE_MS), 1) if ttft_ms is not None else None
+    with LATENCY_LOCK:
+        LATENCY["proxy_overhead_ms"].append(proxy_overhead_ms)
+        if ttft_ms is not None:
+            LATENCY["ttft_ms"].append(ttft_ms)
+            LATENCY["extra_vs_api_ms"].append(extra_vs_api_ms)
+        if main_step:
+            LATENCY["main_reuse"].append(1 if reused else 0)
+        snap = _latency_stats_unlocked()
+        STATE.update(snap)
+    return {"proxy_overhead_ms": proxy_overhead_ms, "ttft_ms": ttft_ms,
+            "extra_vs_api_ms": extra_vs_api_ms, **snap}
 # Requests in flight per T3 session: the ACP shim tags agy's base URL with /s/<tag>/ and asks GET /inflight/<tag>.
 INFLIGHT, INFLIGHT_LOCK = {}, threading.Lock()
 
@@ -2737,7 +2806,8 @@ class H(BaseHTTPRequestHandler):
         if path.startswith("/inflight/"):
             return self.send_json(200, {"busy": INFLIGHT.get(path[10:], 0)})
         if path in ("", "/health"):
-            return self.send_json(200, {**STATE, **USAGE, "uptime": int(time.time() - STATE["started"]), "port": PORT,
+            return self.send_json(200, {**STATE, **USAGE, **latency_snapshot(),
+                                        "uptime": int(time.time() - STATE["started"]), "port": PORT,
                                         "app_url": APP_URL, "dir": str(HERE)})
         info = lambda k: {"name": f"models/{k}", "displayName": MODELS[k], "baseModelId": k,
                           "inputTokenLimit": int(load_config()["context_tokens"]), "outputTokenLimit": 65536,
@@ -2813,6 +2883,8 @@ class H(BaseHTTPRequestHandler):
 
         prose_streamer = ProseStreamer(lambda _: None)
         full, usage_keys = "", ()
+        t0 = stream_end = started
+        main_step, sent = False, None
         timing = TIMING.request = {"attempts": 0, "input_chars": 0, "t0": time.monotonic(), "fresh_reason": None,
                                    "gone": lambda: client_gone(self.connection)}
         fail = None
@@ -2849,13 +2921,14 @@ class H(BaseHTTPRequestHandler):
             sent, sent_files = None, 0
             # Compaction summaries and one-turn toolless side calls (titles) never continue: keeping them only
             # evicted live chats and cost a delete each (live: 977 side calls, 140 summaries).
-            keep = (load_config()["reuse_sessions"] and not summary
-                    and (original.get("tools") or len(original.get("contents") or []) > 1))
+            main_step = not summary and bool(original.get("tools") or len(original.get("contents") or []) > 1)
+            keep = load_config()["reuse_sessions"] and main_step
             if not summary and trim_restatement("", body) == END_TURN:
                 set_fresh_reason("short_circuit")
                 log(f"{model}: ended a 3x checklist-only loop before calling upstream")
                 keys = {}
                 text = END_TURN
+                stream_end = time.perf_counter()
             else:
                 keys = request_keys(body, model)
                 limit = learned_limit(body, model, keys)
@@ -2931,6 +3004,7 @@ class H(BaseHTTPRequestHandler):
                         log(f"{model}: blocked even with output withheld; answered with a note instead of an error")
                         text = GAVE_UP
                         STATE.update(gave_up=STATE["gave_up"] + 1, gave_up_model=model)
+                stream_end = time.perf_counter()
             trimmed = text if summary else trim_restatement(text, body)
             if trimmed != text:
                 log(f"{model}: dropped a restatement of this turn's answer after a checklist update")
@@ -2949,6 +3023,8 @@ class H(BaseHTTPRequestHandler):
                 except RequestDeadline:  # nothing was sent: the first reply and its chat stand
                     log(f"{model}: reply {why}; out of time to ask again, kept it")
                     note = again = None
+                if note is None or again is not None:
+                    stream_end = time.perf_counter()
                 if note is None:
                     pass
                 elif again is not None:
@@ -2970,6 +3046,7 @@ class H(BaseHTTPRequestHandler):
                     except RuntimeError as e:  # still over the size limit after 4 cuts: same
                         if TOO_BIG not in str(e):
                             raise
+                    stream_end = time.perf_counter()
             if summary and text not in NOTES and bad_summary(text):  # one more try in a fresh chat (an error keeps the chat); a note already tried everything
                 log(f"{model}: no usable compaction summary; writing it again in a fresh chat")
                 if kept.get("session"):
@@ -2978,6 +3055,7 @@ class H(BaseHTTPRequestHandler):
                 if sent is not None:
                     set_fresh_reason("bad_summary_retry", overwrite=True)
                 sent = None
+                stream_end = time.perf_counter()
             if WEB_FAILURE.match(text):  # live: failed twice in fresh chats; the canned text ended the agent's turn
                 if kept.get("session"):  # its chat ends in the failure, not in the reply agy gets
                     discard(kept.pop("session"))
@@ -2994,6 +3072,7 @@ class H(BaseHTTPRequestHandler):
                     except RuntimeError as e:
                         if TOO_BIG not in str(e):
                             raise
+                    stream_end = time.perf_counter()
                 if WEB_FAILURE.match(text):
                     log(f"{model}: web app's error every time; answered with a note instead")
                     text = WEB_GAVE_UP
@@ -3016,6 +3095,7 @@ class H(BaseHTTPRequestHandler):
             if isinstance(e, RequestDeadline) and not summary:  # the turn goes on with an explanation, not an error
                 log(f"{model}: {e}; answered with a note instead")
                 text = DEADLINE_NOTE
+                stream_end = time.perf_counter()
                 out = gemini_response(text, model, full, keys=usage_keys)
             else:
                 STATE.update(errors=STATE["errors"] + 1, last_error=f"{time.strftime('%H:%M:%S')} {e}"[:300])
@@ -3039,11 +3119,20 @@ class H(BaseHTTPRequestHandler):
             return self.send_json(502, fail)
         parts = out["candidates"][0]["content"]["parts"]
         finished = time.perf_counter()
+        prep_s = max(0.0, t0 - started)
+        post_stream_s = max(0.0, finished - stream_end)
+        lat = record_step_latency(
+            prep_s, post_stream_s, started=started,
+            first_thought=timing.get("first_thought"),
+            first_text=timing.get("first_text", timing.get("first")),
+            main_step=main_step, reused=(sent is not None),
+        )
         first = f"{timing['first'] - started:.3f}" if "first" in timing else "none"
         log(f"{model}: {len(prompt):,} chars in" + (f" (reused chat, sent {sent:,})" if sent else "")
             + (f" + {sent_files if sent else len(files)} files" if (sent_files if sent else files) else "") + f", {len(text):,} out, "
             f"{sum('functionCall' in p for p in parts)} tool calls, {finished - t0:.1f}s"
-            f" prep_s={t0 - started:.3f} first_upstream_text_s={first} ready_s={finished - started:.3f}"
+            f" prep_s={prep_s:.3f} post_s={post_stream_s:.3f} proxy_ms={lat['proxy_overhead_ms']:.1f}"
+            f" first_upstream_text_s={first} ready_s={finished - started:.3f}"
             f" attempts={timing['attempts']} attempted_chars={timing['input_chars']}"
             + (f" fresh_reason={timing['fresh_reason']}" if not sent and timing.get("fresh_reason") else ""))
         if verb == "generateContent":
