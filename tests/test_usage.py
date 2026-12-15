@@ -441,7 +441,7 @@ import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
 
-assert g.VERSION == "0.7.0-beta", g.VERSION
+assert g.VERSION == "0.8.0-beta", g.VERSION
 
 
 class _QueueServer(ThreadingHTTPServer):
@@ -461,7 +461,7 @@ with tempfile.TemporaryDirectory() as _td:
     try:
         # 1. /health exposes version
         _h = json.load(urllib.request.urlopen(f"{_base}/health"))
-        assert _h["version"] == "0.7.0-beta" == g.VERSION, _h
+        assert _h["version"] == "0.8.0-beta" == g.VERSION, _h
 
         # 2. short_circuit (0 upstream attempts): 0 est_usd / SPREAD_SUMS / PREFIX_TOKENS, identical compaction usageMetadata
         _snap_u = dict(g.USAGE)

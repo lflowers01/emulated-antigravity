@@ -1239,3 +1239,69 @@ try:
 finally:
     g.assist = _sv_a2
 print("reuse OK")
+
+# 56. v0.8.0-beta: T3 delegate_task summary replay, eager mcp_* + [MCP-STEER] async wait, created pruning, warm-reuse prep_s
+_t3_peer_banner = "[T3 Code: the agent in T3 " + 'thread "cf1fee37" sent this message, not the user.]'
+_t3_child_prompt = {"role": "user", "parts": [{"text": (
+    "## T3 Code interaction mode: Default\n\nPrefer reasonable assumptions.\n"
+    + "x" * 3500 + "\n" + _t3_peer_banner + "\n\nAct as the review sub-agent for this task.\nReturn findings."
+)}]}
+_t3_child_body = {
+    "tools": TOOLS,
+    "contents": [
+        _t3_child_prompt,
+        {"role": "model", "parts": [{"text": _sub_summary}, _done_step]},
+        {"role": "user", "parts": [{"functionResponse": {"name": "update_steps", "response": {"output": "OK"}}}]},
+    ],
+}
+assert g._is_delegated_subagent(_t3_child_body) is True
+assert g.pre_short_circuit(_t3_child_body) is True
+_t3_child_resp = post({"contents": _t3_child_body["contents"]})
+assert _t3_child_resp["candidates"][0]["content"]["parts"][0]["text"] == _sub_summary
+
+_eager_async_body = {
+    "tools": TOOLS,
+    "contents": [
+        user("spawn worker"),
+        {"role": "model", "parts": [{"functionCall": {"name": "mcp_t3-code_delegate_task", "args": {"task": "audit", "mode": "async"}}}]},
+        {"role": "user", "parts": [{"functionResponse": {"name": "mcp_t3-code_delegate_task", "response": {"status": "accepted", "taskId": "t-99", "output": "Completion wakes this thread."}}}]},
+        {"role": "model", "parts": [{"text": "Standing by for t-99."}]},
+        user("Context from peer T3 thread:\n\n[" + "MCP-STEER] Tick update: keep cooking."),
+    ],
+}
+assert g.awaited_async_in_last_batch(_eager_async_body) is True
+
+_eager_status_body = {
+    "tools": TOOLS,
+    "contents": [
+        user("check worker"),
+        {"role": "model", "parts": [{"functionCall": {"name": "mcp_t3-code_task_status", "args": {"taskId": "t-99"}}}]},
+        {"role": "user", "parts": [{"functionResponse": {"name": "mcp_t3-code_task_status", "response": {"output": '{"workState":"working"}'}}}]},
+    ],
+}
+assert g.awaited_async_in_last_batch(_eager_status_body) is True
+
+_mt_list_body = {
+    "tools": TOOLS,
+    "contents": [
+        user("check bg tasks"),
+        {"role": "model", "parts": [{"functionCall": {"name": "manage_task", "args": {"Action": "list"}}}]},
+        {"role": "user", "parts": [{"functionResponse": {"name": "manage_task", "response": {"output": '[{"taskId":"t1","isDaemon":false}]'}}}]},
+    ],
+}
+assert g.awaited_async_in_last_batch(_mt_list_body) is True
+
+with tempfile.TemporaryDirectory() as _cap_td:
+    _cap_p = pathlib.Path(_cap_td) / "sessions_state.json"
+    g.SESSIONS.clear()
+    g.COMPACT_SESSIONS.clear()
+    with g.CREATED_LOCK:
+        g.CREATED.clear()
+        for _i in range(1200):
+            g.CREATED.add(f"sessions/retired-{_i:04d}")
+        g.CREATED.add("sessions/active-keep")
+    g.remember({"tools": TOOLS, "contents": [user("keep")]}, "gemini-4-carbon", "sessions/active-keep", {"role": "model", "parts": [{"text": "ok"}]})
+    g.save_sessions_state(_cap_p)
+    _cap_json = json.loads(_cap_p.read_text(encoding="utf-8"))
+    assert len(_cap_json["created"]) == 1025 and "sessions/active-keep" in _cap_json["created"]
+print("v0.8.0-beta reuse, eager async & created bound OK")

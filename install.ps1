@@ -135,14 +135,18 @@ Get-Process EmulatedAntigravityTray -ErrorAction SilentlyContinue |
     Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
 if ($health) {
     Invoke-WebRequest -Method Post -Uri "$endpoint/shutdown" -UseBasicParsing -TimeoutSec 3 | Out-Null
+    $stopped = $false
     $deadline = [DateTime]::UtcNow.AddSeconds(8)
     while ([DateTime]::UtcNow -lt $deadline) {
         $listening = [bool]([System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() |
             Where-Object { $_.Port -eq $existingPort })
         if (-not $listening) {
-            try { $null = Invoke-RestMethod "$endpoint/health" -TimeoutSec 1 } catch { break }
+            try { $null = Invoke-RestMethod "$endpoint/health" -TimeoutSec 1 } catch { $stopped = $true; break }
         }
         Start-Sleep -Milliseconds 250
+    }
+    if (-not $stopped) {
+        Fail "The connector did not finish shutting down within 8 seconds. Leave it running and update when idle."
     }
 }
 if ($src.TrimEnd('\') -ne $Dir.TrimEnd('\')) {

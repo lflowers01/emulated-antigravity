@@ -257,10 +257,17 @@ Follow these steps exactly. Never handle the user's credentials.
    | `port` | default 48765 |
    | `cid` | Purdue's Gemini Enterprise config ID. Other schools: the `cid/<cid>` part of their Gemini Enterprise URL. Model IDs may differ too (see `MODELS` in `gemproxy.py`) |
    | `app_url` | set by `login` |
+   | `project` | Google Cloud project number used for file uploads, default `"399990213106"` |
+   | `browser` | browser engine for the connector session: `firefox` (default), `msedge`, or `chrome` |
    | `python`, `agy` | set by the installer |
    | `full_access` | auto-approve tools in the terminal, default `true` |
    | `show_browser` | default `false`. Change it live with `POST /browser {"show": true}` |
    | `delete_chats` | default `true` |
+   | `context_tokens` | context limit reported to Antigravity for compaction steering, default `1000000` |
+   | `reuse_sessions` | keep each step's web chat for incremental follow-up turns, default `true` |
+   | `reuse_idle_minutes` | minutes before an idle kept web chat is dropped and deleted, default `60` |
+   | `report_blocks` | offer a GitHub issue report in the tray on an unrecovered filter block, default `true` |
+   | `hide_routing` | strip Gemini Enterprise file-and-coding handoff sentences from replies, default `true` |
 
    Debugging: `last_prompt.txt` and `last_reply.txt` hold the latest exchange. `POST /debug/raw {"prompt", "model"}`
    sends one unwrapped prompt, which is useful for finding out why a reply gets blocked.

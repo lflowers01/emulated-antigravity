@@ -1031,7 +1031,10 @@ class UpdateForm : Form {
         var history = new LinkLabel { Text = "See update details", Location = new Point(18, 182), AutoSize = true,
                                       LinkColor = Theme.Gold, ActiveLinkColor = Theme.Text, VisitedLinkColor = Theme.Gold, LinkBehavior = LinkBehavior.HoverUnderline };
         history.LinkClicked += delegate {  // this version's change page on GitHub
-            try { Process.Start("https://github.com/" + Repo + "/commit/" + version); } catch { } };
+            string url = !string.IsNullOrEmpty(version) && Regex.IsMatch(version, "^[0-9a-fA-F]{7,40}$")
+                ? "https://github.com/" + Repo + "/commit/" + version
+                : "https://github.com/" + Repo + "/commits/main";
+            try { Process.Start(url); } catch { } };
         FormClosed += delegate { tips.Dispose(); if (!chose) app.Snooze(version); };
         Controls.AddRange(new Control[] { head, what, body, yes, later, history });
         AcceptButton = yes; CancelButton = later;

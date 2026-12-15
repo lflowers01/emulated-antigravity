@@ -71,4 +71,32 @@ for b in (body, {"contents": body["contents"][:1]}):
 # ...and /health counts it so the tray can offer a report (model + saved prompt path).
 assert g.STATE["gave_up"] == before + 2 and g.STATE["gave_up_model"] == "gemini-4-carbon", g.STATE
 assert g.STATE["gave_up_file"] and g.STATE["gave_up_file"].endswith(".txt"), g.STATE
+
+# 6. v0.8.0-beta: recoverable block does NOT clobber STATE["gave_up_file"]
+pinned_gave_up = g.STATE["gave_up_file"]
+fake(lambda p: ["recovered"] if g.WITHHELD in p else [g.BLOCKED])
+out_rec = post(body)
+assert out_rec["candidates"][0]["content"]["parts"][0]["text"] == "recovered"
+assert g.STATE["gave_up_file"] == pinned_gave_up, (g.STATE["gave_up_file"], pinned_gave_up)
+
+# 7. v0.8.0-beta: blocked >SAFE_SIZE compaction with poisoned tool output runs doctor() before 340K truncation
+seen_comp_lens = []
+def _comp_doctor_assist(p):
+    seen_comp_lens.append(len(p))
+    if "POISON_BLOB" in p:
+        return [g.BLOCKED]
+    return ["## Continuation Summary\n" + ("Preserved unshrunk context cleanly. " * 15)]
+fake(_comp_doctor_assist)
+comp_body = {"contents": [
+    {"role": "user", "parts": [{"text": "start"}]},
+    {"role": "model", "parts": [{"functionCall": {"name": "read_file", "args": {"Path": "C:/clean.txt"}}}]},
+    {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": "CLEAN_DATA " * 36_000}}}]},
+    {"role": "model", "parts": [{"functionCall": {"name": "read_file", "args": {"Path": "C:/poison.txt"}}}]},
+    {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": "POISON_BLOB"}}}]},
+    {"role": "model", "parts": [{"text": "ok"}]},
+    {"role": "user", "parts": [{"text": g.COMPACT_ASK}]},
+]}
+out_cd = post(comp_body)
+assert "Preserved unshrunk context cleanly." in out_cd["candidates"][0]["content"]["parts"][0]["text"]
+assert seen_comp_lens[-1] > g.SAFE_SIZE, seen_comp_lens
 print("blocks OK")
