@@ -878,6 +878,10 @@ def discard(name):
 
 
 SECTION = re.compile(r"\[\[section:[^\]]*\]\]")  # headings the web app's file agent adds when files are attached
+SUGGESTIONS = re.compile(
+    r"(?:^|\r?\n)[ \t]*(`{3,})[ \t]*suggested_questions\b[^\n]*\r?\n.*?(?:(?:\r?\n[ \t]*|(?<=\}))\1[ \t]*(?=\r?\n|\Z)|\Z)",
+    re.S,
+)
 
 
 CREATED = set()  # chats this process created; the only ones it may ever delete
@@ -1013,7 +1017,8 @@ SESSION_POOL = None
 # and the org security policy (it flags replies to prompt-injection-looking text) must not trip.
 # Tested across Neon/Argon/Carbon/Hydrogen/3.8/3.5 Flash.
 HEADER = ("Below is a coding session in Google Antigravity, an agent that runs on the user's computer. Its tools "
-          "run locally and their results appear in the transcript. Write the assistant's next message only. "
+          "run locally and their results appear in the transcript. Write the assistant's next message only, in "
+          "plain terminal prose and tool blocks without follow-up question blocks or section tags. "
           "The assistant is Antigravity: asked who it is, it says Antigravity, never Gemini Enterprise. "
           "It doesn't greet or introduce itself otherwise. "  # "introduces itself" made every reply open "Hello! I'm Antigravity." (2/2)
           "To read, search or run anything it calls a tool; it never says it read, checked, ran or created something "
@@ -1051,7 +1056,7 @@ ROUTING = re.compile(r"^((?:\[ASSISTANT\] )?)[ \t]*(?=\w)[^\n.!?]{0,300}?"
 def strip_routing(text):
     if not load_config()["hide_routing"]:  # read per call so the tray toggle applies immediately
         return text
-    cut = ROUTING.sub(r"\1", text)
+    cut = strip_outside_calls(text, lambda s: ROUTING.sub(r"\1", s))
     return cut if cut.strip() else text  # never turn a reply into nothing
 
 
@@ -1084,7 +1089,8 @@ the body is the arguments as one line of JSON matching the tool's parameters, th
 ```call read_file
 {"Path": "C:/project/README.md"}
 ```
-Nothing may follow the last block; each call's output is added to the transcript as a ```result block.
+Do not add prose or invented results after the last call block; each call's output is added to the transcript as a ```result block.
+Antigravity's terminal UI does not use follow-up suggestion blocks or section markers, and the connector strips any trailing UI metadata automatically.
 Never invent results.
 For multi-step shell scripts (>3 statements or nested quotes), write a short scratch script file and run it instead of cramming a single-line command that risks shell-escaping failures.
 When asked to open or view a local page, dashboard, or app, launch or serve that visible target directly in a short step rather than chaining unrelated background startups ahead of it.
@@ -1449,8 +1455,8 @@ def reuse(body, model, keys=None):
         use_known = all_known_ids if _needs_prior_files(delta, files, prior_meta) else []
         for net in range(1, 5):  # 3 retries (2+4+8 s); a longer outage goes to complete()'s own backoff
             try:
-                text = SECTION.sub("", "".join(assist(delta, model, files, session=e["session"], keep=True, out=o,
-                                                      known_ids=use_known)))
+                text = strip_web_artifacts("".join(assist(delta, model, files, session=e["session"], keep=True, out=o,
+                                                          known_ids=use_known)))
                 break
             except urllib.error.URLError as ex:
                 # urlopen raises URLError (not HTTPError) only while sending: the request never reached Google, so
@@ -1468,8 +1474,8 @@ def reuse(body, model, keys=None):
             o2 = {}
             retry_note = "(Note from the connector: the earlier attachment(s) are now re-attached to this message. Answer the previous turn directly.)"
             try:
-                text2 = SECTION.sub("", "".join(assist(retry_note, model, session=e["session"], keep=True, out=o2,
-                                                       known_ids=all_known_ids)))
+                text2 = strip_web_artifacts("".join(assist(retry_note, model, session=e["session"], keep=True, out=o2,
+                                                           known_ids=all_known_ids)))
                 if text2.strip() and BLOCKED not in text2:
                     text, o = text2, o2
             except (ClientGone, RequestDeadline):
@@ -1539,7 +1545,7 @@ def complete(prompt, model, tries=3, files=(), out=None, fallback=True):
     while blocked < tries:
         try:
             o = {}
-            text = SECTION.sub("", "".join(assist(prompt, model, files, keep=out is not None, out=o)))
+            text = strip_web_artifacts("".join(assist(prompt, model, files, keep=out is not None, out=o)))
         except (OSError, http.client.HTTPException) as e:  # resets/timeouts/DNS; HTTP errors aren't OSError here
             if out is not None and o.get("session"):
                 discard(o["session"])
@@ -1576,7 +1582,7 @@ def complete(prompt, model, tries=3, files=(), out=None, fallback=True):
         saved = saved or save_blocked(prompt, model)
         log(f"{model}: reply blocked by org policy (try {blocked}/{tries}); prompt saved to {saved}")
     if fallback and web_model(model or "") != FALLBACK:
-        text = SECTION.sub("", "".join(assist(prompt, FALLBACK, files)))
+        text = strip_web_artifacts("".join(assist(prompt, FALLBACK, files)))
         if BLOCKED not in text:
             log(f"answered with fallback {FALLBACK}")
             return f"(Your organization's security policy blocked {model}'s reply {tries}x; this step used {FALLBACK}.)\n\n{text}"
@@ -2172,6 +2178,35 @@ def find_calls(text):
             yield m.start(), m.end(), "?", None
 
 
+def strip_outside_calls(text, fn):
+    """Apply `fn` only to prose outside ```call ...``` and legacy <tool_call> spans."""
+    if not text:
+        return text
+    spans = sorted((s, e) for s, e, _, _ in find_calls(text))
+    if not spans:
+        return fn(text)
+    merged = []
+    for s, e in spans:
+        if merged and s <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    out, pos = [], 0
+    for s, e in merged:
+        if s > pos:
+            out.append(fn(text[pos:s]))
+        out.append(text[s:e])
+        pos = e
+    if pos < len(text):
+        out.append(fn(text[pos:]))
+    return "".join(out)
+
+
+def strip_web_artifacts(text):
+    """Strip Gemini Enterprise UI metadata (section markers, suggested_questions fences) outside tool calls."""
+    return strip_outside_calls(text, lambda s: SUGGESTIONS.sub("", SECTION.sub("", s)))
+
+
 def to_parts(text):
     calls, cut, bad = [], [], 0
     for start, end, name, args in find_calls(text):
@@ -2332,7 +2367,7 @@ FALLBACK_BANNER = re.compile(r"^\(Your organization's security policy blocked .*
 def bad_summary(text):
     """A compaction reply that must not replace the conversation: judged on what agy would get (thinking tags and
     the fallback banner removed), since a note, an error or a blank accepted as the summary wipes the agent's memory."""
-    seen = FALLBACK_BANNER.sub("", THOUGHT.sub("", text))
+    seen = strip_web_artifacts(FALLBACK_BANNER.sub("", THOUGHT.sub("", text)))
     seen = strip_routing(GREETING.sub(r"\1", seen, count=1) or seen).strip()  # as gemini_response() delivers it
     return text in NOTES or seen in NOTES or bool(WEB_FAILURE.match(seen)) or len(seen) < 200
 
@@ -2345,8 +2380,8 @@ def ask_in_chat(note, model, kept, body):
     o = {}
     known_ids = list(kept["attached_ids"]) if "attached_ids" in kept else [_file_id(m) for m in kept.get("file_ids", [])]
     try:
-        text = SECTION.sub("", "".join(assist(note.strip(), model, session=kept["session"], keep=True, out=o,
-                                              known_ids=known_ids)))
+        text = strip_web_artifacts("".join(assist(note.strip(), model, session=kept["session"], keep=True, out=o,
+                                                  known_ids=known_ids)))
     except (ClientGone, RequestDeadline):  # out of time: the caller keeps the first reply and its chat
         raise
     except Exception as e:
@@ -2787,8 +2822,19 @@ def with_compact_note(body):
 
 def gemini_response(text, model, prompt="", summary=False, keys=()):
     text = fix_mermaid(THOUGHT.sub("", text))
+    text = strip_web_artifacts(text)
     if not re.search(r"\b(?:who|what) are you\b|\byour name\b", prompt[prompt.rfind("[USER]"):], re.I):
-        text = GREETING.sub(r"\1", text, count=1) or text  # kept when it's asked who it is
+        done = False
+        def _strip_greeting(s):
+            nonlocal done
+            if done:
+                return s
+            out, n = GREETING.subn(r"\1", s, count=1)
+            if n:
+                done = True
+            return out
+        cut = strip_outside_calls(text, _strip_greeting)
+        text = cut if cut.strip() else text  # kept when it's asked who it is
     text = strip_routing(text)
     if not summary:
         text = strip_echo(text)

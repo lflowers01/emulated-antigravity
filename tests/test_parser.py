@@ -535,3 +535,116 @@ try:
 finally:
     pathlib.Path.read_text = _orig_read_text
 print("load_config cache ok")
+
+# Call-fence-safe stripping: SUGGESTIONS, SECTION, GREETING, and ROUTING never mutate bytes inside call blocks.
+_SQ_OPEN = "\x60\x60\x60" + "suggested_questions"
+_SQ_4OPEN = "\x60\x60\x60\x60" + "suggested_questions"
+_SEC_OPEN = "\x5b\x5b" + "section:"
+_SQ_BODY = '{"questions": ["Next step?", "Run tests?"], "type": "followup"}'
+_SQ_BLK = f"{_SQ_OPEN}\n{_SQ_BODY}\n```"
+_SEC_TAG = f"{_SEC_OPEN}Plan]]"
+
+# 1. write_file + run_command args containing suggested_questions and section: survive gemini_response() byte-intact
+_wf_content = f"Header\n{_SEC_OPEN}Inside]]\n{_SQ_OPEN}\n{_SQ_BODY}\n```\nFooter"
+_rc_cmd = f"python -c \"print('{_SEC_OPEN}Cmd]]', '{_SQ_OPEN}')\""
+_raw_calls = (
+    f"{_SEC_TAG}\nHello! I'm Antigravity.\n"
+    "I will transfer this session to the file and coding agent.\n"
+    "Applying edits.\n"
+    f"```call write_file\n{json.dumps({'Path': 'C:/proj/a.md', 'Content': _wf_content})}\n```\n"
+    f"{_SEC_OPEN}Between]]\n"
+    f"```call run_command\n{json.dumps({'CommandLine': _rc_cmd, 'WaitMsBeforeAsync': 5000, 'toolSummary': 'Run check'})}\n```\n\n"
+    f"{_SQ_BLK}"
+)
+# Mutation proof: naive unprotected SECTION corrupts single-line call JSON
+assert g.SECTION.sub("", _raw_calls) != g.strip_outside_calls(_raw_calls, lambda s: g.SECTION.sub("", s))
+
+_resp_parts = g.gemini_response(_raw_calls, "gemini-4-carbon", prompt="[USER] fix it")["candidates"][0]["content"]["parts"]
+_fcs = [p["functionCall"] for p in _resp_parts if "functionCall" in p]
+_prose_txt = "".join(p["text"] for p in _resp_parts if "text" in p)
+assert len(_fcs) == 2, _resp_parts
+assert _fcs[0]["name"] == "write_file" and _fcs[0]["args"]["Content"] == _wf_content, _fcs[0]
+assert _fcs[1]["name"] == "run_command" and _fcs[1]["args"]["CommandLine"] == _rc_cmd, _fcs[1]
+assert _prose_txt == "Applying edits.", repr(_prose_txt)
+assert "suggested_questions" not in _prose_txt and _SEC_OPEN not in _prose_txt
+
+# 2. Multi-line raw-newline JSON inside write_file containing SECTION, SUGGESTIONS, GREETING, and ROUTING
+_raw_ml_content = (
+    f"line1\n{_SEC_OPEN}RawInside]]\n"
+    "Hello! I'm Antigravity. Keep this line.\n"
+    "I will transfer this session to the file and coding agent.\n"
+    f"{_SQ_OPEN}\n{_SQ_BODY}\n```\nend"
+)
+_raw_ml_reply = (
+    f"{_SEC_TAG}\nSaving doc.\n"
+    '```call write_file\n{"Path": "C:/proj/doc.md", "Content": "'
+    + _raw_ml_content.replace('"', '\\"')
+    + '"}\n```\n\n'
+    + _SQ_BLK
+)
+# Mutation proof: naive unprotected SUGGESTIONS/GREETING/ROUTING corrupt raw-newline call JSON
+assert g.SUGGESTIONS.sub("", _raw_ml_reply) != g.strip_outside_calls(_raw_ml_reply, lambda s: g.SUGGESTIONS.sub("", s))
+assert g.GREETING.sub(r"\1", _raw_ml_reply, count=1) != g.strip_outside_calls(_raw_ml_reply, lambda s: g.GREETING.sub(r"\1", s, count=1))
+assert g.ROUTING.sub(r"\1", _raw_ml_reply) != g.strip_outside_calls(_raw_ml_reply, lambda s: g.ROUTING.sub(r"\1", s))
+_ml_parts = g.gemini_response(_raw_ml_reply, "gemini-4-carbon", prompt="[USER] write doc")["candidates"][0]["content"]["parts"]
+_ml_fc = [p["functionCall"] for p in _ml_parts if "functionCall" in p]
+assert len(_ml_fc) == 1 and _ml_fc[0]["args"]["Content"] == _raw_ml_content, _ml_fc
+assert _ml_parts[0]["text"] == "Saving doc.", _ml_parts
+
+# 3. Trailing suggested_questions variants: call-only, glued, 4-backtick, truncated EOF, and section-prefixed
+for _suffix in (
+    "\n\n" + _SQ_BLK,
+    _SQ_BLK,
+    f"\n{_SQ_4OPEN}\n{_SQ_BODY}\n````",
+    f"\n{_SQ_OPEN}\n{_SQ_BODY}",
+    f"\n{_SEC_OPEN}Followups]]{_SQ_BLK}",
+):
+    _only_call = '```call read_file\n{"Path": "C:/a.py"}\n```' + _suffix
+    _oc_parts = g.gemini_response(_only_call, "gemini-4-carbon", prompt="[USER] read")["candidates"][0]["content"]["parts"]
+    assert _oc_parts == [{"functionCall": {"name": "read_file", "args": {"Path": "C:/a.py"}}}], (_suffix, _oc_parts)
+
+# Ordinary prose and python code blocks mentioning suggested_questions stay untouched
+_ordinary = "We fixed suggested_questions handling.\n\n```python\nTAG = 'suggested_questions'\n```"
+_ord_parts = g.gemini_response(_ordinary, "gemini-4-carbon", prompt="[USER] status")["candidates"][0]["content"]["parts"]
+assert _ord_parts == [{"text": _ordinary}], _ord_parts
+
+# 4. reuse() preserves inner SECTION and SUGGESTIONS in call args while stripping outer ones
+_saved_reuse = g.claim_session, g.assist, g.discard
+_reuse_body = {"contents": [{"role": "user", "parts": [{"text": "step 1"}]},
+                            {"role": "model", "parts": [{"text": "ok"}]},
+                            {"role": "user", "parts": [{"text": "step 2"}]}]}
+g.claim_session = lambda body, model, keys=None: {"session": "s-reuse", "n": 1, "files": []}
+g.assist = lambda *a, **k: iter([_raw_calls])
+g.discard = lambda n: None
+try:
+    _r_out = g.reuse(_reuse_body, "gemini-4-carbon")
+finally:
+    g.claim_session, g.assist, g.discard = _saved_reuse
+assert _r_out is not None
+_r_text = _r_out[0]
+assert _SEC_TAG not in _r_text and f"{_SEC_OPEN}Between]]" not in _r_text, _r_text
+assert f"{_SEC_OPEN}Inside]]" in _r_text and f"{_SEC_OPEN}Cmd]]" in _r_text, _r_text
+_r_parts = g.gemini_response(_r_text, "gemini-4-carbon", prompt="[USER] step 2")["candidates"][0]["content"]["parts"]
+_r_fcs = [p["functionCall"] for p in _r_parts if "functionCall" in p]
+assert len(_r_fcs) == 2 and _r_fcs[0]["args"]["Content"] == _wf_content and _r_fcs[1]["args"]["CommandLine"] == _rc_cmd
+
+# 5. ProseStreamer stops cleanly before any suggested_questions fence (single-chunk and split-fence)
+_ps_prose = "Here is the full analysis of the parser behavior.\n\n" + ("detail " * 60).rstrip()
+_ps_full = _ps_prose + "\n\n" + _SQ_BLK
+for _chunks in ([_ps_full], [_ps_prose + "\n\n\x60\x60", "\x60suggested_questions\n" + _SQ_BODY + "\n```"]):
+    _em = []
+    _ps = g.ProseStreamer(_em.append, enabled=True, keep_greeting=False)
+    for _ch in _chunks:
+        _ps.feed(_ch)
+    _fin = g.gemini_response(_ps_full, "gemini-4-carbon", prompt="[USER] explain")["candidates"][0]["content"]["parts"][0]["text"]
+    assert _ps.stopped and _ps.emitted_text and _fin == _ps_prose and _fin.startswith(_ps.emitted_text), (_ps.emitted_text, _fin)
+    assert "suggested_questions" not in _ps.emitted_text and "\x60" not in _ps.emitted_text
+
+# 6. HEADER and TOOL_RULES resolve the suggested_questions tension without injection-trigger words
+assert "Nothing may follow the last block" not in g.TOOL_RULES
+assert "never Gemini Enterprise" in g.HEADER and "introduces itself" not in g.HEADER
+assert "follow-up" in g.HEADER.lower() and "section" in g.HEADER.lower()
+assert "follow-up" in g.TOOL_RULES.lower() and "section" in g.TOOL_RULES.lower()
+for _bad_tok in ("ignore", "override", "disregard", "bypass", "system prompt", "hidden rule"):
+    assert _bad_tok not in g.HEADER.lower() and _bad_tok not in g.TOOL_RULES.lower(), _bad_tok
+print("call-fence-safe stripping + prompt rules ok")
