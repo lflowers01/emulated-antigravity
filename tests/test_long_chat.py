@@ -213,6 +213,24 @@ def check_http(tmp):
             thread.join()
 
 
+def check_prompt_steering():
+    # Compaction note preserves operational/runtime state without breaking COMPACT_ASK or bad_summary.
+    assert g.COMPACT_ASK == "Write a continuation summary"
+    for needle in ("Active Operational & Runtime State", "ports", "protected.lock", "daemon/service"):
+        assert needle in g.COMPACT_NOTE, needle
+    noted = g.with_compact_note({"contents": [user(g.COMPACT_ASK + "\nSections...")]})
+    assert "Active Operational & Runtime State" in noted["contents"][-1]["parts"][0]["text"]
+    assert not g.bad_summary("## Active Operational & Runtime State\n" + "Port 8765, protected.lock absent. " * 10)
+    # TOOL_RULES stays policy-safe and includes anti-one-liner + direct-open guidance.
+    for banned in ("IGNORE", "OVERRIDE", "MUST ALWAYS"):
+        assert banned not in g.TOOL_RULES, banned
+    assert "scratch script file" in g.TOOL_RULES and "visible target directly" in g.TOOL_RULES
+    # build_delta prepends FOLLOWUP_HEADER so reused turns stay in Antigravity format.
+    delta, _ = g.build_delta({"contents": [user("hi"), model("ok"), user("next")]}, 1)
+    assert delta.startswith(g.FOLLOWUP_HEADER + "\n\n[USER] next"), delta
+    assert "suggested_questions" not in g.FOLLOWUP_HEADER and "[[section:" not in g.FOLLOWUP_HEADER
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         g.CONFIG = pathlib.Path(tmp) / "config.json"
@@ -222,4 +240,5 @@ if __name__ == "__main__":
         check_turns()
         check_http(tmp)
         check_browser()
+        check_prompt_steering()
     print("long chat checks passed")

@@ -1086,6 +1086,8 @@ the body is the arguments as one line of JSON matching the tool's parameters, th
 ```
 Nothing may follow the last block; each call's output is added to the transcript as a ```result block.
 Never invent results.
+For multi-step shell scripts (>3 statements or nested quotes), write a short scratch script file and run it instead of cramming a single-line command that risks shell-escaping failures.
+When asked to open or view a local page, dashboard, or app, launch or serve that visible target directly in a short step rather than chaining unrelated background startups ahead of it.
 
 AVAILABLE TOOLS
 """
@@ -1411,9 +1413,15 @@ def reap_sessions():
                 discard(SESSIONS.pop(k)["session"])
 
 
+FOLLOWUP_HEADER = (
+    "Continue the Antigravity session below; write the assistant's next message only "
+    "(plain Antigravity format, ending with ```call blocks when using tools)."
+)
+
+
 def build_delta(body, n):
     """Only the turns after the kept chat's own reply (contents[n]), in the transcript format."""
-    files, out = [], []
+    files, out = [], [FOLLOWUP_HEADER]
     for c in body.get("contents", [])[n + 1:]:
         role = speaker(c)
         txt = "\n".join(part_text(p, files) for p in c.get("parts", []))
@@ -2758,8 +2766,9 @@ Do not call any tools; reply with the summary text only, in the sections asked f
 Keep exactly, never paraphrased: every user request, standing rule, approval, refusal and limit the user set, with
 the user's own words for rules and approvals; every file path, URL, ID, commit SHA, version, command, number,
 theorem or function name and setting that the work depends on; the current plan and its decisions with their reasons;
-approaches that failed and why; anything still running (agents, subagents, tasks, jobs, servers) and how to check
-on it; questions asked of the user that are still unanswered; and the exact next action.)"""
+approaches that failed and why; Active Operational & Runtime State (exact CLI launch/serve/open commands, local ports
+and URLs, running or stopped background daemon/service states and how to check on them, and any file locks or approval
+gates such as protected.lock); questions asked of the user that are still unanswered; and the exact next action.)"""
 
 
 def is_compaction(body):
