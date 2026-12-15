@@ -3,7 +3,7 @@ import sys; sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 import json, sys, urllib.request
 
 BASE = "http://127.0.0.1:48765/v1beta/models/"
-MODEL = sys.argv[1] if len(sys.argv) > 1 else "gemini-3.8-flash"
+MODEL = sys.argv[1] if len(sys.argv) > 1 else "gemini-4-carbon"
 
 
 def gen(body):

@@ -187,3 +187,248 @@ finally:
     g.complete, g.reuse, g.remember, g.discard = orig_complete, orig_reuse, orig_remember, orig_discard
     g.reset_latency()
 print("latency health metrics ok")
+
+# --- Hard ban on Flash models & remapping to Gemini 4 Carbon ---
+import io, json, subprocess, tempfile, threading, urllib.error, urllib.request
+from http.server import ThreadingHTTPServer
+
+# (b) web_model(), assist(), and api_cost() map all Flash / flash-lite / auto / empty / None variants to gemini-4-carbon
+assert set(g.MODELS) == {"gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon", "gemini-4-argon"}, g.MODELS
+assert all("flash" not in k.lower() and "flash" not in v.lower() for k, v in g.MODELS.items())
+assert all("flash" not in k.lower() for k in g.API_PRICES)
+for variant in (
+    "gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash",
+    "gemini-3.1-flash-lite", "gemini-3.1-flash-lite-preview", "models/gemini-2.5-flash-preview",
+    "models/gemini-3.8-flash-latest", "flash_lite", "flash", "FLASH", "Gemini 3.8 Flash",
+    "gemini-auto", "auto", "gemini-3.1-pro", "gemini-3.1-pro-preview", "", "   ", None,
+):
+    assert g.web_model(variant) == "gemini-4-carbon", (variant, g.web_model(variant))
+    assert abs(g.api_cost(variant, 15_000, 10_000, 1000) - exp) < 1e-9, variant
+
+for keep_id, expected_id in (
+    ("gemini-4-neon", "gemini-4-neon"),
+    ("models/gemini-4-hydrogen-preview", "gemini-4-hydrogen"),
+    ("gemini-4-carbon", "gemini-4-carbon"),
+    ("gemini-4-argon", "gemini-4-argon"),
+    ("GEMINI-4-NEON", "gemini-4-neon"),
+    ("gemini-4-neon-xhigh", "gemini-4-neon"),
+):
+    assert g.web_model(keep_id) == expected_id, (keep_id, g.web_model(keep_id))
+assert g.api_cost("gemini-4-neon", 15_000, 10_000, 1000) != exp
+assert g.api_cost("gemini-4-hydrogen", 15_000, 10_000, 1000) != exp
+
+# Verify assist() always populates assistGenerationConfig.modelId with a Gemini 4 model (even for None / auto / Flash)
+captured_reqs = []
+saved_hooks = g.HERE, g.CONFIG, g.call, g.discard, g.log
+_tmp = pathlib.Path(tempfile.mkdtemp())
+g.HERE = _tmp
+g.CONFIG = _tmp / "config.json"
+sess_seq = [0]
+def _fake_upstream(method, payload, stream=False):
+    if method == "widgetCreateSession":
+        sess_seq[0] += 1
+        return {"session": {"name": f"sessions/s-{sess_seq[0]}"}}
+    req = payload["streamAssistRequest"]
+    captured_reqs.append(req)
+    reply = [{"streamAssistResponse": {"answer": {"replies": [
+        {"groundedContent": {"content": {"text": "Carbon answer ok"}}}
+    ]}}}]
+    return io.BytesIO(json.dumps(reply).encode("utf-8"))
+
+g.call = _fake_upstream
+g.discard = lambda name: None
+remap_logs = []
+g.log = remap_logs.append
+try:
+    for arg in (None, "", "gemini-auto", "gemini-3.5-flash", "gemini-3.1-flash-lite"):
+        captured_reqs.clear()
+        assert "".join(g.assist("ping", arg)) == "Carbon answer ok"
+        assert captured_reqs[-1].get("assistGenerationConfig") == {"modelId": "gemini-4-carbon"}, captured_reqs[-1]
+
+    # (a) /v1beta/models exposes zero Flash models; /v1beta/models/<flash> returns 404
+    # (c) H.do_POST on gemini-3.1-flash-lite:generateContent and gemini-3.8-flash:streamGenerateContent runs & prices as Carbon
+    with ThreadingHTTPServer(("127.0.0.1", 0), g.H) as srv:
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}/v1beta/models"
+        listing = json.load(urllib.request.urlopen(base, timeout=10))["models"]
+        listed_ids = [item["baseModelId"] for item in listing]
+        assert listed_ids == ["gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon", "gemini-4-argon"], listed_ids
+        assert not any("flash" in json.dumps(item).lower() for item in listing), listing
+        assert json.load(urllib.request.urlopen(f"{base}/gemini-4-carbon", timeout=10))["baseModelId"] == "gemini-4-carbon"
+        for banned in ("gemini-3.8-flash", "gemini-3.5-flash", "gemini-3.1-flash-lite"):
+            try:
+                urllib.request.urlopen(f"{base}/{banned}", timeout=10)
+                raise AssertionError(f"expected 404 for {banned}")
+            except urllib.error.HTTPError as err:
+                assert err.code == 404, err.code
+
+        # POST /v1beta/models/gemini-3.1-flash-lite:generateContent (like agy's title side-calls)
+        g.PREFIX_TOKENS.clear()
+        g.SESSIONS.clear()
+        u0 = g.USAGE["est_usd"]
+        title_body = {"contents": [{"role": "user", "parts": [{"text": "Generate a concise title for this thread"}]}]}
+        req1 = urllib.request.Request(
+            f"{base}/gemini-3.1-flash-lite:generateContent",
+            json.dumps(title_body).encode("utf-8"),
+            {"Content-Type": "application/json"},
+        )
+        out1 = json.load(urllib.request.urlopen(req1, timeout=10))
+        assert out1["modelVersion"] == "gemini-4-carbon", out1
+        assert g.STATE["last_model"] == "gemini-4-carbon", g.STATE["last_model"]
+        assert captured_reqs[-1]["assistGenerationConfig"] == {"modelId": "gemini-4-carbon"}
+        est1 = len(g.build_prompt(title_body)[0]) // 4
+        out_tok1 = len("Carbon answer ok") // 4
+        assert abs((g.USAGE["est_usd"] - u0) - g.api_cost("gemini-4-carbon", est1, 0, out_tok1)) < 1e-12
+
+        # POST /v1beta/models/gemini-3.8-flash:streamGenerateContent (JSON array + ?alt=sse) and session-cache sharing with Carbon
+        chat_tools = [{"functionDeclarations": [{"name": "read_file"}]}]
+        chat_b1 = {"tools": chat_tools, "contents": [{"role": "user", "parts": [{"text": "start legacy flash thread"}]}]}
+        u1 = g.USAGE["est_usd"]
+        req2 = urllib.request.Request(
+            f"{base}/gemini-3.8-flash:streamGenerateContent",
+            json.dumps(chat_b1).encode("utf-8"),
+            {"Content-Type": "application/json"},
+        )
+        arr2 = json.load(urllib.request.urlopen(req2, timeout=10))
+        out2 = arr2[0]
+        assert out2["modelVersion"] == "gemini-4-carbon", out2
+        assert g.STATE["last_model"] == "gemini-4-carbon"
+        assert captured_reqs[-1]["assistGenerationConfig"] == {"modelId": "gemini-4-carbon"}
+        est2 = len(g.build_prompt(chat_b1)[0]) // 4
+        assert abs((g.USAGE["est_usd"] - u1) - g.api_cost("gemini-4-carbon", est2, 0, out_tok1)) < 1e-12
+
+        # Follow-up turn on gemini-4-carbon reuses the session started under gemini-3.8-flash without splitting caches
+        first_sess = captured_reqs[-1]["session"]
+        chat_b2 = {
+            "tools": chat_tools,
+            "contents": [
+                *chat_b1["contents"],
+                out2["candidates"][0]["content"],
+                {"role": "user", "parts": [{"text": "second turn on carbon"}]},
+            ],
+        }
+        req3 = urllib.request.Request(
+            f"{base}/gemini-3.8-flash:streamGenerateContent?alt=sse",
+            json.dumps(chat_b2).encode("utf-8"),
+            {"Content-Type": "application/json"},
+        )
+        raw_sse = urllib.request.urlopen(req3, timeout=10).read().decode("utf-8")
+        sse_events = [json.loads(chunk[6:]) for chunk in raw_sse.split("\r\n\r\n") if chunk.startswith("data: ")]
+        assert sse_events[-1]["modelVersion"] == "gemini-4-carbon"
+        assert captured_reqs[-1]["session"] == first_sess, (captured_reqs[-1]["session"], first_sess)
+        assert any("remapped gemini-3.1-flash-lite -> gemini-4-carbon" in l for l in remap_logs)
+        assert any("remapped gemini-3.8-flash -> gemini-4-carbon" in l for l in remap_logs)
+        srv.shutdown()
+finally:
+    g.HERE, g.CONFIG, g.call, g.discard, g.log = saved_hooks
+print("models endpoint, web_model, and H.do_POST flash remap ok")
+
+# (d) Subprocess test of `gemproxy.py shim` with a mock agy child process
+mock_agy = (
+    "import json, sys\n"
+    "for raw in sys.stdin.buffer:\n"
+    "    m = json.loads(raw.decode('utf-8'))\n"
+    "    if m.get('method') == 'session/new':\n"
+    "        resp = {\n"
+    "            'jsonrpc': '2.0', 'id': m['id'],\n"
+    "            'result': {\n"
+    "                'sessionId': 'S-mock',\n"
+    "                'configOptions': [{\n"
+    "                    'id': 'model', 'name': 'Model', 'currentValue': 'gemini-3.8-flash',\n"
+    "                    'options': [\n"
+    "                        {'value': 'gemini-4-neon', 'name': 'Gemini 4 Neon'},\n"
+    "                        {'value': 'gemini-4-carbon', 'name': 'Gemini 4 Carbon'},\n"
+    "                        {'value': 'gemini-3.8-flash', 'name': 'Gemini 3.8 Flash'},\n"
+    "                        {'value': 'gemini-3.7-flash', 'name': 'Gemini 3.7 Flash'},\n"
+    "                        {'value': 'gemini-3.6-flash', 'name': 'Gemini 3.6 Flash'},\n"
+    "                        {'value': 'gemini-3.5-flash', 'name': 'Gemini 3.5 Flash'},\n"
+    "                        {'value': 'gemini-3.1-flash-lite', 'name': 'Gemini 3.1 Flash Lite'},\n"
+    "                        {'value': 'gemini-3.1-pro', 'name': 'Gemini 3.1 Pro'},\n"
+    "                    ],\n"
+    "                }],\n"
+    "                'models': {\n"
+    "                    'currentModelId': 'gemini-3.7-flash',\n"
+    "                    'availableModels': [\n"
+    "                        {'modelId': 'gemini-4-carbon', 'name': 'Gemini 4 Carbon'},\n"
+    "                        {'modelId': 'gemini-3.8-flash', 'name': 'Gemini 3.8 Flash'},\n"
+    "                        {'modelId': 'gemini-3.5-flash', 'name': 'Gemini 3.5 Flash'},\n"
+    "                    ],\n"
+    "                },\n"
+    "                'text': 'gemini-3.5-flash inside stdout ACP_PAYLOAD stays untouched',\n"
+    "            },\n"
+    "        }\n"
+    "    else:\n"
+    "        resp = {'jsonrpc': '2.0', 'id': m['id'], 'result': {'data': m['params']}}\n"
+    "    sys.stdout.buffer.write((json.dumps(resp) + '\\n').encode('utf-8'))\n"
+    "    sys.stdout.buffer.flush()\n"
+)
+repo_root = pathlib.Path(__file__).resolve().parents[1]
+shim_proc = subprocess.Popen(
+    [sys.executable, str(repo_root / "gemproxy.py"), "shim", sys.executable, "-c", mock_agy],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+)
+try:
+    def _shim_rpc(req_id, method, params):
+        shim_proc.stdin.write((json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}) + "\n").encode("utf-8"))
+        shim_proc.stdin.flush()
+        line = shim_proc.stdout.readline().decode("utf-8")
+        assert line, shim_proc.stderr.read().decode("utf-8", "replace")
+        return json.loads(line)
+
+    new_res = _shim_rpc(1, "session/new", {"cwd": str(repo_root)})["result"]
+    cfg_opt = new_res["configOptions"][0]
+    assert cfg_opt["currentValue"] == "gemini-4-carbon", cfg_opt
+    assert [(o["value"], o["name"]) for o in cfg_opt["options"]] == [
+        ("gemini-4-neon", "Gemini 4 Neon"),
+        ("gemini-4-carbon", "Gemini 4 Carbon"),
+        ("gemini-auto", "Auto"),
+    ], cfg_opt["options"]
+    assert new_res["models"]["currentModelId"] == "gemini-4-carbon", new_res["models"]
+    assert new_res["models"]["availableModels"] == [{"modelId": "gemini-4-carbon", "name": "Gemini 4 Carbon"}]
+    assert new_res["text"] == "gemini-3.5-flash inside stdout ACP_PAYLOAD stays untouched"
+
+    for idx, flash_id in enumerate(
+        ("gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.1-flash-lite"),
+        start=2,
+    ):
+        got = _shim_rpc(idx, "session/set_config_option", {"sessionId": "S-mock", "configId": "model", "value": flash_id})
+        assert got["result"]["data"]["value"] == "gemini-4-carbon", (flash_id, got)
+
+    got_auto = _shim_rpc(20, "session/set_config_option", {"sessionId": "S-mock", "configId": "model", "value": "gemini-auto"})
+    assert got_auto["result"]["data"]["value"] == "gemini-3.1-pro", got_auto
+
+    prompt_params = {
+        "sessionId": "S-mock",
+        "prompt": [{"type": "text", "text": "gemini-3.5-flash and gemini-3.8-flash in prompt text must stay untouched"}],
+        "arguments": {"model": "gemini-3.5-flash"},
+    }
+    got_prompt = _shim_rpc(21, "session/prompt", prompt_params)["result"]["data"]
+    assert got_prompt == prompt_params, got_prompt
+
+    shim_proc.stdin.close()
+    assert shim_proc.wait(timeout=5) == 0
+finally:
+    if shim_proc.poll() is None:
+        shim_proc.kill()
+
+# Verify acp_probe.py --check-no-flash through a mock launcher wrapping `gemproxy.py shim`
+with tempfile.TemporaryDirectory() as probe_dir:
+    mock_script = pathlib.Path(probe_dir) / "mock_agy.py"
+    mock_script.write_text(mock_agy, encoding="utf-8")
+    mock_cmd = pathlib.Path(probe_dir) / "mock_agy.cmd"
+    mock_cmd.write_text(
+        f'@"{sys.executable}" "{repo_root / "gemproxy.py"}" shim "{sys.executable}" "{mock_script}"\r\n',
+        encoding="utf-8",
+    )
+    probe_run = subprocess.run(
+        [sys.executable, str(repo_root / "tests" / "acp_probe.py"), str(mock_cmd), "--check-no-flash"],
+        capture_output=True,
+        text=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        timeout=15,
+    )
+    assert probe_run.returncode == 0 and "no-flash check OK" in probe_run.stdout, (probe_run.stdout, probe_run.stderr)
+print("shim subprocess flash filter and remap ok")

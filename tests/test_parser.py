@@ -33,9 +33,8 @@ data = json.dumps([{"t": "box ─ dash — emoji 🙂"}], ensure_ascii=False).en
 assert list(g.iter_json_array(Resp(data)))[0]["t"] == "box ─ dash — emoji 🙂"
 
 # shim renames ids in values that start with them, never mid-text
-pairs = [("gemini-3.7-flash", "gemini-3.5-flash")]
-o = g._rename({"modelId": "gemini-3.7-flash-low", "text": "I read gemini-3.7-flash in README"}, pairs)
-assert o == {"modelId": "gemini-3.5-flash-low", "text": "I read gemini-3.7-flash in README"}, o
+o = g._rename({"modelId": "gemini-3.7-flash-low", "text": "I read gemini-3.7-flash in README"}, g.FROM_T3)
+assert o == {"modelId": "gemini-4-carbon-low", "text": "I read gemini-3.7-flash in README"}, o
 print("edge cases OK")
 
 # attachments: inline images in user turns and in tool results are queued for upload, newest MAX_FILES kept

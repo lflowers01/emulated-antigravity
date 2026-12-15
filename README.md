@@ -115,8 +115,8 @@ Everything runs on your computer. Your sign-in never leaves your PC except to ta
 
 ## Using it
 
-- **Models:** Gemini 4 Neon, Carbon, Hydrogen, Argon, 3.8 Flash, 3.5 Flash and **Auto** (Gemini Enterprise
-  picks one). In the terminal, use `/model` or `--model gemini-4-neon`.
+- **Models:** Gemini 4 Neon, Carbon, Hydrogen and Argon. Flash models are disabled; **Auto** and any legacy
+  Flash or title-generation requests run on Gemini 4 Carbon. In the terminal, use `/model` or `--model gemini-4-neon`.
 - **Permissions:** the terminal agent has full access by default, so it edits files and runs commands without
   asking. Antigravity still blocks the commands on its own denylist. To be asked first, set
   `"full_access": false` in `config.json`. In T3 Code, choose *Full access* in a thread's mode menu.

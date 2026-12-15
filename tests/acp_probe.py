@@ -1,7 +1,7 @@
 """End-to-end check through T3 Code's exact path: talk ACP to bin\\agy.cmd the way T3 does.
 
-  python tests\\acp_probe.py [path\\to\\bin\\agy.cmd] --prompt
-  env: PROBE_MODEL=gemini-3.5-flash  PROBE_PROMPT="Say only the word OK"
+  python tests\\acp_probe.py [path\\to\\bin\\agy.cmd] [--check-no-flash] [--prompt]
+  env: PROBE_MODEL=gemini-4-carbon  PROBE_PROMPT="Say only the word OK"
 Prints the model list T3 will show, then the streamed reply."""
 import sys; sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 import json, os, subprocess, sys, threading
@@ -72,12 +72,23 @@ def rpc(method, params, timeout=600):
 try:
     print("init:", json.dumps(rpc("initialize", {"protocolVersion": 1, "clientCapabilities": {}}))[:400])
     s = rpc("session/new", {"cwd": os.path.join(HERE, "tests", "agytest"), "mcpServers": []})
-    opts = next((o for o in s.get("result", {}).get("configOptions", []) if o.get("id") == "model"), {})
-    models = [o["name"] for o in opts.get("options", [])]
-    print("models:", models)
+    res = s.get("result", {})
+    opts = next((o for o in res.get("configOptions", []) if o.get("id") == "model"), {})
+    models = opts.get("options", [])
+    avail = res.get("models", {}).get("availableModels", [])
+    print("models:", [o["name"] for o in models])
     assert models, f"expected non-empty ACP model list, got: {s}"
+    leaked = [o for o in (*models, *avail)
+              if any("flash" in str(o.get(k, "")).lower() for k in ("name", "value", "modelId"))]
+    cur_val = str(opts.get("currentValue", ""))
+    cur_mid = str(res.get("models", {}).get("currentModelId", ""))
+    assert not leaked and "flash" not in cur_val.lower() and "flash" not in cur_mid.lower(), (
+        f"Flash model exposed over ACP: {leaked or cur_val or cur_mid}"
+    )
+    if "--check-no-flash" in sys.argv:
+        print("no-flash check OK")
     if "result" in s and "--prompt" in sys.argv:
-        sid = s["result"]["sessionId"]
+        sid = res["sessionId"]
         if os.environ.get("PROBE_MODEL"):
             print("set model:", json.dumps(rpc("session/set_config_option", {"sessionId": sid, "configId": "model",
                                                                              "value": os.environ["PROBE_MODEL"]}))[:300])

@@ -85,7 +85,7 @@ def main(argv=None):
     try:
         g.AUTH = g.Auth()
         before = len(g.list_sessions())
-        ans = "".join(g.assist("Reply with exactly: PONG", "gemini-3.5-flash"))
+        ans = "".join(g.assist("Reply with exactly: PONG", "gemini-4-carbon"))
         print("answer:", ans)
         assert "PONG" in ans
         with threads_lock:

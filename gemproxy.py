@@ -82,11 +82,11 @@ MAX_FILES = 10  # ponytail: newest 10 attachments per step; every step is a new 
 APP_URL = CFG["app_url"] or f"https://vertexaisearch.cloud.google.com/us/home/cid/{CID}?hl=en_US"
 APP_HOST = "https://vertexaisearch.cloud.google.com/"
 API = "https://us-discoveryengine.clients6.google.com/v1alpha/locations/us"
-MODELS = {  # id -> display name (from the web model picker)
+MODELS = {  # id -> display name (Gemini 4 only; Flash models are disabled and remapped to FALLBACK)
     "gemini-4-neon": "Gemini 4 Neon", "gemini-4-hydrogen": "Gemini 4 Hydrogen",
     "gemini-4-carbon": "Gemini 4 Carbon", "gemini-4-argon": "Gemini 4 Argon",
-    "gemini-3.8-flash": "Gemini 3.8 Flash", "gemini-3.5-flash": "Gemini 3.5 Flash",
 }
+FALLBACK = "gemini-4-carbon"  # passed 3/3 on the prompt that Neon got blocked on; also serves remapped Flash/Auto calls
 KEEP = ("authorization", "x-goog-authuser", "x-server-token", "x-goog-api-client", "user-agent")
 
 # Health snapshot served at /health (read by the tray icon).
@@ -831,18 +831,20 @@ def _stream_objects(resp):
         raise http.client.IncompleteRead(b"")
 
 
-def web_model(name):
-    """Map whatever id Antigravity sends (gemini-4-neon, gemini-3.1-pro-preview, ...-flash-lite) to a web model."""
-    n = name.removeprefix("models/").removesuffix("-preview").removesuffix("-latest")
+def web_model(name=None):
+    """Map whatever id Antigravity sends to a Gemini 4 web model; Flash, Auto, empty, and unknown ids map to FALLBACK."""
+    if not name or not isinstance(name, str):
+        return FALLBACK
+    raw = name.strip()
+    if not raw or "flash" in raw.lower():
+        return FALLBACK
+    n = raw.lower().removeprefix("models/").removesuffix("-preview").removesuffix("-latest")
     if n in MODELS:
         return n
-    if n.startswith("gemini-3.7-flash"):  # relabelled "Gemini 3.5 Flash" by the ACP shim
-        return "gemini-3.5-flash"
-    if "flash-lite" in n:
-        return "gemini-3.5-flash"
-    if "flash" in n:
-        return "gemini-3.8-flash"
-    return None  # Auto: the web app picks
+    for k in MODELS:
+        if n.startswith(k + "-"):
+            return k
+    return FALLBACK
 
 
 def list_sessions():
@@ -949,9 +951,7 @@ def assist(prompt, model=None, files=(), session=None, keep=False, out=None, kno
            "toolsSpec": tools or {}, "languageCode": "en-US", "assistSkippingMode": "REQUEST_ASSIST"}
     # toolsSpec never has imageGenerationSpec: it routed every request to gemini-3.1-flash-image, whatever model was
     # picked (live: Carbon/Argon/Flash all answered identically, all weaker), so image generation was removed.
-    model = model and web_model(model)
-    if model:
-        req["assistGenerationConfig"] = {"modelId": model}
+    req["assistGenerationConfig"] = {"modelId": web_model(model)}
     on_thought = timing.get("on_thought") if timing is not None else None
     on_delta = timing.get("on_delta") if timing is not None else None
     # With files attached, the web app's root_agent may announce a hand-off ("I will transfer ... to the file and coding
@@ -1356,9 +1356,6 @@ def build_prompt(body):
     for name, _, mime in files[:-MAX_FILES]:
         prompt = prompt.replace(f"[attached file {name} ({mime})]", f"[older attachment {name} ({mime}) not re-sent]")
     return prompt, files[-MAX_FILES:]
-
-
-FALLBACK = "gemini-4-carbon"  # passed 3/3 on the prompt that Neon got blocked on
 
 
 def save_blocked(prompt, model, keep=20):
@@ -2977,8 +2974,7 @@ def reported_tokens(est, limit=None):
 # - chars/4 matches Gemini's tokenizer within 0.84-1.16x on this traffic.
 # Errors are combined in quadrature: they're independent.
 API_PRICES = {"gemini-4-carbon": (4, .2, 20), "gemini-4-argon": (4, .2, 20), "gemini-4-neon": (3, .15, 15),
-              "gemini-4-hydrogen": (1.5, .075, 7.5), "gemini-3.8-flash": (.75, .075, 3.75),
-              "gemini-3.7-flash": (.75, .075, 3.75), "gemini-3.5-flash": (1.5, .15, 9)}
+              "gemini-4-hydrogen": (1.5, .075, 7.5)}
 CACHE_MISS, THINK = .032, .54
 SPREAD = {"tokenizer": ({"k": .84}, {"k": 1.16}), "cache": ({"miss": .02}, {"miss": .06}),
           "thinking": ({"think": THINK * .75}, {"think": THINK * 1.25})}
@@ -2988,8 +2984,8 @@ SPREAD_SUMS = {f: [0.0, 0.0] for f in SPREAD}
 
 
 def api_cost(model, tokens, cached, out, k=1.0, miss=CACHE_MISS, think=THINK):
-    # priced as the model that actually ran (flash-lite and the 3.7 slot run 3.5 Flash); Auto as Carbon
-    i, c, o = API_PRICES.get(web_model(model or "") or model, API_PRICES["gemini-4-carbon"])
+    # priced as the model that actually ran (Flash, flash-lite, and Auto remap to Carbon)
+    i, c, o = API_PRICES.get(web_model(model), API_PRICES[FALLBACK])
     cached *= 1 - miss
     return (k * ((tokens - cached) * i + cached * c + out * (1 + think) * o)) / 1e6
 
@@ -3305,6 +3301,10 @@ class H(BaseHTTPRequestHandler):
             return self.send_json(200, {"totalTokens": len(json.dumps(body)) // 4})
         if verb not in ("generateContent", "streamGenerateContent"):
             return self.send_json(400, {"error": {"code": 400, "message": f"unsupported {verb}", "status": "INVALID_ARGUMENT"}})
+        norm = web_model(model)
+        if "flash" in model.lower() or norm != model:
+            log(f"remapped {model} -> {norm}")
+            model = norm
         STATE.update(requests=STATE["requests"] + 1, last_request=time.time(), last_model=model)
         with INFLIGHT_LOCK:  # handler threads overlap; an unlocked += can lose a count and pin "busy"
             STATE["busy"] += 1
@@ -3629,22 +3629,39 @@ class H(BaseHTTPRequestHandler):
 
 
 # ------------------------------------------------- ACP shim (T3 <-> agy model list)
-# agy only accepts its built-in model ids, so reuse slots the web doesn't have:
-# 3.7 Flash -> "Gemini 3.5 Flash", 3.1 Pro -> "Auto" (web picks), 3.6 Flash hidden.
-TO_T3 = [("gemini-3.7-flash", "gemini-3.5-flash"), ("Gemini 3.7 Flash", "Gemini 3.5 Flash"),
-         ("gemini-3.1-pro", "gemini-auto"), ("Gemini 3.1 Pro", "Auto")]
+# agy only accepts its built-in model ids: 3.1 Pro becomes "Auto" (routed to Carbon by the proxy),
+# all Flash models are hidden from T3, and saved Flash threads remap to Carbon.
+TO_T3 = [("gemini-3.1-pro", "gemini-auto"), ("Gemini 3.1 Pro", "Auto")]
 HIDDEN = "gemini-3.6-flash"
+FROM_T3 = [(b, a) for a, b in TO_T3[::2]] + [
+    ("gemini-3.1-flash-lite-preview", FALLBACK),
+    ("gemini-3.1-flash-lite", FALLBACK),
+    ("gemini-3.8-flash", FALLBACK),
+    ("gemini-3.7-flash", FALLBACK),
+    ("gemini-3.6-flash", FALLBACK),
+    ("gemini-3.5-flash", FALLBACK),
+]
 
 
 ACP_PAYLOAD = {"text", "content", "arguments", "args", "output", "input", "prompt", "data"}
 
 
+def _is_flash_entry(x):
+    return isinstance(x, dict) and any(
+        isinstance(x.get(k), str) and "flash" in x[k].lower() for k in ("modelId", "value")
+    )
+
+
 def _drop_hidden(o):
     if isinstance(o, list):
-        return [_drop_hidden(x) for x in o
-                if not (isinstance(x, dict) and str(x.get("modelId", x.get("value", ""))).startswith(HIDDEN))]
+        return [_drop_hidden(x) for x in o if not _is_flash_entry(x)]
     if isinstance(o, dict):
-        return {k: v if k in ACP_PAYLOAD else _drop_hidden(v) for k, v in o.items()}
+        return {
+            k: (v if k in ACP_PAYLOAD
+                else FALLBACK if k in ("currentValue", "currentModelId") and isinstance(v, str) and "flash" in v.lower()
+                else _drop_hidden(v))
+            for k, v in o.items()
+        }
     return o
 
 
@@ -3679,7 +3696,7 @@ def shim(argv, tag=None):
     def pump(src, dst, pairs, filt):
         for line in src:
             s = line.decode("utf-8")
-            if any(a in s for a, _ in pairs) or (filt and HIDDEN in s):
+            if any(a in s for a, _ in pairs) or (filt and "flash" in s.lower()):
                 try:
                     o = json.loads(s)
                     s = json.dumps(_rename(_drop_hidden(o) if filt else o, pairs)) + "\n"
@@ -3721,7 +3738,7 @@ def shim(argv, tag=None):
         threading.Thread(target=keepalive, daemon=True).start()
 
     # T3 -> agy: only translate ids (names like "Auto" may appear in user prompts)
-    threading.Thread(target=pump, args=(sys.stdin.buffer, p.stdin, [(b, a) for a, b in TO_T3[::2]], False),
+    threading.Thread(target=pump, args=(sys.stdin.buffer, p.stdin, FROM_T3, False),
                      daemon=True).start()
     pump(p.stdout, sys.stdout.buffer, TO_T3, True)
     sys.exit(p.wait())
