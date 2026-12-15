@@ -5,7 +5,6 @@
 !LICENSE
 !install.ps1
 !gemproxy.py
-!agy-gemini.cs
 !EmulatedAntigravityTray.cs
 !agy-settings.json
 !assets/
@@ -28,5 +27,8 @@ bad_outputs.json
 !tests/test_keepalive.py
 !tests/test_usage.py
 !tests/test_hang.py
+!tests/test_app_control.ps1
+!tests/test_doctor.py
+!tests/test_stall.py
 !docs/
 !docs/performance-audit.md

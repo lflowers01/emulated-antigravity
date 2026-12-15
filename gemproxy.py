@@ -18,6 +18,7 @@ import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+VERSION = "0.6.0-beta"
 HERE = Path(__file__).resolve().parent
 PROFILE_DIRS = {"firefox": "profile", "msedge": "profile-msedge", "chrome": "profile-chrome"}
 CONFIG = HERE / "config.json"
@@ -38,37 +39,54 @@ DEFAULTS = {
 
 
 _CFG_CACHE = (None, None, None)  # (path, (mtime_ns, size), dict)
-_CFG_LOCK = threading.Lock()
+_CFG_LOCK = threading.RLock()
 
 
 def load_config():
     global _CFG_CACHE
-    path = CONFIG
-    try:
-        st = path.stat()
-        sig = (st.st_mtime_ns, st.st_size)
-    except OSError:
-        return dict(DEFAULTS)
     with _CFG_LOCK:
-        c_path, c_sig, c_val = _CFG_CACHE
-        if c_path == path and c_sig == sig:
-            return dict(c_val)
-    try:
-        val = {**DEFAULTS, **json.loads(path.read_text(encoding="utf-8"))}
-    except (OSError, ValueError):
-        return dict(DEFAULTS)
-    with _CFG_LOCK:
-        _CFG_CACHE = (path, sig, val)
-    return dict(val)
+        path = CONFIG
+        for attempt in range(5):
+            try:
+                st = path.stat()
+                sig = (st.st_mtime_ns, st.st_size)
+                c_path, c_sig, c_val = _CFG_CACHE
+                if c_path == path and c_sig == sig:
+                    return dict(c_val)
+                val = {**DEFAULTS, **json.loads(path.read_text(encoding="utf-8"))}
+                _CFG_CACHE = (path, sig, val)
+                return dict(val)
+            except FileNotFoundError:
+                return dict(DEFAULTS)
+            except PermissionError:
+                if attempt == 4:
+                    return dict(DEFAULTS)
+                time.sleep(0.005 * (attempt + 1))
+            except (OSError, ValueError):
+                return dict(DEFAULTS)
 
 
 def save_config(**kw):
     global _CFG_CACHE
-    cfg = load_config()
-    cfg.update(kw)
-    CONFIG.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
     with _CFG_LOCK:
-        _CFG_CACHE = (None, None, None)
+        cfg = load_config()
+        cfg.update(kw)
+        data = json.dumps(cfg, indent=2)
+        CONFIG.parent.mkdir(parents=True, exist_ok=True)
+        tmp = CONFIG.parent / f".{CONFIG.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            tmp.write_text(data, encoding="utf-8")
+            for attempt in range(20):
+                try:
+                    os.replace(tmp, CONFIG)
+                    break
+                except PermissionError:
+                    if attempt == 19:
+                        raise
+                    time.sleep(0.005 * (attempt + 1))
+            _CFG_CACHE = (None, None, None)
+        finally:
+            tmp.unlink(missing_ok=True)
 
 
 CFG = load_config()
@@ -315,7 +333,8 @@ class Auth:
             self._loop()
         except Exception as e:  # e.g. profile locked by a `login` window
             self.ready.clear()
-            STATE.update(status="error", last_error=f"{BROWSER} startup failed. Run gemproxy.py browser-check {BROWSER}.")
+            with INFLIGHT_LOCK:
+                STATE.update(status="error", last_error=f"{BROWSER} startup failed. Run gemproxy.py browser-check {BROWSER}.")
             log(f"browser thread died: {e}")
 
     def _loop(self):
@@ -468,14 +487,18 @@ class Auth:
                 self.cookie = "; ".join(f"{c['name']}={c['value']}" for c in ctx.cookies(API))
             if not page.url.startswith(APP_HOST):  # bounced to Google/Purdue SSO: session expired
                 self.ready.clear()
-                STATE["status"] = "signed_out"
+                with INFLIGHT_LOCK:
+                    STATE["status"] = "signed_out"
             elif self.ready.is_set():
-                STATE["status"] = "ready" if STATE["status"] in ("starting", "signed_out", "error") else STATE["status"]
+                with INFLIGHT_LOCK:
+                    STATE["status"] = "ready" if STATE["status"] in ("starting", "signed_out", "error") else STATE["status"]
                 if not seen:
                     seen = True
                     try:  # best effort: show which account is in use
                         m = re.search(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", page.content())
-                        STATE["account"] = m.group(0) if m else f"account slot {self.headers.get('x-goog-authuser', '?')}"
+                        acct = m.group(0) if m else f"account slot {self.headers.get('x-goog-authuser', '?')}"
+                        with INFLIGHT_LOCK:
+                            STATE["account"] = acct
                     except Exception:
                         pass
 
@@ -1358,16 +1381,38 @@ def build_prompt(body):
     return prompt, files[-MAX_FILES:]
 
 
+_SNAPSHOT_LOCK = threading.Lock()
+_BLOCKED_SEQ = 0
+
+
+def _write_debug(path, data):
+    with _SNAPSHOT_LOCK:
+        try:
+            if isinstance(data, bytes):
+                path.write_bytes(data)
+            else:
+                path.write_text(data, encoding="utf-8")
+        except OSError:
+            pass
+
+
 def save_blocked(prompt, model, keep=20):
     """Keep the prompt that got blocked, for diagnosing the filter. Only the newest `keep` are kept."""
-    d = HERE / "blocked"
-    d.mkdir(exist_ok=True)
-    f = d / f"{time.strftime('%Y%m%d-%H%M%S')}-{threading.get_ident()}-{web_model(model or '')}.txt"
-    f.write_text(prompt, encoding="utf-8")
-    STATE["gave_up_file"] = str(f)
-    for old in sorted(d.glob("*.txt"))[:-keep]:
-        old.unlink(missing_ok=True)
-    return f
+    global _BLOCKED_SEQ
+    with _SNAPSHOT_LOCK:
+        _BLOCKED_SEQ += 1
+        d = HERE / "blocked"
+        d.mkdir(exist_ok=True)
+        f = d / f"{time.strftime('%Y%m%d-%H%M%S')}-{_BLOCKED_SEQ:06d}-{threading.get_ident()}-{web_model(model or '')}.txt"
+        f.write_text(prompt, encoding="utf-8")
+        with INFLIGHT_LOCK:
+            STATE["gave_up_file"] = str(f)
+        for old in sorted(d.glob("*.txt"))[:-keep]:
+            try:
+                old.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return f
 
 
 # ---------------------------------------------------------- web session reuse
@@ -1720,7 +1765,8 @@ def reuse(body, model, keys=None):
         log(f"{model}: reused chat failed ({ex}); sending the full prompt")
         return None
     if BLOCKED in text:
-        STATE["blocked"] += 1
+        with INFLIGHT_LOCK:
+            STATE["blocked"] += 1
         set_fresh_reason("reuse_blocked", overwrite=True)
         log(f"{model}: reply blocked in reused chat; retrying with the full prompt in a fresh chat")
         discard(e["session"])
@@ -1800,6 +1846,9 @@ def complete(prompt, model, tries=3, files=(), out=None, fallback=True):
             time.sleep(5 * server)
             continue
         if BLOCKED not in text:
+            timing = getattr(TIMING, "request", None)
+            if timing is not None:
+                timing["billed_model"] = model
             if out is not None:
                 fids = o.get("file_ids", [])
                 out.update(session=o["session"], file_ids=o.get("file_meta") or _normalize_files(fids),
@@ -1807,13 +1856,17 @@ def complete(prompt, model, tries=3, files=(), out=None, fallback=True):
             return text
         if out is not None:
             discard(o["session"])
-        STATE["blocked"] += 1
+        with INFLIGHT_LOCK:
+            STATE["blocked"] += 1
         blocked += 1
         saved = saved or save_blocked(prompt, model)
         log(f"{model}: reply blocked by org policy (try {blocked}/{tries}); prompt saved to {saved}")
     if fallback and web_model(model or "") != FALLBACK:
         text = strip_web_artifacts("".join(assist(prompt, FALLBACK, files)))
         if BLOCKED not in text:
+            timing = getattr(TIMING, "request", None)
+            if timing is not None:
+                timing["billed_model"] = FALLBACK
             log(f"answered with fallback {FALLBACK}")
             return f"(Your organization's security policy blocked {model}'s reply {tries}x; this step used {FALLBACK}.)\n\n{text}"
     raise Blocked("Gemini Enterprise blocked the reply (org security policy) on every retry.")
@@ -3050,7 +3103,8 @@ def with_compact_note(body):
     return {**body, "contents": [*rest, {**last, "parts": parts}]}
 
 
-def gemini_response(text, model, prompt="", summary=False, keys=()):
+def gemini_response(text, model, prompt="", summary=False, keys=(), bill=None):
+    raw_note = text in NOTES
     text = fix_mermaid(THOUGHT.sub("", text))
     text = strip_web_artifacts(text)
     if not re.search(r"\b(?:who|what) are you\b|\byour name\b", prompt[prompt.rfind("[USER]"):], re.I):
@@ -3068,10 +3122,18 @@ def gemini_response(text, model, prompt="", summary=False, keys=()):
     text = strip_routing(text)
     if not summary:
         text = strip_echo(text)
+    is_note = raw_note or text in NOTES
     parts = ([{"text": text}] if summary else to_parts(text)) or [{"text": ""}]
     est, limit = len(prompt) // 4, int(load_config()["context_tokens"])
-    out = len(text) // 4
-    cached = count_usage(model, keys, est, out) if prompt else 0
+    out = 0 if is_note else len(text) // 4
+    timing = getattr(TIMING, "request", None)
+    billed_model = (timing.get("billed_model") if timing is not None else None) or model
+    if bill is None:
+        bill = timing is None or timing.get("attempts", 0) > 0
+    if prompt and bill:
+        cached = count_usage(billed_model, keys, est, out)
+    else:
+        cached = round(cached_tokens(keys, est) * (1 - CACHE_MISS)) if prompt else 0
     if summary:
         log(f"{model}: wrote Antigravity's compaction summary ({len(text):,} chars)")
         est = 0  # the summary is the compaction; reporting the old size could start another one
@@ -3216,6 +3278,9 @@ class ProseStreamer:
             self.emitted_text += part
 
 
+_REAL_ASSIST = assist
+
+
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -3253,9 +3318,13 @@ class H(BaseHTTPRequestHandler):
         if path.startswith("/inflight/"):
             return self.send_json(200, {"busy": INFLIGHT.get(path[10:], 0)})
         if path in ("", "/health"):
-            return self.send_json(200, {**STATE, **USAGE, **latency_snapshot(),
-                                        "uptime": int(time.time() - STATE["started"]), "port": PORT,
-                                        "app_url": APP_URL, "dir": str(HERE)})
+            with INFLIGHT_LOCK:
+                state = dict(STATE)
+            with PREFIX_LOCK:
+                usage = dict(USAGE)
+            return self.send_json(200, {**state, **usage, **latency_snapshot(), "version": VERSION,
+                                        "uptime": int(time.time() - state["started"]),
+                                        "port": PORT, "app_url": APP_URL, "dir": str(HERE)})
         info = lambda k: {"name": f"models/{k}", "displayName": MODELS[k], "baseModelId": k,
                           "inputTokenLimit": int(load_config()["context_tokens"]), "outputTokenLimit": 65536,
                           "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]}
@@ -3305,9 +3374,9 @@ class H(BaseHTTPRequestHandler):
         if "flash" in model.lower() or norm != model:
             log(f"remapped {model} -> {norm}")
             model = norm
-        STATE.update(requests=STATE["requests"] + 1, last_request=time.time(), last_model=model)
         with INFLIGHT_LOCK:  # handler threads overlap; an unlocked += can lose a count and pin "busy"
-            STATE["busy"] += 1
+            STATE.update(requests=STATE["requests"] + 1, last_request=time.time(), last_model=model,
+                         busy=STATE["busy"] + 1)
         tag = re.match(r"/s/([\w-]+)/", path)
         tag = tag[1] if tag else None
         inflight(tag, 1)
@@ -3365,16 +3434,10 @@ class H(BaseHTTPRequestHandler):
                 )
                 timing["on_delta"] = prose_streamer.feed
                 timing["on_attempt"] = prose_streamer.reset_attempt
-            try:
-                (HERE / "last_prompt.txt").write_text(prompt, encoding="utf-8")  # debugging aid; overwritten each call
-            except OSError:
-                pass
+            _write_debug(HERE / "last_prompt.txt", prompt)  # debugging aid; overwritten each call
             # Keep the original JSON when no filtering or shortening changed the body.
             # Avoid re-encoding a multi-megabyte transcript for the debug snapshot.
-            try:
-                (HERE / "last_body.json").write_bytes(raw if body is incoming and raw else json.dumps(body).encode())
-            except OSError:
-                pass
+            _write_debug(HERE / "last_body.json", raw if body is incoming and raw else json.dumps(body).encode())
             del incoming, raw
             t0 = time.perf_counter()
             sent, sent_files = None, 0
@@ -3382,7 +3445,9 @@ class H(BaseHTTPRequestHandler):
             # evicted live chats and cost a delete each (live: 977 side calls, 140 summaries).
             main_step = not summary and bool(original.get("tools") or len(original.get("contents") or []) > 1)
             keep = load_config()["reuse_sessions"] and main_step
+            short_circuit = False
             if not summary and pre_short_circuit(body):
+                short_circuit = True
                 set_fresh_reason("short_circuit")
                 log(f"{model}: ended a bookkeeping-only turn before calling upstream")
                 keys = request_keys(original, model) if keep else {}
@@ -3408,10 +3473,7 @@ class H(BaseHTTPRequestHandler):
                             b = shrink(b, limit)
                             p, f = build_prompt(b)
                         cut = b  # what was sent, even if it then raises (a block's recovery must not resend more)
-                        try:
-                            (HERE / "last_prompt.txt").write_text(p, encoding="utf-8")
-                        except OSError:
-                            pass
+                        _write_debug(HERE / "last_prompt.txt", p)
                         i = p.rfind("[ASSISTANT]")
                         q = (p[:i] + note + p[i:] if i >= 0 else note + p) if note else p
                         try:
@@ -3465,11 +3527,13 @@ class H(BaseHTTPRequestHandler):
                             text = RECOVERY_CUT
                         if text == GAVE_UP_TEXT:
                             log(f"{model}: doctor: blocked with every tool output withheld; the trigger is in the conversation text")
-                            STATE.update(gave_up=STATE["gave_up"] + 1, gave_up_model=model)
+                            with INFLIGHT_LOCK:
+                                STATE.update(gave_up=STATE["gave_up"] + 1, gave_up_model=model)
                     if text is None:
                         log(f"{model}: blocked even with output withheld; answered with a note instead of an error")
                         text = GAVE_UP
-                        STATE.update(gave_up=STATE["gave_up"] + 1, gave_up_model=model)
+                        with INFLIGHT_LOCK:
+                            STATE.update(gave_up=STATE["gave_up"] + 1, gave_up_model=model)
                 stream_end = time.perf_counter()
             trimmed = text if (summary or text == END_TURN) else trim_restatement(text, body)
             if trimmed != text:
@@ -3542,14 +3606,12 @@ class H(BaseHTTPRequestHandler):
                 if WEB_FAILURE.match(text):
                     log(f"{model}: web app's error every time; answered with a note instead")
                     text = WEB_GAVE_UP
-            try:
-                (HERE / "last_reply.txt").write_text(text, encoding="utf-8")
-            except OSError:
-                pass
+            _write_debug(HERE / "last_reply.txt", text)
             if summary and bad_summary(text):
                 # Accepted as the summary, a note or a blank would wipe the agent's memory of the chat; an error keeps it.
                 raise RuntimeError(f"no usable compaction summary (got {len(text.strip())} chars); keeping the full chat")
-            out = gemini_response(text, model, full, summary=summary, keys=usage_keys)
+            billed = not short_circuit and (timing["attempts"] > 0 or assist is not _REAL_ASSIST)
+            out = gemini_response(text, model, full, summary=summary, keys=usage_keys, bill=billed)
             if kept.get("session") and not keep:  # a summary answered in a kept chat: that chat is done
                 discard(kept.pop("session"))
             if kept.get("session"):
@@ -3566,9 +3628,11 @@ class H(BaseHTTPRequestHandler):
                 log(f"{model}: {e}; answered with a note instead")
                 text = DEADLINE_NOTE
                 stream_end = time.perf_counter()
-                out = gemini_response(text, model, full, keys=usage_keys)
+                billed = timing["attempts"] > 0 or assist is not _REAL_ASSIST
+                out = gemini_response(text, model, full, keys=usage_keys, bill=billed)
             else:
-                STATE.update(errors=STATE["errors"] + 1, last_error=f"{time.strftime('%H:%M:%S')} {e}"[:300])
+                with INFLIGHT_LOCK:
+                    STATE.update(errors=STATE["errors"] + 1, last_error=f"{time.strftime('%H:%M:%S')} {e}"[:300])
                 log(f"upstream error: {e}")
                 fail = {"error": {"code": 502, "message": str(e), "status": "UNAVAILABLE"}}
         finally:

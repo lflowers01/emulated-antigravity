@@ -40,7 +40,7 @@ class DarkColors : ProfessionalColorTable {
 }
 
 class Health {
-    public string Status = "offline", Account, LastModel, LastError, GaveUpModel, GaveUpFile;
+    public string Status = "offline", Version, Account, LastModel, LastError, GaveUpModel, GaveUpFile;
     public int Requests, Errors, Blocked, Busy, Uptime, GaveUp;
     public double LastRequest, EstUsd, EstLow, EstHigh;
     public double ProxyMsAvg = -1, ProxyMsP50 = -1, TtftMsP50 = -1, TtftMsAvg = -1, WebExtraMsP50 = -1, ReusePct = -1;
@@ -86,7 +86,7 @@ class Health {
     public static Health Parse(string j) {
         var h = new Health();
         if (string.IsNullOrEmpty(j)) return h;
-        h.Status = S(j, "status") ?? "unknown"; h.Account = S(j, "account");
+        h.Status = S(j, "status") ?? "unknown"; h.Version = S(j, "version"); h.Account = S(j, "account");
         h.LastModel = S(j, "last_model"); h.LastError = S(j, "last_error");
         h.Requests = I(j, "requests"); h.Errors = I(j, "errors"); h.Blocked = I(j, "blocked");
         h.Busy = I(j, "busy"); h.Uptime = I(j, "uptime");
@@ -149,14 +149,17 @@ class TrayApp : ApplicationContext {
     Health health = new Health();
     string lastStatus = "";
     int lastGaveUp = -1;
-    const string Repo = "lflowers01/emulated-antigravity";
+    public const string Repo = "lflowers01/emulated-antigravity";
     // every update is a commit on main, so this lists each one with the same title the update pop-up shows
     public const string HistoryUrl = "https://github.com/" + Repo + "/commits/main";
     public static void OpenHistory() { try { Process.Start(HistoryUrl); } catch { } }
     readonly System.Windows.Forms.Timer updateTimer = new System.Windows.Forms.Timer();
     UpdateForm update;  // -1 until the first reading, so blocks from before the tray started don't pop up
     ReportForm report;
-    bool busyAction, stoppedByUser;
+    int busyAction;
+    volatile bool stoppedByUser;
+    readonly object proxyLock = new object();
+    readonly object configLock = new object();
     StatusForm form;
     ToolStripMenuItem miStatus, miStartStop, miStartup;
 
@@ -228,10 +231,12 @@ class TrayApp : ApplicationContext {
             using (var r = req.GetResponse()) using (var sr = new StreamReader(r.GetResponseStream())) json = sr.ReadToEnd();
         } catch { }
         if (json == null) try {
-            var p = Process.Start(new ProcessStartInfo("gh", "api repos/" + Repo + "/commits/main") {
-                UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true });
-            json = p.StandardOutput.ReadToEnd();
-            p.WaitForExit(15000);
+            using (var p = Process.Start(new ProcessStartInfo("gh", "api repos/" + Repo + "/commits/main") {
+                UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true })) {
+                p.BeginErrorReadLine();
+                json = p.StandardOutput.ReadToEnd();
+                p.WaitForExit(15000);
+            }
         } catch { }
         if (json == null) return null;
         var sha = Regex.Match(json, "\"sha\"\\s*:\\s*\"([0-9a-f]{40})\"");  // the first sha is the commit's own
@@ -275,14 +280,35 @@ class TrayApp : ApplicationContext {
     public string[] Available;  // {sha, title} of a newer version on GitHub, or null
     public bool UpdateChecked;  // GitHub answered at least once since the tray started
 
-    // installed version: short commit id + install date, from version.txt (written by the installer)
+    // installed version: semver from /health or gemproxy.py + short commit id and install date from version.txt
     public string InstalledVersion {
         get {
+            string ver = health != null ? health.Version : null;
+            if (string.IsNullOrEmpty(ver)) {
+                try {
+                    var m = Regex.Match(File.ReadAllText(Path.Combine(dir, "gemproxy.py")),
+                                        "^VERSION\\s*=\\s*\"([^\"]+)\"", RegexOptions.Multiline);
+                    if (m.Success) ver = m.Groups[1].Value;
+                } catch { }
+            }
+            if (!string.IsNullOrEmpty(ver) && !ver.StartsWith("v", StringComparison.OrdinalIgnoreCase))
+                ver = "v" + ver;
+            string sha7 = null, date = null;
             try {
                 var vf = Path.Combine(dir, "version.txt");
-                var sha = File.ReadAllText(vf).Trim();
-                return sha.Substring(0, Math.Min(7, sha.Length)) + "  (" + File.GetLastWriteTime(vf).ToString("MMM d") + ")";
-            } catch { return "unknown"; }
+                if (File.Exists(vf)) {
+                    var raw = File.ReadAllText(vf).Trim();
+                    if (raw.Length > 0) sha7 = raw.Substring(0, Math.Min(7, raw.Length));
+                    date = File.GetLastWriteTime(vf).ToString("MMM d", CultureInfo.InvariantCulture);
+                }
+            } catch { }
+            if (!string.IsNullOrEmpty(ver) && !string.IsNullOrEmpty(sha7))
+                return ver + " (" + sha7 + ", " + date + ")";
+            if (!string.IsNullOrEmpty(sha7))
+                return sha7 + " (" + date + ")";
+            if (!string.IsNullOrEmpty(ver))
+                return ver;
+            return "unknown";
         }
     }
 
@@ -350,7 +376,7 @@ class TrayApp : ApplicationContext {
         if (h.Status != lastStatus) {
             if (h.Status == "signed_out")
                 icon.ShowBalloonTip(5000, "Emulated Antigravity", "Your Gemini Enterprise session expired. Click here to sign in again.", ToolTipIcon.Warning);
-            else if (h.Status == "offline" && lastStatus == "ready" && !stoppedByUser && !busyAction)
+            else if (h.Status == "offline" && lastStatus == "ready" && !stoppedByUser && busyAction == 0)
                 StartProxy();  // crashed: bring it back
             lastStatus = h.Status;
         }
@@ -384,11 +410,23 @@ class TrayApp : ApplicationContext {
     }
 
     // ---------------------------------------------------------------- actions
+    void StartProxySync() {
+        lock (proxyLock) {
+            stoppedByUser = false;
+            if (Health.Fetch(Port).Status != "offline") return;
+            try {
+                using (Process.Start(new ProcessStartInfo(Pythonw, Q(Path.Combine(dir, "gemproxy.py")) + " serve") {
+                    UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = dir })) { }
+            } catch { }
+        }
+    }
+
     public void StartProxy() {
         stoppedByUser = false;
-        if (Health.Fetch(Port).Status != "offline") return;
-        Process.Start(new ProcessStartInfo(Pythonw, Q(Path.Combine(dir, "gemproxy.py")) + " serve") {
-            UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = dir });
+        ThreadPool.QueueUserWorkItem(delegate {
+            StartProxySync();
+            form_invoke(Refresh);
+        });
     }
 
     public void StopProxy() {
@@ -402,44 +440,63 @@ class TrayApp : ApplicationContext {
     }
 
     public void ToggleProxy() {
+        if (Interlocked.CompareExchange(ref busyAction, 1, 0) != 0) return;
         bool start = health.Status == "offline";
         ThreadPool.QueueUserWorkItem(delegate {
-            if (start) StartProxy(); else StopProxy();
-            form_invoke(Refresh);
+            try {
+                if (start) StartProxySync(); else StopProxy();
+            } finally {
+                Interlocked.Exchange(ref busyAction, 0);
+                form_invoke(Refresh);
+            }
         });
     }
 
     public void SignIn(bool fresh) {
-        if (busyAction) return;
-        busyAction = true;
+        if (Interlocked.CompareExchange(ref busyAction, 1, 0) != 0) return;
         icon.ShowBalloonTip(4000, "Emulated Antigravity", "A browser window will open. Sign in with your Purdue account.", ToolTipIcon.Info);
         ThreadPool.QueueUserWorkItem(delegate {
-            if (RunPySync("browser-check") != 0) {
+            bool browserOk = false;
+            int code = -1;
+            try {
+                browserOk = RunPySync("browser-check") == 0;
+                if (!browserOk) return;
+                StopProxy();  // the browser profile can only be open once
+                if (fresh) RunPySync("logout");
+                code = RunPySync("login");
+                StartProxySync();
+            } finally {
+                Interlocked.Exchange(ref busyAction, 0);
                 form_invoke(delegate {
-                    busyAction = false;
-                    MessageBox.Show("The connector browser could not start. Keep Smart App Control enabled. " +
-                        "Check the Windows Code Integrity log and update with an approved browser (see README). " +
-                        "Your saved sign-in has been kept.", "Emulated Antigravity");
+                    if (!browserOk) {
+                        MessageBox.Show("The connector browser could not start. Keep Smart App Control enabled. " +
+                            "Check the Windows Code Integrity log and update with an approved browser (see README). " +
+                            "Your saved sign-in has been kept.", "Emulated Antigravity");
+                    } else {
+                        icon.ShowBalloonTip(4000, "Emulated Antigravity", code == 0 ? "Signed in. Connector restarting." : "Sign-in did not finish.",
+                                            code == 0 ? ToolTipIcon.Info : ToolTipIcon.Warning);
+                    }
+                    Refresh();
                 });
-                return;
             }
-            StopProxy();  // the browser profile can only be open once
-            if (fresh) RunPySync("logout");
-            int code = RunPySync("login");
-            StartProxy();
-            busyAction = false;
-            form_invoke(delegate {
-                icon.ShowBalloonTip(4000, "Emulated Antigravity", code == 0 ? "Signed in. Connector restarting." : "Sign-in did not finish.",
-                                    code == 0 ? ToolTipIcon.Info : ToolTipIcon.Warning);
-                Refresh();
-            });
         });
     }
 
     public void SignOut() {
+        if (busyAction != 0) return;
         if (MessageBox.Show("Sign out of Gemini Enterprise on this PC?\n\nThis deletes the active connector browser profile. Other browser profiles are kept. You'll need to sign in again to use the connector.",
                             "Emulated Antigravity", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
-        ThreadPool.QueueUserWorkItem(delegate { StopProxy(); RunPySync("logout"); StartProxy(); form_invoke(Refresh); });
+        if (Interlocked.CompareExchange(ref busyAction, 1, 0) != 0) return;
+        ThreadPool.QueueUserWorkItem(delegate {
+            try {
+                StopProxy();
+                RunPySync("logout");
+                StartProxySync();
+            } finally {
+                Interlocked.Exchange(ref busyAction, 0);
+                form_invoke(Refresh);
+            }
+        });
     }
 
     public bool ShowBrowser { get { return ConfigValue("show_browser") == "true"; } }
@@ -454,37 +511,55 @@ class TrayApp : ApplicationContext {
                 using (var st = req.GetRequestStream()) st.Write(b, 0, b.Length);
                 req.GetResponse().Close();
             } catch {  // not running: just save the setting for next start
-                RunPySync("set show_browser " + (on ? "true" : "false"));
+                lock (configLock) RunPySync("set show_browser " + (on ? "true" : "false"));
             }
             form_invoke(Refresh);
         });
     }
 
     public void SetConfigRaw(string key, string json) {
-        ThreadPool.QueueUserWorkItem(delegate { RunPySync("set " + key + " " + json); });
+        ThreadPool.QueueUserWorkItem(delegate {
+            lock (configLock) RunPySync("set " + key + " " + json);
+        });
     }
 
     public void SetConfig(string key, bool on) {
-        ThreadPool.QueueUserWorkItem(delegate { RunPySync("set " + key + " " + (on ? "true" : "false")); form_invoke(Refresh); });
+        ThreadPool.QueueUserWorkItem(delegate {
+            lock (configLock) RunPySync("set " + key + " " + (on ? "true" : "false"));
+            form_invoke(Refresh);
+        });
     }
 
     int RunPySync(string args) {
         try {
-            var p = Process.Start(new ProcessStartInfo(Python, Q(Path.Combine(dir, "gemproxy.py")) + " " + args) {
-                UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = dir });
-            p.WaitForExit();
-            return p.ExitCode;
+            using (var p = Process.Start(new ProcessStartInfo(Python, Q(Path.Combine(dir, "gemproxy.py")) + " " + args) {
+                UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = dir })) {
+                p.WaitForExit();
+                return p.ExitCode;
+            }
         } catch { return -1; }
     }
 
     public void RunPy(string args, bool report) {
         ThreadPool.QueueUserWorkItem(delegate {
             try {
-                var p = Process.Start(new ProcessStartInfo(Python, Q(Path.Combine(dir, "gemproxy.py")) + " " + args) {
-                    UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = dir });
-                string output = p.StandardOutput.ReadToEnd() + p.StandardError.ReadToEnd();
-                p.WaitForExit();
-                if (report) form_invoke(delegate { MessageBox.Show(output.Trim(), "Emulated Antigravity"); });
+                using (var p = Process.Start(new ProcessStartInfo(Python, Q(Path.Combine(dir, "gemproxy.py")) + " " + args) {
+                    UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = dir })) {
+                    var stdout = new System.Text.StringBuilder();
+                    var stderr = new System.Text.StringBuilder();
+                    using (var outDone = new ManualResetEvent(false))
+                    using (var errDone = new ManualResetEvent(false)) {
+                        p.OutputDataReceived += (s, e) => { if (e.Data == null) outDone.Set(); else lock (stdout) stdout.AppendLine(e.Data); };
+                        p.ErrorDataReceived += (s, e) => { if (e.Data == null) errDone.Set(); else lock (stderr) stderr.AppendLine(e.Data); };
+                        p.BeginOutputReadLine();
+                        p.BeginErrorReadLine();
+                        p.WaitForExit();
+                        outDone.WaitOne(5000);
+                        errDone.WaitOne(5000);
+                    }
+                    string output = stdout.ToString() + stderr.ToString();
+                    if (report) form_invoke(delegate { MessageBox.Show(output.Trim(), "Emulated Antigravity"); });
+                }
             } catch (Exception e) { form_invoke(delegate { MessageBox.Show(e.Message, "Emulated Antigravity"); }); }
         });
     }
@@ -566,6 +641,7 @@ class StatusForm : Form {
     readonly Label version, toggle;
     readonly Panel section;
     readonly ToolTip detailsTip = new ToolTip();
+    readonly ToolTip tips = new ToolTip();
     bool syncing;
     bool updating;
     bool boxClicked;
@@ -636,7 +712,7 @@ class StatusForm : Form {
         startup = new CheckBox { Text = "Start with Windows", Location = new Point(22, 464), AutoSize = true, ForeColor = Theme.Text };
         startup.CheckedChanged += delegate { if (!updating) app.SetStartup(startup.Checked); };
         reuse = new CheckBox { Text = "Reuse web chats (faster)", Location = new Point(220, 464), AutoSize = true, ForeColor = Theme.Text };
-        new ToolTip().SetToolTip(reuse, "On: each agent step continues the previous step's Gemini Enterprise chat and sends only\n" +
+        tips.SetToolTip(reuse, "On: each agent step continues the previous step's Gemini Enterprise chat and sends only\n" +
             "what's new, so long chats stay fast. Off: every step resends the whole conversation. Applies immediately.");
         reuse.CheckedChanged += delegate { if (!updating) app.SetConfig("reuse_sessions", reuse.Checked); };
         // compaction: the context window the connector reports. Antigravity summarizes a chat as it nears it.
@@ -649,7 +725,7 @@ class StatusForm : Form {
         var tip = "Antigravity compacts (summarizes) a chat as it nears this many tokens (in thousands).\n" +
                   "Lower = smaller prompts and faster steps in long chats, but older detail is summarized.\n" +
                   "1000k (1M) is the most context. Drag the slider or type a number. Applies to new chats.";
-        foreach (Control c in new Control[] { context, contextBox, contextLabel, kLabel }) new ToolTip().SetToolTip(c, tip);
+        foreach (Control c in new Control[] { context, contextBox, contextLabel, kLabel }) tips.SetToolTip(c, tip);
         var save = new System.Windows.Forms.Timer { Interval = 600 };  // save once the value settles, not on every tick
         save.Tick += delegate {
             save.Stop();
@@ -678,7 +754,7 @@ class StatusForm : Form {
         var idleTip = "With 'Reuse web chats' on, a chat unused for this many minutes (1 to 1440) is dropped and deleted.\n" +
                       "The next step then resends the whole conversation in a fresh chat, which is slower.\n" +
                       "Longer = fewer slow restarts after breaks; the kept chat stays in your web history until dropped.";
-        foreach (Control c in new Control[] { idleLabel, idleBox, minLabel }) new ToolTip().SetToolTip(c, idleTip);
+        foreach (Control c in new Control[] { idleLabel, idleBox, minLabel }) tips.SetToolTip(c, idleTip);
         var saveIdle = new System.Windows.Forms.Timer { Interval = 600 };
         saveIdle.Tick += delegate {
             saveIdle.Stop();
@@ -693,19 +769,19 @@ class StatusForm : Form {
         };
         idleBox.KeyPress += (o, e) => { if (!char.IsDigit(e.KeyChar) && !char.IsControl(e.KeyChar)) e.Handled = true; };
         browser = new CheckBox { Text = "Expose browser window", Location = new Point(10, 2), AutoSize = true, ForeColor = Theme.Text };
-        new ToolTip().SetToolTip(browser, "Shows the browser window the connector uses to stay signed in.\n" +
+        tips.SetToolTip(browser, "Shows the browser window the connector uses to stay signed in.\n" +
             "Toggling it doesn't interrupt running requests. Leave it off for normal use.");
         browser.CheckedChanged += delegate { if (!updating) app.SetShowBrowser(browser.Checked); };
         cleanup = new CheckBox { Text = "Delete connector chats from web history", Location = new Point(10, 28), AutoSize = true, ForeColor = Theme.Text };
-        new ToolTip().SetToolTip(cleanup, "Each agent step uses a temporary Gemini Enterprise chat.\n" +
+        tips.SetToolTip(cleanup, "Each agent step uses a temporary Gemini Enterprise chat.\n" +
             "On: they're deleted right away so your web Recent list stays clean. Applies immediately.");
         cleanup.CheckedChanged += delegate { if (!updating) app.SetConfig("delete_chats", cleanup.Checked); };
         reports = new CheckBox { Text = "Offer to report blocks I can't get past", Location = new Point(10, 54), AutoSize = true, ForeColor = Theme.Text };
-        new ToolTip().SetToolTip(reports, "When a step stays blocked by the content filter after every recovery,\n" +
+        tips.SetToolTip(reports, "When a step stays blocked by the content filter after every recovery,\n" +
             "a window offers to open a GitHub issue for Lucas. Nothing is sent unless you submit it.");
         reports.CheckedChanged += delegate { if (!updating) app.SetConfig("report_blocks", reports.Checked); };
         routing = new CheckBox { Text = "Hide Gemini Enterprise's internal handoff notes", Location = new Point(10, 80), AutoSize = true, ForeColor = Theme.Text };
-        new ToolTip().SetToolTip(routing, "With images attached, Gemini Enterprise passes a step to its file and coding agent and\n" +
+        tips.SetToolTip(routing, "With images attached, Gemini Enterprise passes a step to its file and coding agent and\n" +
             "the reply opens with 'I will transfer ... to the file and coding agent.' On: that note is cut\n" +
             "from replies and history, so the model stops copying it. Applies immediately.");
         routing.CheckedChanged += delegate { if (!updating) app.SetConfig("hide_routing", routing.Checked); };
@@ -717,8 +793,9 @@ class StatusForm : Form {
         var credit = new Panel { Location = new Point(20, 614), Size = new Size(400, 26), BackColor = Theme.Bg };
         var flowerPath = Path.Combine(app.Dir, @"assets\flower.png");
         if (File.Exists(flowerPath)) {
-            var src = new Bitmap(new MemoryStream(File.ReadAllBytes(flowerPath)));
             var small = new Bitmap(12, 16);  // nearest-neighbour keeps the pixel art crisp
+            using (var ms = new MemoryStream(File.ReadAllBytes(flowerPath)))
+            using (var src = new Bitmap(ms))
             using (var g = Graphics.FromImage(small)) {
                 g.InterpolationMode = InterpolationMode.NearestNeighbor; g.PixelOffsetMode = PixelOffsetMode.Half;
                 g.DrawImage(src, new Rectangle(0, 0, 12, 16));
@@ -739,7 +816,14 @@ class StatusForm : Form {
             int d = section.Visible ? -section.Height : section.Height;
             section.Visible = !section.Visible;
             toggle.Text = (section.Visible ? "\u25BE" : "\u25B8") + "  Debug settings";
-            foot.Top += d; credit.Top += d; Top -= d; ClientSize = new Size(ClientSize.Width, ClientSize.Height + d);
+            foot.Top += d; credit.Top += d;
+            ClientSize = new Size(ClientSize.Width, ClientSize.Height + d);
+            if (section.Visible) {
+                Top = Math.Max(Screen.FromControl(this).WorkingArea.Top + 8, Top - d);
+            } else {
+                var area = Screen.FromControl(this).WorkingArea;
+                Top = Math.Max(area.Top + 8, Math.Min(area.Bottom - Height - 12, Top - d));
+            }
         };
 
         var ordered = new Control[] {
@@ -772,7 +856,7 @@ class StatusForm : Form {
             else if (!boxClicked) ClearSelection();
         };
         FormClosing += (s, e) => { if (e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; ClearSelection(); Hide(); } };
-        Disposed += delegate { detailsTip.Dispose(); };
+        FormClosed += delegate { tips.Dispose(); detailsTip.Dispose(); save.Dispose(); saveIdle.Dispose(); };
         HandleCreated += delegate {  // dark title bar (Windows 10 2004+ / 11)
             int on = 1;
             try { DwmSetWindowAttribute(Handle, 20, ref on, 4); } catch { }
@@ -790,6 +874,11 @@ class StatusForm : Form {
         ActiveControl = null;
         idleBox.SelectionLength = 0;
         contextBox.SelectionLength = 0;
+    }
+
+    protected override void Dispose(bool disposing) {
+        if (disposing) { tips.Dispose(); detailsTip.Dispose(); }
+        base.Dispose(disposing);
     }
 
     [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
@@ -864,9 +953,15 @@ class ReportForm : Form {
                    "attach it yourself if you want." };
         var never = new CheckBox { Text = "Don't ask again", Location = new Point(18, 196), AutoSize = true, ForeColor = Theme.Dim };
         var send = StatusForm.Btn("Send report", delegate {
-            OpenIssue(h);
-            if (h.GaveUpFile != null && File.Exists(h.GaveUpFile))
-                try { Process.Start("explorer.exe", "/select,\"" + h.GaveUpFile + "\""); } catch { }
+            OpenIssue(app, h);
+            if (!string.IsNullOrEmpty(h.GaveUpFile)) {
+                try {
+                    string fullFile = Path.GetFullPath(h.GaveUpFile);
+                    string blockedRoot = Path.GetFullPath(Path.Combine(app.Dir, "blocked")).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                    if (fullFile.StartsWith(blockedRoot, StringComparison.OrdinalIgnoreCase) && File.Exists(fullFile))
+                        Process.Start("explorer.exe", "/select,\"" + fullFile + "\"");
+                } catch { }
+            }
             Close();
         });
         send.Width = 120; send.Location = new Point(166, 160); send.ForeColor = Theme.Gold; send.FlatAppearance.BorderColor = Theme.Gold;
@@ -877,17 +972,26 @@ class ReportForm : Form {
         AcceptButton = send; CancelButton = later;
     }
 
-    static void OpenIssue(Health h) {
-        string built = "unknown";
-        try { built = File.GetLastWriteTime(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "gemproxy.py")).ToString("yyyy-MM-dd"); } catch { }
+    static string WindowsBuild() {
+        try {
+            using (var k = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion")) {
+                var v = k != null ? (k.GetValue("CurrentBuildNumber") ?? k.GetValue("CurrentBuild")) : null;
+                var s = v != null ? v.ToString().Trim() : null;
+                if (!string.IsNullOrEmpty(s)) return "Windows build " + s;
+            }
+        } catch { }
+        return Environment.OSVersion.Version.ToString();
+    }
+
+    static void OpenIssue(TrayApp app, Health h) {
         string title = "Unrecoverable content-filter block (" + (h.GaveUpModel ?? "unknown model") + ")";
         string body =
             "**What happened:** a step stayed blocked after the retries, the Gemini 4 Carbon fallback, and withholding the newest tool output.\n\n" +
             "- Model: " + (h.GaveUpModel ?? "unknown") + "\n" +
             "- Time: " + DateTime.Now.ToString("yyyy-MM-dd HH:mm") + "\n" +
-            "- Connector version: gemproxy.py from " + built + "\n" +
+            "- Connector version: " + app.InstalledVersion + "\n" +
             "- Blocks since the connector started: " + h.Blocked + "\n" +
-            "- Windows: " + Environment.OSVersion.Version + "\n\n" +
+            "- Windows: " + WindowsBuild() + "\n\n" +
             "**What I was asking for:**\n\n\n" +
             "<!-- Optional: drag the blocked prompt file (the folder that just opened) into this box. " +
             "It can contain your code and files, so look through it first. -->\n";
@@ -897,6 +1001,9 @@ class ReportForm : Form {
 
 // "New version available": Update runs the installer (keeps the sign-in). Not now skips this version; the next one asks again.
 class UpdateForm : Form {
+    const string Repo = TrayApp.Repo;
+    readonly ToolTip tips = new ToolTip();
+
     public UpdateForm(TrayApp app, string version, string news) {
         Text = "Emulated Antigravity";
         BackColor = Theme.Bg; ForeColor = Theme.Text; Font = new Font("Segoe UI", 9.5f);
@@ -910,7 +1017,7 @@ class UpdateForm : Form {
                                Font = new Font("Segoe UI Semibold", 11.5f), ForeColor = Theme.Gold };
         var what = new Label { Location = new Point(18, 42), Size = new Size(386, 20), ForeColor = Theme.Text, AutoEllipsis = true,
                                Text = "New: " + (string.IsNullOrEmpty(news) ? "see the GitHub page" : news) };
-        new ToolTip().SetToolTip(what, news ?? "");
+        tips.SetToolTip(what, news ?? "");
         var body = new Label { Location = new Point(18, 70), Size = new Size(386, 66), ForeColor = Theme.Dim,
             Text = "Updating restarts the connector for about a minute and keeps your sign-in and settings. " +
                    "Finish any agent work first. You can also update later: right-click the tray icon \u2192 Check for updates." };
@@ -922,9 +1029,14 @@ class UpdateForm : Form {
         var history = new LinkLabel { Text = "See update details", Location = new Point(18, 182), AutoSize = true,
                                       LinkColor = Theme.Gold, ActiveLinkColor = Theme.Text, VisitedLinkColor = Theme.Gold, LinkBehavior = LinkBehavior.HoverUnderline };
         history.LinkClicked += delegate {  // this version's change page on GitHub
-            try { Process.Start(TrayApp.HistoryUrl.Replace("/commits/main", "/commit/" + version)); } catch { } };
-        FormClosed += delegate { if (!chose) app.Snooze(version); };
+            try { Process.Start("https://github.com/" + Repo + "/commit/" + version); } catch { } };
+        FormClosed += delegate { tips.Dispose(); if (!chose) app.Snooze(version); };
         Controls.AddRange(new Control[] { head, what, body, yes, later, history });
         AcceptButton = yes; CancelButton = later;
+    }
+
+    protected override void Dispose(bool disposing) {
+        if (disposing) tips.Dispose();
+        base.Dispose(disposing);
     }
 }

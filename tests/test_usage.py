@@ -432,3 +432,225 @@ with tempfile.TemporaryDirectory() as probe_dir:
     )
     assert probe_run.returncode == 0 and "no-flash check OK" in probe_run.stdout, (probe_run.stdout, probe_run.stderr)
 print("shim subprocess flash filter and remap ok")
+
+import json
+import os
+import tempfile
+import threading
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+
+assert g.VERSION == "0.6.0-beta", g.VERSION
+
+
+class _QueueServer(ThreadingHTTPServer):
+    request_queue_size = 128
+
+
+with tempfile.TemporaryDirectory() as _td:
+    _saved = (g.HERE, g.CONFIG, g.discard, g.log, g.assist, g.time.sleep, getattr(g.TIMING, "request", None))
+    g.HERE = pathlib.Path(_td)
+    g.CONFIG = g.HERE / "config.json"
+    g.discard = lambda name: None
+    g.log = lambda *a: None
+    g.time.sleep = lambda s: None
+    _srv = _QueueServer(("127.0.0.1", 0), g.H)
+    threading.Thread(target=_srv.serve_forever, daemon=True).start()
+    _base = f"http://127.0.0.1:{_srv.server_address[1]}"
+    try:
+        # 1. /health exposes version
+        _h = json.load(urllib.request.urlopen(f"{_base}/health"))
+        assert _h["version"] == "0.6.0-beta" == g.VERSION, _h
+
+        # 2. short_circuit (0 upstream attempts): 0 est_usd / SPREAD_SUMS / PREFIX_TOKENS, identical compaction usageMetadata
+        _snap_u = dict(g.USAGE)
+        _snap_s = {k: list(v) for k, v in g.SPREAD_SUMS.items()}
+        _snap_p = dict(g.PREFIX_TOKENS)
+        _b_sc = {"contents": [{"role": "user", "parts": [{"text": "unseen short circuit prompt " + "z" * 20_000}]}]}
+        g.TIMING.request = {"attempts": 0}
+        try:
+            _sc1 = g.gemini_response(g.END_TURN, m, "q" * 80_000, keys=keys(_b_sc))["usageMetadata"]
+        finally:
+            g.TIMING.request = None
+        assert _sc1["promptTokenCount"] == g.reported_tokens(20_000), _sc1
+        assert g.USAGE == _snap_u and g.SPREAD_SUMS == _snap_s and g.PREFIX_TOKENS == _snap_p
+
+        _sc2 = g.gemini_response(g.END_TURN, m, "q" * 4_400_000, bill=False)["usageMetadata"]
+        assert _sc2["promptTokenCount"] == max(1_100_000, g.AGY_COMPACTS_AT), _sc2
+        assert g.USAGE == _snap_u and g.SPREAD_SUMS == _snap_s and g.PREFIX_TOKENS == _snap_p
+
+        # End-to-end HTTP short_circuit (3x checklist-only streak after >=300 chars prose)
+        def _forbid_assist(*a, **kw):
+            raise AssertionError("short_circuit must not call upstream assist")
+        g.assist = _forbid_assist
+        _chk_call = {"role": "model", "parts": [{"functionCall": {"name": "update_steps", "args": {"steps": []}}}]}
+        _chk_resp = {"role": "user", "parts": [{"functionResponse": {"name": "update_steps", "response": {"output": "OK"}}}]}
+        _sc_http_body = {
+            "tools": [{"functionDeclarations": [{"name": "update_steps"}]}],
+            "contents": [
+                {"role": "user", "parts": [{"text": "run checklist"}]},
+                {"role": "model", "parts": [{"text": "Working on task details. " * 20},
+                                            {"functionCall": {"name": "update_steps", "args": {"steps": []}}}]},
+                _chk_resp, _chk_call, _chk_resp, _chk_call, _chk_resp,
+            ],
+        }
+        assert g.trim_restatement("", _sc_http_body) == g.END_TURN
+        _sc_req = urllib.request.Request(
+            f"{_base}/v1beta/models/{m}:generateContent",
+            json.dumps(_sc_http_body).encode(),
+            {"content-type": "application/json"},
+        )
+        _sc_http = json.load(urllib.request.urlopen(_sc_req))
+        _sc_est = len(g.build_prompt(g.strip_bad(_sc_http_body))[0]) // 4
+        assert _sc_http["usageMetadata"]["promptTokenCount"] == g.reported_tokens(_sc_est), _sc_http
+        assert g.USAGE == _snap_u and g.SPREAD_SUMS == _snap_s and g.PREFIX_TOKENS == _snap_p
+        print("short_circuit zero billing ok")
+
+        # 3. FALLBACK Carbon pricing while keeping modelVersion == requested model
+        def _fallback_assist(prompt, model=None, files=(), **kw):
+            if kw.get("out") is not None:
+                kw["out"]["session"] = "S"
+            if model == "gemini-4-neon":
+                return [g.BLOCKED]
+            assert model == g.FALLBACK, model
+            return ["carbon fallback answer " * 20]
+        g.assist = _fallback_assist
+        _fb_body = {"contents": [{"role": "user", "parts": [{"text": "fallback pricing check " + "w" * 16_000}]}]}
+        _u_before_fb = dict(g.USAGE)
+        _fb_req = urllib.request.Request(
+            f"{_base}/v1beta/models/gemini-4-neon:generateContent",
+            json.dumps(_fb_body).encode(),
+            {"content-type": "application/json"},
+        )
+        _fb_out = json.load(urllib.request.urlopen(_fb_req))
+        assert _fb_out["modelVersion"] == "gemini-4-neon", _fb_out
+        _fb_in = len(g.build_prompt(g.strip_bad(_fb_body))[0]) // 4
+        _fb_cand = _fb_out["usageMetadata"]["candidatesTokenCount"]
+        _fb_delta = g.USAGE["est_usd"] - _u_before_fb["est_usd"]
+        assert abs(_fb_delta - g.api_cost("gemini-4-carbon", _fb_in, 0, _fb_cand)) < 1e-9, _fb_delta
+        assert abs(_fb_delta - g.api_cost("gemini-4-neon", _fb_in, 0, _fb_cand)) > 1e-6, _fb_delta
+        print("fallback carbon pricing ok")
+
+        # 4. Synthetic connector error/recovery notes bill out = 0 output tokens
+        for _note in g.NOTES:
+            _u_note = dict(g.USAGE)
+            _nr = g.gemini_response(_note, "gemini-4-carbon", "n" * 40_000)
+            assert g.USAGE["est_output"] == _u_note["est_output"], (_note, g.USAGE, _u_note)
+            assert _nr["usageMetadata"]["candidatesTokenCount"] == 0 and _nr["usageMetadata"]["thoughtsTokenCount"] == 0
+            assert abs((g.USAGE["est_usd"] - _u_note["est_usd"]) - g.api_cost("gemini-4-carbon", 10_000, 0, 0)) < 1e-9
+        g.assist = lambda prompt, model=None, files=(), **kw: [g.BLOCKED]
+        _out_before_http_note = g.USAGE["est_output"]
+        _gn_body = {"contents": [{"role": "user", "parts": [{"text": "always blocked note check"}]}]}
+        _gn_req = urllib.request.Request(
+            f"{_base}/v1beta/models/gemini-4-carbon:generateContent",
+            json.dumps(_gn_body).encode(),
+            {"content-type": "application/json"},
+        )
+        _gn_resp = json.load(urllib.request.urlopen(_gn_req))
+        assert _gn_resp["candidates"][0]["content"]["parts"][0]["text"] in g.NOTES
+        assert g.USAGE["est_output"] == _out_before_http_note
+        print("synthetic note zero output billing ok")
+
+        # 5. Concurrent STATE counter increments across 32 threads
+        def _concurrent_assist(prompt, model=None, files=(), **kw):
+            if kw.get("out") is not None:
+                kw["out"]["session"] = "S"
+            if "MODE_BLOCK" in prompt:
+                return [g.BLOCKED]
+            if "MODE_ERR" in prompt:
+                raise RuntimeError("synthetic upstream boom")
+            return ["ok reply"]
+        g.assist = _concurrent_assist
+        _state0 = dict(g.STATE)
+        _bar = threading.Barrier(32, timeout=10)
+        _errs = []
+
+        def _worker(tid):
+            try:
+                _bar.wait()
+                for mode, expect_502 in (("MODE_OK", False), ("MODE_BLOCK", False), ("MODE_ERR", True)):
+                    req = urllib.request.Request(
+                        f"{_base}/v1beta/models/gemini-4-carbon:generateContent",
+                        json.dumps({"contents": [{"role": "user", "parts": [{"text": f"{mode}-{tid}"}]}]}).encode(),
+                        {"content-type": "application/json"},
+                    )
+                    try:
+                        with urllib.request.urlopen(req, timeout=10) as r:
+                            json.load(r)
+                        assert not expect_502
+                    except urllib.error.HTTPError as e:
+                        assert expect_502 and e.code == 502, e
+            except BaseException as ex:
+                _errs.append(ex)
+
+        _threads = [threading.Thread(target=_worker, args=(i,)) for i in range(32)]
+        for _t in _threads:
+            _t.start()
+        for _t in _threads:
+            _t.join(timeout=20)
+        assert not _errs, _errs
+        assert g.STATE["requests"] == _state0["requests"] + 96, (g.STATE, _state0)
+        assert g.STATE["blocked"] == _state0["blocked"] + 96, (g.STATE, _state0)
+        assert g.STATE["gave_up"] == _state0["gave_up"] + 32, (g.STATE, _state0)
+        assert g.STATE["errors"] == _state0["errors"] + 32, (g.STATE, _state0)
+        assert g.STATE["busy"] == 0, g.STATE
+        assert g.STATE["last_model"] == "gemini-4-carbon" and g.STATE["last_request"] is not None
+        assert g.STATE["last_error"] and "synthetic upstream boom" in g.STATE["last_error"]
+        assert g.STATE["gave_up_file"] and g.STATE["gave_up_file"].endswith(".txt")
+        print("32-thread STATE locking ok")
+
+        # 6. Atomic thread-safe save_config()
+        g.save_config(sentinel="keep")
+        _replaced = []
+        _real_replace = os.replace
+        def _spy_replace(src, dst):
+            sp, dp = pathlib.Path(src), pathlib.Path(dst)
+            staged = json.loads(sp.read_text(encoding="utf-8"))
+            assert isinstance(staged, dict) and staged.get("sentinel") == "keep", staged
+            _replaced.append((sp, dp))
+            return _real_replace(src, dst)
+        os.replace = _spy_replace
+        try:
+            _cfg_bar = threading.Barrier(24, timeout=10)
+            _cfg_errs = []
+
+            def _cfg_writer(idx):
+                try:
+                    _cfg_bar.wait()
+                    for step in range(4):
+                        g.save_config(**{f"key_{idx}": idx * 10 + step})
+                except BaseException as ex:
+                    _cfg_errs.append(ex)
+
+            def _cfg_reader():
+                try:
+                    _cfg_bar.wait()
+                    for _ in range(25):
+                        cfg = g.load_config()
+                        assert isinstance(cfg, dict) and cfg.get("sentinel") == "keep", cfg
+                except BaseException as ex:
+                    _cfg_errs.append(ex)
+
+            _c_threads = ([threading.Thread(target=_cfg_writer, args=(i,)) for i in range(16)]
+                          + [threading.Thread(target=_cfg_reader) for _ in range(8)])
+            for _t in _c_threads:
+                _t.start()
+            for _t in _c_threads:
+                _t.join(timeout=15)
+            assert not _cfg_errs, _cfg_errs
+            assert len(_replaced) == 64
+            assert all(s.parent == g.HERE and s.suffix == ".tmp" and d == g.CONFIG for s, d in _replaced)
+            _final_cfg = g.load_config()
+            for _i in range(16):
+                assert _final_cfg[f"key_{_i}"] == _i * 10 + 3, _final_cfg
+            assert [p for p in g.HERE.iterdir() if p.suffix == ".tmp"] == []
+        finally:
+            os.replace = _real_replace
+        print("atomic save_config ok")
+    finally:
+        _srv.shutdown()
+        _srv.server_close()
+        g.HERE, g.CONFIG, g.discard, g.log, g.assist, g.time.sleep, _req = _saved
+        g.TIMING.request = _req
+

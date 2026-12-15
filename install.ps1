@@ -59,7 +59,8 @@ Done "Python: $Python"
 # --- 2. Get the code -----------------------------------------------------------------------
 Step "Downloading Emulated Antigravity"
 New-Item -ItemType Directory -Force $Dir | Out-Null
-$src = $null; $ver = $null
+$src = $null; $ver = $null; $tmp = $null
+try {
 $gh = [bool](Get-Command gh -ErrorAction SilentlyContinue)
 # the tray's "Update" button sets EMULATED_ANTIGRAVITY_UPDATE=1 so the copy in the install folder downloads the new code
 if ($env:EMULATED_ANTIGRAVITY_UPDATE -ne '1' -and $PSScriptRoot -and (Test-Path (Join-Path $PSScriptRoot 'gemproxy.py'))) {
@@ -86,7 +87,7 @@ if ($env:EMULATED_ANTIGRAVITY_UPDATE -ne '1' -and $PSScriptRoot -and (Test-Path 
 # --- 3. Check the browser before stopping or replacing the existing connector ----------------
 Step "Testing the connector browser in a temporary profile"
 $cfgPath = Join-Path $Dir 'config.json'
-$previous = if (Test-Path $cfgPath) { Get-Content $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json }
+$previous = if (Test-Path $cfgPath) { try { Get-Content $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $null } }
 $oldBrowser = if ($previous.browser) { $previous.browser } elseif (Test-Path (Join-Path $Dir 'profile')) { 'firefox' } elseif (Test-Path (Join-Path $Dir 'profile-chrome')) { 'chrome' } elseif (Test-Path (Join-Path $Dir 'profile-msedge')) { 'msedge' } else { $null }
 $requested = $env:EMULATED_ANTIGRAVITY_BROWSER
 $validBrowsers = @('firefox', 'msedge', 'chrome')
@@ -124,24 +125,43 @@ try { $health = Invoke-RestMethod "$endpoint/health" -TimeoutSec 3 } catch {
         Fail "The connector port is occupied but its health could not be verified. No service was stopped."
     }
 }
-if ($health -and ($health.busy -or $health.dir -ne $Dir)) {
+if ($health -and ($health.busy -or -not $health.dir -or $health.dir.TrimEnd('\') -ne $Dir.TrimEnd('\'))) {
     Fail "The connector is busy or the port belongs to a different installation. Leave it running and update when idle."
 }
 Step "Stopping the previous copy if running"
 Get-Process EmulatedAntigravityTray -ErrorAction SilentlyContinue |
-    Where-Object { $_.Path -eq (Join-Path $Dir 'EmulatedAntigravityTray.exe') } | Stop-Process -Force
+    Where-Object { $_.Path -eq (Join-Path $Dir 'EmulatedAntigravityTray.exe') } |
+    Stop-Process -Force -PassThru -ErrorAction SilentlyContinue |
+    Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
 if ($health) {
     Invoke-WebRequest -Method Post -Uri "$endpoint/shutdown" -UseBasicParsing -TimeoutSec 3 | Out-Null
-    Start-Sleep -Seconds 1
+    $deadline = [DateTime]::UtcNow.AddSeconds(8)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $listening = [bool]([System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() |
+            Where-Object { $_.Port -eq $existingPort })
+        if (-not $listening) {
+            try { $null = Invoke-RestMethod "$endpoint/health" -TimeoutSec 1 } catch { break }
+        }
+        Start-Sleep -Milliseconds 250
+    }
 }
-if ($src -ne $Dir) {
-    foreach ($item in @('gemproxy.py', 'agy-gemini.cs', 'EmulatedAntigravityTray.cs', 'agy-settings.json', 'README.md', 'install.ps1', 'assets', 'tests')) {
+if ($src.TrimEnd('\') -ne $Dir.TrimEnd('\')) {
+    foreach ($item in @('gemproxy.py', 'EmulatedAntigravityTray.cs', 'agy-settings.json', 'README.md', 'LICENSE', 'install.ps1', 'assets', 'docs')) {
         $p = Join-Path $src $item
         if (Test-Path $p) { Copy-Item $p -Destination $Dir -Recurse -Force }
+    }
+    $testsDir = Join-Path $Dir 'tests'
+    New-Item -ItemType Directory -Force $testsDir | Out-Null
+    foreach ($pat in @('tests\*.py', 'tests\*.ps1')) {
+        $m = Join-Path $src $pat
+        if (Test-Path $m) { Copy-Item $m -Destination $testsDir -Force }
     }
 }
 if ($ver) { Set-Content -Path (Join-Path $Dir 'version.txt') -Value ("$ver".Trim()) -Encoding ASCII }  # the tray compares it with GitHub
 Done "Files in $Dir"
+} finally {
+    if ($tmp -and (Test-Path $tmp)) { Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+}
 
 # --- 5. Antigravity CLI (agy) --------------------------------------------------------------
 Step "Checking the Antigravity CLI (agy)"
@@ -203,6 +223,9 @@ $oldBrowserArg = if ($oldBrowser) { $oldBrowser } else { '' }
 $cfgExit = $LASTEXITCODE
 Remove-Item $cfgFile -ErrorAction SilentlyContinue
 if ($cfgExit -ne 0) { Fail "writing config.json failed" }
+if ($oldBrowser -and $browser -ne $oldBrowser) {
+    Remove-Item (Join-Path $Dir 'sessions_state.json') -Force -ErrorAction SilentlyContinue
+}
 
 # --- 8. Sign in ----------------------------------------------------------------------------
 $profileDir = if ($browser -eq 'firefox') { 'profile' } else { "profile-$browser" }
