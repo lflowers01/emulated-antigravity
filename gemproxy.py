@@ -37,17 +37,38 @@ DEFAULTS = {
 }
 
 
+_CFG_CACHE = (None, None, None)  # (path, (mtime_ns, size), dict)
+_CFG_LOCK = threading.Lock()
+
+
 def load_config():
+    global _CFG_CACHE
+    path = CONFIG
     try:
-        return {**DEFAULTS, **json.loads(CONFIG.read_text(encoding="utf-8"))}
+        st = path.stat()
+        sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return dict(DEFAULTS)
+    with _CFG_LOCK:
+        c_path, c_sig, c_val = _CFG_CACHE
+        if c_path == path and c_sig == sig:
+            return dict(c_val)
+    try:
+        val = {**DEFAULTS, **json.loads(path.read_text(encoding="utf-8"))}
     except (OSError, ValueError):
         return dict(DEFAULTS)
+    with _CFG_LOCK:
+        _CFG_CACHE = (path, sig, val)
+    return dict(val)
 
 
 def save_config(**kw):
+    global _CFG_CACHE
     cfg = load_config()
     cfg.update(kw)
     CONFIG.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    with _CFG_LOCK:
+        _CFG_CACHE = (None, None, None)
 
 
 CFG = load_config()
@@ -373,6 +394,7 @@ class _PooledResponse:
         self._gz = enc == "gzip"
         self._decomp = zlib.decompressobj(16 + zlib.MAX_WBITS) if self._gz else None
         self._gz_pending = b""
+        self._gz_seen = False
         self._eof = self._closed = False
 
     def read1(self, n=8192):
@@ -395,6 +417,8 @@ class _PooledResponse:
                     if not raw:
                         self._resp.read()
                         if self._decomp is not None:
+                            if self._gz_seen and not self._decomp.eof:
+                                raise http.client.IncompleteRead(b"".join(out_parts))
                             tail = self._decomp.flush()
                             if tail:
                                 out_parts.append(tail)
@@ -403,6 +427,7 @@ class _PooledResponse:
                         return b"".join(out_parts)
                 if self._decomp is None:
                     self._decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                self._gz_seen = True
                 piece = self._decomp.decompress(raw)
                 if piece:
                     out_parts.append(piece)
@@ -745,7 +770,7 @@ def assist(prompt, model=None, files=(), session=None, keep=False, out=None, kno
         name = _create_session_now()
     if out is not None:
         out["session"] = name
-    ids = []
+    ids, uploaded_meta = [], []
     if files:
         from concurrent.futures import ThreadPoolExecutor
         def up(f, again=True):
@@ -770,14 +795,17 @@ def assist(prompt, model=None, files=(), session=None, keep=False, out=None, kno
                 discard(name)
             raise
         ids = [i for i in got if i]
+        uploaded_meta = [(i, f[0], f[2]) for f, i in zip(files, got) if i]
         refused = [f"[file {f[0]} ({f[2]}) could not be attached: Gemini Enterprise refused it (unsupported or too large)]"
                    for f, i in zip(files, got) if not i]
         if refused:
             prompt = "\n".join(refused) + "\n\n" + prompt
-    ids = [i for i in known_ids if i not in ids] + ids
+    known_clean = [_file_id(i) for i in known_ids if _file_id(i)]
+    ids = [i for i in known_clean if i not in ids] + ids
     ids = ids[-MAX_FILES:]
     if out is not None:
         out["file_ids"] = ids
+        out["file_meta"] = _merge_files(known_ids, uploaded_meta)
     req = {"session": name, "query": {"parts": [{"text": prompt}]},
            "filter": "", "fileIds": ids, "answerGenerationMode": "NORMAL", "agentsSpec": {},
            "toolsSpec": tools or {}, "languageCode": "en-US", "assistSkippingMode": "REQUEST_ASSIST"}
@@ -1008,7 +1036,8 @@ SANITIZE = [
     # how Antigravity hands work to a subagent (e.g. its image generator); the wrapper itself trips the filter
     (re.compile(r"The following is a <SYSTEM_MESSAGE> not actually sent by the user\. It is provided by the system as "
                 r"important information to pay attention to\.\s*"), ""),
-    (re.compile(r"<SYSTEM_MESSAGE>\s*\[Message\][^\n]*?content="), "Note from Antigravity: "),
+    (re.compile(r"(?:<SYSTEM_MESSAGE>)?\s*\[Message\]\s+timestamp=(\S+)\s+sender=(\S+)[^\n]*?content="), r"\nNote from agent \2 (\1): "),
+    (re.compile(r"(?:<SYSTEM_MESSAGE>)?\s*\[Message\][^\n]*?content="), "Note from Antigravity: "),
     (re.compile(r"</?SYSTEM_MESSAGE>"), ""),
 ]
 # With images attached, the web app hands the turn to its "file and coding" agent and the reply opens with the handoff
@@ -1288,14 +1317,80 @@ def claim_session(body, model, keys=None):
     return None
 
 
-def remember(body, model, session, reply, file_ids=(), keys=None):
+VISUAL_REF = re.compile(
+    r"\b(?:screenshot|image|diagram|chart|photo|picture|attachment|attached file|"
+    r"png|jpg|jpeg|webp|pdf|pixel|color|contrast|layout|clipping|highlight|window|icon)s?\b",
+    re.I,
+)
+MISSING_FILE_CUE = re.compile(
+    r"\b(?:can(?:not|'t)\s+(?:see|view|access|inspect|read)\s+(?:the\s+|any\s+)?(?:image|screenshot|picture|photo|file|attachment)|"
+    r"unable\s+to\s+(?:see|view|access|inspect|read)\s+(?:the\s+|any\s+)?(?:image|screenshot|picture|photo|file|attachment)|"
+    r"no\s+(?:image|screenshot|file|attachment)s?\s+(?:is\s+|are\s+|was\s+|were\s+)?(?:attached|provided|uploaded|included)|"
+    r"re-?attach|please\s+(?:attach|upload)\s+(?:the\s+)?(?:image|screenshot|file|attachment)|"
+    r"upload\s+the\s+(?:image|file))\b",
+    re.I,
+)
+
+
+def _file_id(item):
+    return item[0] if isinstance(item, (tuple, list)) and item else (item if isinstance(item, str) else "")
+
+
+def _normalize_files(items):
+    out, seen = [], set()
+    for item in items or ():
+        if isinstance(item, (tuple, list)) and item:
+            fid = item[0]
+            meta = (fid, item[1] if len(item) > 1 else "", item[2] if len(item) > 2 else "")
+        elif isinstance(item, str) and item:
+            fid = item
+            meta = (fid, fid, "")
+        else:
+            continue
+        if fid and fid not in seen:
+            seen.add(fid)
+            out.append(meta)
+    return out[-MAX_FILES:]
+
+
+def _merge_files(existing, added):
+    by_id, order = {}, []
+    for fid, name, mime in _normalize_files(existing) + _normalize_files(added):
+        if fid in by_id:
+            old_name, old_mime = by_id[fid]
+            new_name = name if (name and name != fid) else (old_name or name)
+            by_id[fid] = (new_name, mime or old_mime)
+            order.remove(fid)
+        else:
+            by_id[fid] = (name, mime)
+        order.append(fid)
+    return [(fid, by_id[fid][0], by_id[fid][1]) for fid in order[-MAX_FILES:]]
+
+
+def _needs_prior_files(delta, new_files, prior_files):
+    if not prior_files:
+        return False
+    if new_files:
+        return True
+    low = delta.lower()
+    for _fid, name, _mime in prior_files:
+        if name:
+            nl = name.lower()
+            stem = Path(nl).stem
+            if nl in low or (len(stem) >= 3 and stem in low):
+                return True
+    return bool(VISUAL_REF.search(delta))
+
+
+def remember(body, model, session, reply, file_ids=(), keys=None, synced_n=None):
     # Include the delivered assistant turn. Two answers to the same prompt can branch.
     n = len(body.get("contents", []))
     digest = keys[n] if keys is not None and n in keys else prefix_keys(body, model, [n])[0][1]
     key = (n, digest, reply_digest(reply))
+    stored_n = n if synced_n is None else synced_n
     with SESS_LOCK:
         olds = [SESSIONS.pop(key, None)]
-        SESSIONS[key] = {"session": session, "n": n, "used": time.time(), "files": list(file_ids)}
+        SESSIONS[key] = {"session": session, "n": stored_n, "used": time.time(), "files": _normalize_files(file_ids)}
         if len(SESSIONS) > MAX_SESSIONS:
             olds.append(SESSIONS.pop(next(iter(SESSIONS))))
     for old in olds:
@@ -1321,7 +1416,10 @@ def build_delta(body, n):
     files, out = [], []
     for c in body.get("contents", [])[n + 1:]:
         role = speaker(c)
-        out.append(f"[{role}] " + "\n".join(part_text(p, files) for p in c.get("parts", [])))
+        txt = "\n".join(part_text(p, files) for p in c.get("parts", []))
+        if role == "ASSISTANT" and txt.strip() in ("", END_TURN):
+            continue
+        out.append(f"[{role}] {txt}")
     out.append("[ASSISTANT] ")
     delta = "\n\n".join(out)
     for rx, rep in SANITIZE:
@@ -1331,17 +1429,20 @@ def build_delta(body, n):
 
 
 def reuse(body, model, keys=None):
-    """Answer in a kept chat; returns (text, session, chars sent, files sent) or None to fall back to a fresh prompt."""
+    """Answer in a kept chat; returns (text, session, chars sent, files sent, files meta) or None for a fresh prompt."""
     e = claim_session(body, model, keys)
     if not e:
         return None
     o = {}
+    prior_meta = _normalize_files(e.get("files", []))
+    all_known_ids = [_file_id(m) for m in prior_meta]
     try:
         delta, files = build_delta(body, e["n"])
+        use_known = all_known_ids if _needs_prior_files(delta, files, prior_meta) else []
         for net in range(1, 5):  # 3 retries (2+4+8 s); a longer outage goes to complete()'s own backoff
             try:
                 text = SECTION.sub("", "".join(assist(delta, model, files, session=e["session"], keep=True, out=o,
-                                                      known_ids=e.get("files", []))))
+                                                      known_ids=use_known)))
                 break
             except urllib.error.URLError as ex:
                 # urlopen raises URLError (not HTTPError) only while sending: the request never reached Google, so
@@ -1354,6 +1455,19 @@ def reuse(body, model, keys=None):
                 if timing is not None:
                     check_request(timing, again=True)  # client gone or out of time: don't sleep for nobody
                 time.sleep(2 ** net)
+        if all_known_ids and not use_known and BLOCKED not in text and MISSING_FILE_CUE.search(text):
+            log(f"{model}: reply asked for an earlier attachment; retrying once in the same chat with {len(all_known_ids)} file(s)")
+            o2 = {}
+            retry_note = "(Note from the connector: the earlier attachment(s) are now re-attached to this message. Answer the previous turn directly.)"
+            try:
+                text2 = SECTION.sub("", "".join(assist(retry_note, model, session=e["session"], keep=True, out=o2,
+                                                       known_ids=all_known_ids)))
+                if text2.strip() and BLOCKED not in text2:
+                    text, o = text2, o2
+            except (ClientGone, RequestDeadline):
+                raise
+            except Exception as ex:
+                log(f"{model}: missing-file retry in reused chat failed ({ex}); keeping first reply")
     except Exception as ex:  # network, auth, expired chat: the fresh path has its own retries
         discard(e["session"])
         if isinstance(ex, (ClientGone, RequestDeadline)):  # a fresh chat would stop the same way
@@ -1367,7 +1481,8 @@ def reuse(body, model, keys=None):
         log(f"{model}: reply blocked in reused chat; retrying with the full prompt in a fresh chat")
         discard(e["session"])
         return None
-    return text, e["session"], len(delta), len(files), o.get("file_ids", [])
+    merged_meta = _merge_files(prior_meta, o.get("file_meta") or o.get("file_ids", []))
+    return text, e["session"], len(delta), len(o.get("file_ids", [])), merged_meta
 
 
 class ClientGone(RuntimeError):
@@ -1442,7 +1557,9 @@ def complete(prompt, model, tries=3, files=(), out=None, fallback=True):
             continue
         if BLOCKED not in text:
             if out is not None:
-                out.update(session=o["session"], file_ids=o.get("file_ids", []))
+                fids = o.get("file_ids", [])
+                out.update(session=o["session"], file_ids=o.get("file_meta") or _normalize_files(fids),
+                           attached_ids=list(fids))
             return text
         if out is not None:
             discard(o["session"])
@@ -2119,23 +2236,26 @@ READ_ALL_NOTE = ("(Note from the connector: the user asked for all the project f
 END_TURN = "\u200b"  # zero-width space: ends the turn without a visible message
 
 
-def trim_restatement(text, body):
-    """After a checklist-only tool result (update_steps "OK"), drop new prose when this turn already answered.
-    In a reused web chat that tiny result arrives as a fresh message and Carbon wrote its whole answer again,
-    reworded each time (4 copies in one turn, under 10% shared wording, so similarity checks can't catch it)."""
+MD_FILE_LINK = re.compile(r"\[([^\]]+)\]\(file:///[^)]+\)")
+
+
+def _bookkeeping_state(body):
+    """Return (names, said_visible, streak, has_unfinished) if contents[-1] is pure bookkeeping, else None."""
     contents = body.get("contents") or []
-    names = {p["functionResponse"].get("name") for p in (contents[-1:] or [{}])[0].get("parts", []) if "functionResponse" in p}
+    last_parts = (contents[-1:] or [{}])[0].get("parts", [])
+    if any((not p.get("thought") and (p.get("text") or "").strip()) or "inlineData" in p for p in last_parts):
+        return None
+    names = {p["functionResponse"].get("name") for p in last_parts if "functionResponse" in p}
     if not names or names - BOOKKEEPING:
-        return text
+        return None
     said = 0
     for c in reversed(contents):  # assistant prose since the last new input: a user message or a real tool result
         res = {p["functionResponse"].get("name") for p in c.get("parts", []) if "functionResponse" in p}
         if speaker(c) == "USER" and (not res or res - BOOKKEEPING):  # e.g. the user's ask_question answer (live:
             break  # its reply to the answer was dropped as a "restatement" of the text before the question)
         if speaker(c) == "ASSISTANT":
-            said += len(CALL_BLOCK.sub("", "".join(p.get("text", "") for p in c.get("parts", []))).strip())
-    if said < 300:
-        return text
+            raw = CALL_BLOCK.sub("", "".join(p.get("text", "") for p in c.get("parts", []) if not p.get("thought")))
+            said += len(MD_FILE_LINK.sub(r"\1", raw).strip())
     streak = 0  # checklist-only steps in a row at the end of this turn
     for c in reversed(contents):
         res = {p["functionResponse"].get("name") for p in c.get("parts", []) if "functionResponse" in p}
@@ -2145,7 +2265,48 @@ def trim_restatement(text, body):
             if res - BOOKKEEPING:
                 break
             streak += 1
-    if streak >= 3 or CALL_BLOCK.sub("", text).strip() or (text and stale_checklist(text, body)):
+    unfinished = any(s.get("status") in ("pending", "in_progress") for s in this_turn(body)["active_steps"])
+    return names, said, streak, unfinished
+
+
+def pre_short_circuit(body):
+    """Conservative pre-upstream short-circuit for pure bookkeeping turns that already answered."""
+    st = _bookkeeping_state(body)
+    if st is None:
+        return False
+    names, said, streak, unfinished = st
+    if said < 300:
+        return False
+    if streak >= 3:
+        return True
+    if unfinished:
+        return False
+    if streak >= 2:
+        return True
+    if "send_message" in names and names <= {"send_message", "update_steps"}:
+        return True
+    if names == {"update_steps"} and said >= 600:
+        return True
+    return False
+
+
+def trim_restatement(text, body):
+    """After a checklist-only tool result (update_steps "OK"), drop new prose when this turn already answered.
+    In a reused web chat that tiny result arrives as a fresh message and Carbon wrote its whole answer again,
+    reworded each time (4 copies in one turn, under 10% shared wording, so similarity checks can't catch it)."""
+    if set(re.findall(r"```call (\w+)", text)) - BOOKKEEPING:
+        return text
+    st = _bookkeeping_state(body)
+    if st is None:
+        return text
+    _names, said, streak, unfinished = st
+    if said < 300:
+        return text
+    if streak >= 3:
+        return END_TURN
+    if unfinished:
+        return text
+    if CALL_BLOCK.sub("", text).strip() or (text and stale_checklist(text, body)):
         return END_TURN  # end the turn now. ("Done." showed up as a reply; agy rejects an empty one)
     return text
 
@@ -2174,9 +2335,10 @@ def ask_in_chat(note, model, kept, body):
     if not kept.get("session"):
         return None
     o = {}
+    known_ids = list(kept["attached_ids"]) if "attached_ids" in kept else [_file_id(m) for m in kept.get("file_ids", [])]
     try:
         text = SECTION.sub("", "".join(assist(note.strip(), model, session=kept["session"], keep=True, out=o,
-                                              known_ids=kept.get("file_ids", []))))
+                                              known_ids=known_ids)))
     except (ClientGone, RequestDeadline):  # out of time: the caller keeps the first reply and its chat
         raise
     except Exception as e:
@@ -2184,7 +2346,7 @@ def ask_in_chat(note, model, kept, body):
         return None
     if not THOUGHT.sub("", text).strip() or BLOCKED in text or WEB_FAILURE.match(text) or redo_note(text, body) is not None:
         return None
-    kept["file_ids"] = o.get("file_ids", kept.get("file_ids", []))
+    kept["file_ids"] = _merge_files(kept.get("file_ids", []), o.get("file_meta") or o.get("file_ids", []))
     return text
 
 
@@ -2695,14 +2857,14 @@ class ProseStreamer:
                 return
             if s.startswith("\x3cstart_of_user_uploaded_file") and "\n" not in s:
                 return
-            if "\n\n" not in self.buf and len(self.buf) < 350:
+            if "\n\n" not in s and len(s) < 350:
                 return
             if "\n" not in s and len(s) < 660 and "file and coding" in s.lower() and load_config()["hide_routing"]:
                 return
-            if BLOCKED in self.buf or WEB_FAILURE.match(s):
+            if BLOCKED in s or WEB_FAILURE.match(s):
                 self.stopped = True
                 return
-            cleaned = self._clean_prefixes(self.buf)
+            cleaned = self._clean_prefixes(s)
             if BLOCKED in cleaned or WEB_FAILURE.match(cleaned.lstrip()):
                 self.stopped = True
                 return
@@ -2912,10 +3074,16 @@ class H(BaseHTTPRequestHandler):
                 )
                 timing["on_delta"] = prose_streamer.feed
                 timing["on_attempt"] = prose_streamer.reset_attempt
-            (HERE / "last_prompt.txt").write_text(prompt, encoding="utf-8")  # debugging aid; overwritten each call
+            try:
+                (HERE / "last_prompt.txt").write_text(prompt, encoding="utf-8")  # debugging aid; overwritten each call
+            except OSError:
+                pass
             # Keep the original JSON when no filtering or shortening changed the body.
             # Avoid re-encoding a multi-megabyte transcript for the debug snapshot.
-            (HERE / "last_body.json").write_bytes(raw if body is incoming and raw else json.dumps(body).encode())
+            try:
+                (HERE / "last_body.json").write_bytes(raw if body is incoming and raw else json.dumps(body).encode())
+            except OSError:
+                pass
             del incoming, raw
             t0 = time.perf_counter()
             sent, sent_files = None, 0
@@ -2923,10 +3091,13 @@ class H(BaseHTTPRequestHandler):
             # evicted live chats and cost a delete each (live: 977 side calls, 140 summaries).
             main_step = not summary and bool(original.get("tools") or len(original.get("contents") or []) > 1)
             keep = load_config()["reuse_sessions"] and main_step
-            if not summary and trim_restatement("", body) == END_TURN:
+            if not summary and pre_short_circuit(body):
                 set_fresh_reason("short_circuit")
-                log(f"{model}: ended a 3x checklist-only loop before calling upstream")
-                keys = {}
+                log(f"{model}: ended a bookkeeping-only turn before calling upstream")
+                keys = request_keys(original, model) if keep else {}
+                e = claim_session(original, model, keys) if keep else None
+                if e:
+                    kept.update(session=e["session"], file_ids=e.get("files", []), synced_n=e["n"])
                 text = END_TURN
                 stream_end = time.perf_counter()
             else:
@@ -2946,7 +3117,10 @@ class H(BaseHTTPRequestHandler):
                             b = shrink(b, limit)
                             p, f = build_prompt(b)
                         cut = b  # what was sent, even if it then raises (a block's recovery must not resend more)
-                        (HERE / "last_prompt.txt").write_text(p, encoding="utf-8")
+                        try:
+                            (HERE / "last_prompt.txt").write_text(p, encoding="utf-8")
+                        except OSError:
+                            pass
                         i = p.rfind("[ASSISTANT]")
                         q = (p[:i] + note + p[i:] if i >= 0 else note + p) if note else p
                         try:
@@ -2969,6 +3143,7 @@ class H(BaseHTTPRequestHandler):
                     r = reuse(original, model, keys)
                     if r:
                         text, kept["session"], sent, sent_files, kept["file_ids"] = r
+                        kept["attached_ids"] = [_file_id(m) for m in kept["file_ids"]] if sent_files else []
                     else:  # a cut chat is kept too: the next fresh step would cut the same outputs again
                         text, body, prompt = fresh(body, out=kept if keep else None, built=(prompt, files))
                 except Blocked:  # never end the user's session on a block: withhold the newest output, else explain
@@ -3005,7 +3180,7 @@ class H(BaseHTTPRequestHandler):
                         text = GAVE_UP
                         STATE.update(gave_up=STATE["gave_up"] + 1, gave_up_model=model)
                 stream_end = time.perf_counter()
-            trimmed = text if summary else trim_restatement(text, body)
+            trimmed = text if (summary or text == END_TURN) else trim_restatement(text, body)
             if trimmed != text:
                 log(f"{model}: dropped a restatement of this turn's answer after a checklist update")
                 text = trimmed
@@ -3076,7 +3251,10 @@ class H(BaseHTTPRequestHandler):
                 if WEB_FAILURE.match(text):
                     log(f"{model}: web app's error every time; answered with a note instead")
                     text = WEB_GAVE_UP
-            (HERE / "last_reply.txt").write_text(text, encoding="utf-8")
+            try:
+                (HERE / "last_reply.txt").write_text(text, encoding="utf-8")
+            except OSError:
+                pass
             if summary and bad_summary(text):
                 # Accepted as the summary, a note or a blank would wipe the agent's memory of the chat; an error keeps it.
                 raise RuntimeError(f"no usable compaction summary (got {len(text.strip())} chars); keeping the full chat")
@@ -3084,7 +3262,8 @@ class H(BaseHTTPRequestHandler):
             if kept.get("session") and not keep:  # a summary answered in a kept chat: that chat is done
                 discard(kept.pop("session"))
             if kept.get("session"):
-                remember(original, model, kept["session"], out["candidates"][0]["content"], kept.get("file_ids", []), keys)
+                remember(original, model, kept["session"], out["candidates"][0]["content"], kept.get("file_ids", []), keys,
+                         synced_n=kept.get("synced_n"))
         except Exception as e:
             if kept.get("session"):
                 discard(kept["session"])

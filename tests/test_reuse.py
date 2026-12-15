@@ -50,7 +50,7 @@ assert sent[-1][0] == "S1", sent[-1]
 assert "NEW RESULT" in sent[-1][1] and "read a.txt please" not in sent[-1][1], sent[-1][1]
 assert out["usageMetadata"]["promptTokenCount"] > len(sent[-1][1]) // 4
 
-# 2b. a file read in one step is attached again on later steps (Gemini only sees the current message's files)
+# 2b. Demand-gated fileIds: pure-text follow-ups skip prior fileIds; visual cues / filename refs re-attach them at 0 upload cost
 import base64
 pic = {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": "binary"},
        "parts": [{"inlineData": {"mimeType": "image/png", "data": base64.b64encode(b"IMG").decode()}}]}}]}
@@ -58,6 +58,9 @@ post({"contents": [u, m, r, m, pic]})
 assert sent[-1][0] == "S1" and known[-1] == []
 post({"contents": [u, m, r, m, pic, m, r]})
 img = "file-" + g.hashlib.sha1(b"IMG").hexdigest()[:8] + ".png"
+assert sent[-1][0] == "S1" and known[-1] == [], known[-1]
+vis = {"role": "user", "parts": [{"text": "check the screenshot layout"}]}
+post({"contents": [u, m, r, m, pic, m, r, m, vis]})
 assert sent[-1][0] == "S1" and known[-1] == [img], known[-1]
 
 # 3. earlier history changed (e.g. compaction): fresh chat with the full prompt
@@ -781,4 +784,94 @@ replies[:] = ["First reply."]
 post({"contents": [user("fresh reason check")]})
 assert any("fresh_reason=first_turn" in l for l in logs_fr), logs_fr
 g.log = orig_log
+
+# 48. Demand-gated fileIds: filename/stem match, new-file turn, missing-file auto-retry, and backward-compat str entries
+g.SESSIONS.clear()
+pic2 = {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": "binary"},
+        "parts": [{"inlineData": {"mimeType": "image/png", "data": base64.b64encode(b"IMG_A").decode()}}]}}]}
+pic3 = {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": "binary"},
+        "parts": [{"inlineData": {"mimeType": "image/png", "data": base64.b64encode(b"IMG_B").decode()}}]}}]}
+img_a = "file-" + g.hashlib.sha1(b"IMG_A").hexdigest()[:8] + ".png"
+img_b = "file-" + g.hashlib.sha1(b"IMG_B").hexdigest()[:8] + ".png"
+dg_u = user("inspect the build")
+post({"contents": [dg_u]})
+dg_chat = sent[-1][0]
+post({"contents": [dg_u, m, pic2]})
+assert sent[-1][0] == dg_chat and known[-1] == []
+# Pure-text turn: 0 prior fileIds attached, but metadata stays in SESSIONS
+post({"contents": [dg_u, m, pic2, m, r]})
+assert sent[-1][0] == dg_chat and known[-1] == []
+assert any(g._file_id(x) == img_a for e in g.SESSIONS.values() if e["session"] == dg_chat for x in e["files"])
+# Filename stem reference re-attaches img_a at 0 upload cost
+stem_u = user(f"recheck {img_a[:-4]} now")
+post({"contents": [dg_u, m, pic2, m, r, m, stem_u]})
+assert sent[-1][0] == dg_chat and known[-1] == [img_a], known[-1]
+# Missing-file cue on a pure-text turn triggers one automatic in-chat retry with all_known_ids
+replies[:] = ["I cannot see the image you mentioned; please re-attach it.", "Got it, the chart shows 42%."]
+n_before = len(sent)
+res_retry = post({"contents": [dg_u, m, pic2, m, r, m, stem_u, m, user("what number is shown?")]})
+assert res_retry["candidates"][0]["content"]["parts"][0]["text"] == "Got it, the chart shows 42%."
+assert len(sent) == n_before + 2 and sent[-2][0] == dg_chat and sent[-1][0] == dg_chat
+assert known[-2] == [] and known[-1] == [img_a], known[-2:]
+# Uploading a new file on a reused turn attaches prior fileIds too
+m_retry = res_retry["candidates"][0]["content"]
+post({"contents": [dg_u, m, pic2, m, r, m, stem_u, m, user("what number is shown?"), m_retry, pic3]})
+assert sent[-1][0] == dg_chat and known[-1] == [img_a], known[-1]
+# Backward compatibility: plain str entries in SESSIONS[k]['files'] still normalize cleanly
+assert g._normalize_files(["legacy-id-1", ("id-2", "diag.png", "image/png")]) == [("legacy-id-1", "legacy-id-1", ""), ("id-2", "diag.png", "image/png")]
+
+# 49. trim_restatement 4 bug fixes
+_long_ans = "This is a comprehensive final summary of all changes made across the repository. " * 6
+_sm_ok = {"role": "user", "parts": [{"functionResponse": {"name": "send_message", "response": {"output": "Message sent."}}}]} 
+_bk_body = {"contents": [user("do work"), {"role": "model", "parts": [{"text": _long_ans}, {"functionCall": {"name": "send_message", "args": {"Recipient": "c1", "Message": "done"}}}]}, _sm_ok]}
+# (i) Never drop a real non-bookkeeping tool call
+_real_tool_reply = "Running pytest now.\n```call run_command\n{\"CommandLine\": \"pytest\"}\n```"
+assert g.trim_restatement(_real_tool_reply, _bk_body) == _real_tool_reply
+# (ii) Never trim or pre-short-circuit when contents[-1] has bundled text ([Message]) or inlineData
+_bundled_msg = {"role": "user", "parts": [_sm_ok["parts"][0], {"text": "[Message] timestamp=2026-12-15T03:21:56Z sender=p1 content=Run tests"}]}
+_bundled_body = {"contents": _bk_body["contents"][:-1] + [_bundled_msg]}
+assert g.trim_restatement("Running tests as requested.", _bundled_body) == "Running tests as requested."
+assert g.pre_short_circuit(_bundled_body) is False
+_bundled_img = {"role": "user", "parts": [_sm_ok["parts"][0], {"inlineData": {"mimeType": "image/png", "data": base64.b64encode(b"X").decode()}}]}
+assert g.pre_short_circuit({"contents": _bk_body["contents"][:-1] + [_bundled_img]}) is False
+# (iii) Strip [label](file:///...) URLs when measuring said visible chars
+_link_only = ("Updated [report.md](file:///C:/Users/example/very/long/path/to/brain/66015f91/scratch/zerg/report.md) "
+              "and [gemproxy.py](file:///C:/Users/example/very/long/path/to/worktree/gemproxy.py).")
+assert len(_link_only) > 150 and len(_link_only * 2) > 300
+_link_body = {"contents": [user("fix it"), {"role": "model", "parts": [{"text": _link_only * 2}, {"functionCall": {"name": "update_steps", "args": {"steps": [{"title": "Done", "status": "done"}]}}}]}, tick_res]}
+assert g.trim_restatement("Here is the full final answer.", _link_body) == "Here is the full final answer."
+assert g.pre_short_circuit(_link_body) is False
+# (iv) Never trim or pre-short-circuit (at streak < 3) when active_steps has pending/in_progress steps
+_open_body = {"contents": [user("work"), {"role": "model", "parts": [{"text": _long_ans}, {"functionCall": {"name": "update_steps", "args": {"steps": [{"title": "Finish", "status": "in_progress"}]}}}]}, tick_res]}
+assert g.trim_restatement("Continuing to finish.", _open_body) == "Continuing to finish."
+assert g.pre_short_circuit(_open_body) is False
+
+# 50. 0ms synced_n pre-upstream short-circuit for send_message preserves warm session & skips END_TURN in build_delta
+g.SESSIONS.clear()
+_sc_u = user("finish and notify parent")
+replies[:] = [_long_ans + "\n```call send_message\n{\"Recipient\": \"parent\", \"Message\": \"done\"}\n```"]
+_sc_r1 = post({"contents": [_sc_u]})
+_sc_m1 = _sc_r1["candidates"][0]["content"]
+_sc_chat = sent[-1][0]
+_n_sc = len(sent)
+_sc_r2 = post({"contents": [_sc_u, _sc_m1, _sm_ok]})
+_sc_m2 = _sc_r2["candidates"][0]["content"]
+assert len(sent) == _n_sc, "send_message bookkeeping turn must short-circuit with 0 upstream calls"
+assert _sc_m2["parts"] == [{"text": g.END_TURN}] and _sc_chat not in deleted
+# Next real turn reuses the exact same warm session and omits the END_TURN [ASSISTANT] turn from delta
+replies[:] = ["Acknowledged follow-up."]
+_sc_r3 = post({"contents": [_sc_u, _sc_m1, _sm_ok, _sc_m2, user("one more tweak")]})
+assert sent[-1][0] == _sc_chat and "finish and notify parent" not in sent[-1][1], sent[-1]
+assert "Message sent." in sent[-1][1] and "one more tweak" in sent[-1][1]
+assert f"[ASSISTANT] {g.END_TURN}" not in sent[-1][1], repr(sent[-1][1])
+
+# 51. OSError on last_prompt.txt / last_body.json / last_reply.txt debug writes never fails a request
+_orig_here = g.HERE
+g.HERE = _orig_here / "nonexistent_dir_for_oserror_test"
+replies[:] = ["Still works despite unwritable HERE."]
+try:
+    _os_r = post({"contents": [user("hello under unwritable debug dir")]})
+    assert _os_r["candidates"][0]["content"]["parts"][0]["text"] == "Still works despite unwritable HERE."
+finally:
+    g.HERE = _orig_here
 print("reuse OK")

@@ -315,6 +315,32 @@ class GzHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(multi)))
             self.end_headers()
             self.wfile.write(multi)
+        elif self.path == "/trunc-gzip":
+            trunc = comp[:-4]  # missing CRC32/ISIZE trailer bytes
+            self.send_response(200)
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(trunc)))
+            self.end_headers()
+            self.wfile.write(trunc)
+        elif self.path == "/trunc-gzip-header":
+            trunc = comp[:5]  # truncated inside 10-byte gzip header
+            self.send_response(200)
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(trunc)))
+            self.end_headers()
+            self.wfile.write(trunc)
+        elif self.path == "/trunc-gzip-multi":
+            trunc = gzip.compress(b'[{"a":1},') + gzip.compress(b'{"b":2}]')[:-4]
+            self.send_response(200)
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(trunc)))
+            self.end_headers()
+            self.wfile.write(trunc)
+        elif self.path == "/empty-gzip":
+            self.send_response(200)
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
         else:
             self.send_response(200)
             self.send_header("Content-Encoding", "gzip")
@@ -350,6 +376,18 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), GzHandler) as gz_srv:
         q_stale.put((c_st, time.monotonic()))
     b_st, _ = pool.request("POST", u_base + "/after-stale", b"{}")
     assert json.loads(b_st) == [{"ok": "/after-stale"}]
+    # Truncated gzip streams (trailer, header, or second member) MUST raise IncompleteRead and NOT pool socket
+    for bad_ep in ("/trunc-gzip", "/trunc-gzip-header", "/trunc-gzip-multi"):
+        pool.clear()
+        try:
+            pool.request("POST", u_base + bad_ep, b"{}")
+            raise AssertionError(f"{bad_ep} must raise IncompleteRead")
+        except http.client.IncompleteRead:
+            pass
+        assert pool._q(("http", "127.0.0.1", gz_srv.server_port)).qsize() == 0, f"{bad_ep} poisoned pool"
+    # Empty 0-byte gzip body is valid EOF (not truncated) and pools cleanly
+    b_emp, _ = pool.request("POST", u_base + "/empty-gzip", b"{}")
+    assert b_emp == b"" and pool._q(("http", "127.0.0.1", gz_srv.server_port)).qsize() == 1
     pool.clear()
     gz_srv.shutdown()
 print("http pool + streaming gzip ok")
@@ -436,3 +474,64 @@ for p2_tail in ("\n\nHello! I'm Antigravity. Second paragraph.", "\n\nI will tra
     fin_p2 = g.gemini_response(c_p1 + p2_tail, "gemini-4-carbon", prompt="[USER] hi")["candidates"][0]["content"]["parts"][0]["text"]
     assert ps_p2.emitted_text and fin_p2.startswith(ps_p2.emitted_text), (ps_p2.emitted_text, fin_p2)
 print("live sse thought + prose streaming ok")
+
+# ProseStreamer 1-to-5 byte chunk-split parity with leading \n\n, blank chunks, and prefix cleaners
+_ps_cases = [
+    "\n\nHello! I'm Antigravity.\n\nBody paragraph one.\n\nParagraph two.",
+    "\n\nHello! I'm Antigravity. " + ("word " * 90),
+    "\n\nI will transfer this coding session to the file and coding agent.\n\nReal answer here.\n\nMore.",
+    "\n\n\n\nHello! I'm Antigravity.\n\nI will hand off to the file and coding specialist.\n\nClean body.\n\nTail.",
+    "\n\n\n\n[USER] ```result read_file\n{\"ok\": 1}\n```\n[ASSISTANT]\n\nActual output.\n\nEnd.",
+    "   \n\n   Plain body right after leading newlines.\n\nSecond paragraph.",
+]
+for _case in _ps_cases:
+    _expected = g.gemini_response(_case, "gemini-4-carbon", prompt="[USER] hi")["candidates"][0]["content"]["parts"][0]["text"]
+    for _step in range(1, 6):
+        _chunks = ["", " ", "\n\n"] + [_case[i:i + _step] for i in range(0, len(_case), _step)]
+        _emitted = []
+        _ps = g.ProseStreamer(_emitted.append, enabled=True, keep_greeting=False)
+        for _ch in _chunks:
+            _ps.feed(_ch)
+        assert _ps.emitted_text == "".join(_emitted)
+        assert _expected.startswith(_ps.emitted_text), (_step, repr(_ps.emitted_text), repr(_expected[:120]))
+    # Adversarial split: leading \n\n glued to truncated greeting prefix before period arrives
+    _ps_adv = g.ProseStreamer([].append, enabled=True, keep_greeting=False)
+    _ps_adv.feed("\n\nHello! I'm Anti")
+    assert _ps_adv.emitted_text == "" and not _ps_adv.prefix_cleared
+    _ps_adv.feed("gravity.\n\nActual answer.\n\nMore text here.")
+    _exp_adv = g.gemini_response("\n\nHello! I'm Antigravity.\n\nActual answer.\n\nMore text here.",
+                                 "gemini-4-carbon", prompt="[USER] hi")["candidates"][0]["content"]["parts"][0]["text"]
+    assert _exp_adv.startswith(_ps_adv.emitted_text) and "Antigravity" not in _ps_adv.emitted_text
+print("prose streamer 1-5 byte splits ok")
+
+# SANITIZE preserves [Message] sender and timestamp, with fallback to Note from Antigravity
+_msg_body = {"contents": [{"role": "user", "parts": [{"text":
+    "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-15T03:21:56Z sender=agent-5f6c content=Apply the patch now</SYSTEM_MESSAGE>"}]}]}
+_msg_prompt, _ = g.build_prompt(_msg_body)
+assert "Note from agent agent-5f6c (2026-12-15T03:21:56Z): Apply the patch now" in _msg_prompt, _msg_prompt[-300:]
+assert "<SYSTEM_MESSAGE>" not in _msg_prompt and "</SYSTEM_MESSAGE>" not in _msg_prompt
+_fb_body = {"contents": [{"role": "user", "parts": [{"text": "<SYSTEM_MESSAGE>\n[Message] content=Fallback note</SYSTEM_MESSAGE>"}]}]}
+_fb_prompt, _ = g.build_prompt(_fb_body)
+assert "Note from Antigravity: Fallback note" in _fb_prompt, _fb_prompt[-300:]
+print("sanitize sender/timestamp ok")
+
+# load_config() caches by (path, mtime_ns, size), returns fresh copies, and invalidates on save_config()
+_cfg_reads = [0]
+_orig_read_text = pathlib.Path.read_text
+def _counting_read_text(self, *a, **kw):
+    if self == g.CONFIG:
+        _cfg_reads[0] += 1
+    return _orig_read_text(self, *a, **kw)
+g.save_config(reuse_idle_minutes=42)
+pathlib.Path.read_text = _counting_read_text
+try:
+    _c1 = g.load_config()
+    _c1["reuse_idle_minutes"] = 999  # mutating returned dict must not poison cache
+    _c2 = g.load_config()
+    assert _c2["reuse_idle_minutes"] == 42 and _cfg_reads[0] == 1, (_c2, _cfg_reads)
+    g.save_config(reuse_idle_minutes=77)
+    _c3 = g.load_config()
+    assert _c3["reuse_idle_minutes"] == 77 and _cfg_reads[0] == 2, (_c3, _cfg_reads)
+finally:
+    pathlib.Path.read_text = _orig_read_text
+print("load_config cache ok")
