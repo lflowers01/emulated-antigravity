@@ -5010,14 +5010,25 @@ class _BaseProxyHandler(BaseHTTPRequestHandler):
         return False
 
     def _validate_request_target(self):
-        p = self.path or ""
-        path_only = p.split("?", 1)[0]
-        if (not p.startswith("/") or p.startswith("//") or "#" in p or "\\" in p
-                or any(ord(c) < 0x20 or ord(c) == 0x7F for c in p)
-                or ".." in path_only.split("/")):
+        req_line = getattr(self, "requestline", None) or ""
+        if any(ord(c) < 0x20 or ord(c) == 0x7F for c in req_line):
             self.close_connection = True
             self.send_json(400, {"error": {"code": 400, "message": "invalid request target", "status": "INVALID_ARGUMENT"}})
             return False
+        parts = req_line.split(" ") if req_line else []
+        raw_target = parts[1] if len(parts) >= 2 else (self.path or "")
+        for cand in (raw_target, self.path or ""):
+            path_only = cand.split("?", 1)[0]
+            unq = urllib.parse.unquote(path_only)
+            if (not cand.startswith("/") or "//" in path_only or "#" in cand or "\\" in cand
+                    or any(ord(c) < 0x20 or ord(c) == 0x7F for c in cand)
+                    or ".." in path_only.split("/")
+                    or "//" in unq or "\\" in unq or "#" in unq
+                    or any(ord(c) < 0x20 or ord(c) == 0x7F for c in unq)
+                    or ".." in unq.split("/")):
+                self.close_connection = True
+                self.send_json(400, {"error": {"code": 400, "message": "invalid request target", "status": "INVALID_ARGUMENT"}})
+                return False
         return True
 
     def _validate_empty_body(self):
@@ -5035,7 +5046,7 @@ class _BaseProxyHandler(BaseHTTPRequestHandler):
             return False
         if cls:
             cl_val = cls[0].strip()
-            if not re.fullmatch(r"[0-9]+", cl_val) or int(cl_val) != 0:
+            if not re.fullmatch(r"[0-9]+", cl_val) or (cl_val.lstrip("0") or "0") != "0":
                 self.close_connection = True
                 self.send_json(400, {"error": {"code": 400, "message": "non-empty or invalid Content-Length on GET", "status": "INVALID_ARGUMENT"}})
                 return False
@@ -5061,7 +5072,13 @@ class _BaseProxyHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             self.send_json(400, {"error": {"code": 400, "message": "invalid Content-Length header", "status": "INVALID_ARGUMENT"}})
             return None
-        n = int(cl_val)
+        digits = cl_val.lstrip("0") or "0"
+        if len(digits) > len(str(MAX_BODY_BYTES)):
+            self.close_connection = True
+            self.send_json(413, {"error": {"code": 413, "message": f"request body too large (> {MAX_BODY_BYTES} bytes)",
+                                           "status": "RESOURCE_EXHAUSTED"}})
+            return None
+        n = int(digits)
         if n > MAX_BODY_BYTES:
             self.close_connection = True
             self.send_json(413, {"error": {"code": 413, "message": f"request body too large ({n} > {MAX_BODY_BYTES} bytes)",
@@ -5815,6 +5832,8 @@ def _transform_acp(o, pairs, filt, in_model_opt=False):
                 continue
             y = _transform_acp(x, pairs, filt, in_model_opt=in_model_opt)
             if filt and isinstance(y, dict):
+                if in_model_opt and "group" in y and isinstance(y.get("options"), list) and not y["options"]:
+                    continue
                 dedup_key = None
                 if isinstance(y.get("modelId"), str):
                     dedup_key = ("m", y["modelId"])
@@ -5827,7 +5846,7 @@ def _transform_acp(o, pairs, filt, in_model_opt=False):
             out.append(y)
         return out
     if isinstance(o, dict):
-        is_model_opt = filt and o.get("id") == "model" and "options" in o
+        is_model_opt = filt and (o.get("id") == "model" or o.get("category") == "model") and "options" in o
         has_model_id = filt and isinstance(o.get("modelId"), str)
         is_opt_entry = filt and in_model_opt and isinstance(o.get("value"), str) and "name" in o
         res = {}

@@ -43,6 +43,18 @@ def test_strip_thought_levels_unit():
     assert res["configOptions"][1]["options"][0] == {"value": "flash-audit", "name": "Flash Audit"}, res["configOptions"][1]
     assert res["configOptions"][1]["options"][1] == {"value": "plan-high", "name": "Plan (High)"}, res["configOptions"][1]
     assert g._rename({"modelId": "gemini-auto-low"}, g.FROM_T3)["modelId"] == "gemini-3.1-pro"
+    grouped = g._strip_thought_levels({
+        "configOptions": [{
+            "id": "m_pick", "category": "model", "currentValue": "gemini-3.5-flash",
+            "options": [
+                {"group": "flash", "name": "Flash", "options": [{"value": "gemini-3.5-flash", "name": "Flash"}]},
+                {"group": "pro", "name": "Pro", "options": [{"value": "gemini-4-neon-low", "name": "Gemini 4 Neon (Low)"}]},
+            ],
+        }]
+    })
+    g_opt = grouped["configOptions"][0]
+    assert g_opt["currentValue"] == g.FALLBACK, g_opt
+    assert g_opt["options"] == [{"group": "pro", "name": "Pro", "options": [{"value": "gemini-4-neon", "name": "Gemini 4 Neon"}]}], g_opt
     assert res["models"]["currentModelId"] == "gemini-4-neon", res["models"]
     assert res["models"]["availableModels"] == [
         {"modelId": "gemini-4-neon", "name": "Gemini 4 Neon"},
