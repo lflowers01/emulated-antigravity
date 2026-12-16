@@ -8,12 +8,15 @@ as ```call code blocks, because the web backend has no function calling.
   python gemproxy.py login            # visible browser: sign in / switch account
   python gemproxy.py logout           # forget the saved session
   python gemproxy.py serve            # run the proxy (the tray and launcher do this for you)
+  python gemproxy.py relay-init       # generate relay_token on the primary machine
+  python gemproxy.py relay-connect <url> <token>  # run this machine as a browserless relay
+  python gemproxy.py relay-disconnect # exit relay mode back to local primary mode
   python gemproxy.py ask "hi" [model] # one-off prompt, for testing
   python gemproxy.py setup-t3         # add "Emulated Antigravity" to T3 Code
   python gemproxy.py agy [args]       # run the real agy against the proxy (what bin\agy.cmd does)
   python gemproxy.py shim <agy> ...   # internal: ACP model-list translator used by the launcher
 """
-import base64, codecs, collections, functools, hashlib, io, mimetypes, json, os, re, select, shutil, socket, ssl, sys, threading, time, queue, urllib.parse, urllib.request, urllib.error, zlib
+import base64, codecs, collections, errno, functools, hashlib, hmac, io, mimetypes, json, os, re, secrets, select, shutil, socket, ssl, sys, threading, time, queue, urllib.parse, urllib.request, urllib.error, zlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -35,6 +38,13 @@ DEFAULTS = {
     "reuse_idle_minutes": 60,  # a kept chat unused this long is dropped (and deleted); the next step starts fresh
     "report_blocks": True,
     "hide_routing": True,  # cut Gemini Enterprise's "I will transfer ... to the file and coding agent" notes (tray checkbox)  # tray offers to file a GitHub issue when a step stays blocked after every recovery
+    "bind_host": "127.0.0.1",  # primary listen address (non-loopback requires relay_token >= 24 chars)
+    "relay_token": None,  # shared bearer token for remote primary/relay mode
+    "upstream_url": None,  # when set, run in browserless relay mode forwarding to the primary proxy
+    "account_lease": True,  # prevent two local installs from opening competing browsers on the same account
+    "early_thought_delay_s": 1.8,  # s before slow SSE turns emit a pre-thinking ack (<= 0 disables)
+    "max_concurrent_requests": 0,  # 0 = unlimited; > 0 caps concurrent upstream turns and queues/503s overflow
+    "max_queue_wait_s": 30.0,  # max seconds a request waits for a concurrency slot before HTTP 503
 }
 
 
@@ -242,7 +252,11 @@ def reset_conv_telemetry():
 
 
 def _extract_conv_id(body):
-    for p in ((body.get("systemInstruction") or {}).get("parts") or ()):
+    si = body.get("systemInstruction") if isinstance(body, dict) else None
+    parts = si.get("parts") if isinstance(si, dict) else None
+    if not isinstance(parts, list):
+        return None
+    for p in parts:
         txt = p.get("text") if isinstance(p, dict) else None
         if isinstance(txt, str) and "Conversation ID:" in txt:
             m = _CONV_ID_RE.search(txt)
@@ -563,12 +577,52 @@ INPAGE_REFRESH_JS = r"""(cfg) => {
 }"""
 
 
+class AuthSignedOutError(RuntimeError):
+    """Raised when the connector browser is signed out or timed out waiting for auth."""
+
+
+SIGNED_OUT_FAILFAST_S = 10.0  # grace period for transient SSO bounce before failing fast
+SIGNED_OUT_RECOVERY_INITIAL_S = 15.0  # first bounded goto(APP_URL) attempt after signed_out
+SIGNED_OUT_RECOVERY_BACKOFF_S = 300.0  # subsequent bounded goto(APP_URL) cadence while signed_out
+
+
+def _safe_url_label(url):
+    try:
+        p = urllib.parse.urlsplit(str(url or ""))
+        return f"{p.scheme}://{p.netloc}{p.path}" if p.netloc else (p.path or "<empty>")
+    except Exception:
+        return "<invalid-url>"
+
+
 class Auth:
     """Owns the Playwright thread; hands out fresh request headers."""
 
+    headers = None
+    key = None
+    cookie = None
+    signed_out_since = None
+    _lock_init = threading.Lock()
+
+    @property
+    def _lock(self):
+        lock = self.__dict__.get("_lock_obj")
+        if lock is None:
+            with Auth._lock_init:
+                lock = self.__dict__.get("_lock_obj")
+                if lock is None:
+                    lock = threading.Lock()
+                    self.__dict__["_lock_obj"] = lock
+        return lock
+
+    @_lock.setter
+    def _lock(self, value):
+        self.__dict__["_lock_obj"] = value
+
     def __init__(self, headless=True):
         self.headless = headless
+        self._lock = threading.Lock()
         self.headers, self.key, self.cookie = None, None, None
+        self.signed_out_since = None
         self.ready = threading.Event()
         self.cmds = queue.Queue()
         threading.Thread(target=self._run, daemon=True).start()
@@ -663,22 +717,24 @@ class Auth:
 
         def on_req(req):
             if "discoveryengine" in req.url and "authorization" in req.headers:
-                old = (self.headers or {}).get("authorization")
-                old_srv = (self.headers or {}).get("x-server-token")
-                self.headers = {k: v for k, v in req.headers.items() if k in KEEP}
-                m = re.search(r"[?&]key=([^&]+)", req.url)
-                self.key = m.group(1) if m else self.key
-                # new headers: a changed token, or the first ones after a reload asked for by a 401 (the page's own
-                # polls resend the same token and aren't news). Requests that got a 401 on older ones retry with these.
-                changed = (self.headers.get("authorization") != old
-                           or self.headers.get("x-server-token") != old_srv)
-                if changed or self.reloading:
-                    self.reloading = False
-                    waiting_fresh[0] = False
-                    self.gen += 1
-                    cookie_dirty[0] = True
-                if not waiting_fresh[0]:
-                    self.ready.set()
+                with self._lock:
+                    old = (self.headers or {}).get("authorization")
+                    old_srv = (self.headers or {}).get("x-server-token")
+                    self.headers = {k: v for k, v in req.headers.items() if k in KEEP}
+                    m = re.search(r"[?&]key=([^&]+)", req.url)
+                    self.key = m.group(1) if m else self.key
+                    # new headers: a changed token, or the first ones after a reload asked for by a 401 (the page's own
+                    # polls resend the same token and aren't news). Requests that got a 401 on older ones retry with these.
+                    changed = (self.headers.get("authorization") != old
+                               or self.headers.get("x-server-token") != old_srv)
+                    if changed or self.reloading:
+                        self.reloading = False
+                        waiting_fresh[0] = False
+                        self.gen += 1
+                        cookie_dirty[0] = True
+                    if not waiting_fresh[0]:
+                        self.signed_out_since = None
+                        self.ready.set()
 
         page.on("request", on_req)
         if hasattr(page, "route"):
@@ -688,6 +744,8 @@ class Auth:
                 page.on("framenavigated", lambda f: f == page.main_frame and cookie_dirty.__setitem__(0, True))
         page.goto(APP_URL)
         last, seen, reloaded = time.time(), False, -1
+        next_recovery_at = None
+        was_signed_out = False
         while True:
             cmds = []  # all queued at once: a burst of stale refreshes must not cost 0.5 s each
             while True:
@@ -705,21 +763,30 @@ class Auth:
             # ("refresh", gen): a 401/403 on headers of that generation. 20 requests hitting one expired token need
             # one reload, not 20: newer headers are the fix, and a reload already started for these headers is still
             # loading (if it never sends new ones, `stuck` reloads again)
-            cmd = "refresh" if any(c[1] >= self.gen and c[1] > reloaded for c in cmds if isinstance(c, tuple)) else None
+            with self._lock:
+                cur_gen = self.gen
+            cmd = "refresh" if any(c[1] >= cur_gen and c[1] > reloaded for c in cmds if isinstance(c, tuple)) else None
             # after a 401 the headers are cleared until the page sends new ones; if it doesn't, reload again
             stuck = not self.ready.is_set() and page.url.startswith(APP_HOST) and time.time() - last > 30
+            scheduled = time.time() - last > 1800
             # Try a fast in-page auth refresh every 30 min or on 401; fall back to full page.reload() after 1.5 s
-            if cmd == "refresh" or stuck or time.time() - last > 1800:
+            if cmd == "refresh" or stuck or scheduled:
+                reason = "401/403" if cmd == "refresh" else ("stuck" if stuck else "scheduled_30m")
                 can_inpage = not stuck and bool(self.headers and self.key) and page.url.startswith(APP_HOST)
                 if cmd == "refresh":  # the headers we have are bad, so requests wait for new ones
                     self.ready.clear()
-                    reloaded = self.gen
+                    reloaded = cur_gen
                     waiting_fresh[0] = True
                 # the scheduled refresh keeps serving the current (still valid) headers: clearing them here used to
                 # hold every request until the page came back, up to 90 s if the reload was slow
-                if not (can_inpage and self._refresh_in_page(page)):
+                inpage_ok = bool(can_inpage and self._refresh_in_page(page))
+                if inpage_ok:
+                    log(f"auth refresh ({reason}): in-page refresh succeeded (gen={self.gen})")
+                else:
+                    log(f"auth refresh ({reason}): falling back to page.reload() from {_safe_url_label(page.url)}")
                     if cmd == "refresh" or waiting_fresh[0]:
-                        self.reloading = True
+                        with self._lock:
+                            self.reloading = True
                     try:
                         page.reload(wait_until="domcontentloaded", timeout=30000)
                     except TypeError:
@@ -729,12 +796,44 @@ class Auth:
             page.wait_for_timeout(250)
             if cookie_dirty[0] or not self.cookie:
                 cookie_dirty[0] = False
-                self.cookie = "; ".join(f"{c['name']}={c['value']}" for c in ctx.cookies(API))
+                new_cookie = "; ".join(f"{c['name']}={c['value']}" for c in ctx.cookies(API))
+                with self._lock:
+                    self.cookie = new_cookie
             if not page.url.startswith(APP_HOST):  # bounced to Google/Purdue SSO: session expired
+                now_mono = time.monotonic()
                 self.ready.clear()
+                with self._lock:
+                    if self.signed_out_since is None:
+                        self.signed_out_since = now_mono
                 with INFLIGHT_LOCK:
                     STATE["status"] = "signed_out"
+                if not was_signed_out:
+                    was_signed_out = True
+                    next_recovery_at = now_mono + SIGNED_OUT_RECOVERY_INITIAL_S
+                    log(f"auth status -> signed_out (redirected to {_safe_url_label(page.url)})")
+                elif next_recovery_at is not None and now_mono >= next_recovery_at:
+                    next_recovery_at = now_mono + SIGNED_OUT_RECOVERY_BACKOFF_S
+                    log(f"auth recovery: attempting bounded navigation back to APP_URL from {_safe_url_label(page.url)}")
+                    try:
+                        with self._lock:
+                            self.reloading = True
+                        page.goto(APP_URL, wait_until="domcontentloaded", timeout=30000)
+                    except TypeError:
+                        try:
+                            page.goto(APP_URL)
+                        except Exception as exc:
+                            log(f"auth recovery navigation failed: {exc}")
+                    except Exception as exc:
+                        log(f"auth recovery navigation failed: {exc}")
+                    cookie_dirty[0] = True
+                    last = time.time()
             elif self.ready.is_set():
+                if was_signed_out:
+                    was_signed_out = False
+                    next_recovery_at = None
+                    log(f"auth status -> ready (recovered at {_safe_url_label(page.url)})")
+                with self._lock:
+                    self.signed_out_since = None
                 with INFLIGHT_LOCK:
                     STATE["status"] = "ready" if STATE["status"] in ("starting", "signed_out", "error") else STATE["status"]
                 if not seen:
@@ -747,32 +846,55 @@ class Auth:
                     except Exception:
                         pass
 
-    def get(self, timeout=90):
+    def is_signed_out(self):
+        with self._lock:
+            return self.signed_out_since is not None
+
+    def get_with_gen(self, timeout=90):
+        return self.get(timeout=timeout, with_gen=True)
+
+    def get(self, timeout=90, with_gen=False):
         deadline = time.monotonic() + timeout
         while not self.ready.is_set():
             if STATE["status"] == "error":
                 raise RuntimeError(f"Connector browser unavailable. Run python gemproxy.py browser-check {BROWSER}.")
+            if STATE["status"] == "signed_out":
+                with self._lock:
+                    since = self.signed_out_since
+                if since is not None and (time.monotonic() - since) >= SIGNED_OUT_FAILFAST_S:
+                    raise AuthSignedOutError("Not signed in to Gemini Enterprise. Use the tray icon -> Sign in "
+                                             "(or run: python gemproxy.py login)")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise RuntimeError("Not signed in to Gemini Enterprise. Use the tray icon -> Sign in "
-                                   "(or run: python gemproxy.py login)")
+                raise AuthSignedOutError("Not signed in to Gemini Enterprise. Use the tray icon -> Sign in "
+                                         "(or run: python gemproxy.py login)")
             self.ready.wait(min(remaining, 0.5))
-        while not self.cookie:
+        while True:
+            with self._lock:
+                headers, cookie, key, gen = self.headers, self.cookie, self.key, self.gen
+            if headers and cookie:
+                snap = {**headers, "cookie": cookie}
+                return (snap, key, gen) if with_gen else (snap, key)
             if time.monotonic() >= deadline:
                 raise RuntimeError("Browser session did not become ready")
             time.sleep(0.2)
-        return {**self.headers, "cookie": self.cookie}, self.key
 
     gen = 0  # bumped each time the page sends new auth headers
     reloading = False  # a 401's reload is in flight: its first headers count as new even if the token is the same
 
     def refresh(self, gen):
         """Headers of generation `gen` got a 401/403: wait (up to 60 s) for newer ones, reloading the page once."""
-        if self.gen > gen:  # another request's reload already brought new headers
+        with self._lock:
+            if self.gen > gen:  # another request's reload already brought new headers
+                return
+        if STATE["status"] in ("error", "signed_out"):
             return
         self.cmds.put(("refresh", gen))
         end = time.monotonic() + 60
-        while self.gen <= gen and time.monotonic() < end and STATE["status"] not in ("error", "signed_out"):
+        while time.monotonic() < end and STATE["status"] not in ("error", "signed_out"):
+            with self._lock:
+                if self.gen > gen:
+                    return
             time.sleep(0.2)
 
 
@@ -994,9 +1116,18 @@ class HTTPPool:
 HTTP_POOL = HTTPPool()
 
 
-def call(method, body, stream=False, _retry=True, timeout=None):
+def _auth_get_with_gen():
+    if AUTH is None:
+        raise RuntimeError("Connector browser auth is not initialized.")
+    fn = getattr(AUTH, "get_with_gen", None)
+    if callable(fn):
+        return fn()
     headers, key = AUTH.get()
-    gen = AUTH.gen  # read after: if newer headers land in between, a 401 costs one extra reload, never a skipped one
+    return headers, key, getattr(AUTH, "gen", 0)
+
+
+def call(method, body, stream=False, _retry=True, timeout=None):
+    headers, key, gen = _auth_get_with_gen()
     headers.update({"content-type": "application/json", "origin": "https://vertexaisearch.cloud.google.com",
                     "referer": APP_HOST})
     payload = json.dumps(body, separators=(",", ":")).encode()
@@ -1006,7 +1137,7 @@ def call(method, body, stream=False, _retry=True, timeout=None):
         res = HTTP_POOL.request("POST", f"{API}/{method}?key={key}", payload, headers,
                                 timeout=(timeout if timeout is not None else STALL) if stream else 1800, stream=stream)
     except urllib.error.HTTPError as e:
-        if e.code in (401, 403) and _retry:
+        if e.code in (401, 403) and _retry and AUTH is not None:
             AUTH.refresh(gen)
             return call(method, body, stream, False, timeout=timeout)
         raise RuntimeError(f"{method} {e.code}: {e.read()[:500].decode(errors='replace')}")
@@ -1136,8 +1267,7 @@ def list_sessions():
 
 def upload(session, name, data, mime):
     """Attach a file to a web session the way the web app does (resumable upload); returns its fileId."""
-    headers, key = AUTH.get()
-    gen = getattr(AUTH, "gen", 0)
+    headers, key, gen = _auth_get_with_gen()
     try:
         return _upload(session, name, data, mime, headers, key)
     except urllib.error.HTTPError as e:
@@ -1247,7 +1377,7 @@ def assist(prompt, model=None, files=(), session=None, keep=False, out=None, kno
                 return upload_fn(name, *f)
             except urllib.error.HTTPError as e:  # refused (type/size): skip this file, don't fail the step
                 if e.code in (401, 403):
-                    if again:  # expired sign-in: reload it like call() does, then try once more
+                    if again and AUTH is not None:  # expired sign-in: reload it like call() does, then try once more
                         AUTH.refresh(getattr(e, "auth_gen", 0))  # gen of the headers that failed: one reload per token
                         return up(f, False)
                     raise
@@ -1446,6 +1576,8 @@ def delete_session(name):
         if name not in CREATED:  # never touch the user's own chats, whatever a bug passes in
             log(f"refused to delete a chat the connector didn't create: {name}")
             return
+    if STATE.get("status") in ("signed_out", "error") or (AUTH is not None and callable(getattr(AUTH, "is_signed_out", None)) and AUTH.is_signed_out()):
+        return  # avoid 90s thread pile-up and log spam while signed out
     try:
         call("widgetDeleteSession", {"configId": CID, "additionalParams": {"token": "-"},
                                      "deleteSessionRequest": {"name": name}})
@@ -2127,6 +2259,8 @@ def reply_digest(reply):
     """Match the delivered turn, ignoring only metadata added by the ACP client."""
     parts = []
     for part in reply.get("parts", []):
+        if part.get("thought"):
+            continue
         if "functionCall" in part:
             part = dict(part)
             part.pop("thoughtSignature", None)
@@ -2536,6 +2670,8 @@ def reuse(body, model, keys=None, summary=None):
         _t_req = getattr(TIMING, "request", None)
         if _t_req is not None:
             _t_req.setdefault("prep_done", time.perf_counter())
+            if _t_req.get("on_upstream"):
+                _t_req["on_upstream"]()
         _write_debug(HERE / "last_prompt.txt", delta)
         delta_file_tokens = sum(_estimate_file_tokens(f[1], f[2]) for f in files if f[0] not in prior_names)
         if files and prior_file_tokens + delta_file_tokens >= SESSION_FILE_TOKEN_LIMIT:
@@ -2615,16 +2751,23 @@ def reuse(body, model, keys=None, summary=None):
                     text, o = text2, o2
                 elif t_req is not None and snap_th is not None:
                     t_req["thought_chars"], t_req["billed_model"] = snap_th
-            except (ClientGone, RequestDeadline):
+            except (ClientGone, RequestDeadline, AuthSignedOutError):
                 raise
             except Exception as ex:
                 if t_req is not None and snap_th is not None:
                     t_req["thought_chars"], t_req["billed_model"] = snap_th
                 log(f"{model}: missing-file retry in reused chat failed ({ex}); keeping first reply")
     except Exception as ex:  # network, auth, expired chat: the fresh path has its own retries
+        if isinstance(ex, AuthSignedOutError) and not preserved and e.get("key") is not None:
+            with SESS_LOCK:
+                if e["key"] not in SESSIONS:
+                    SESSIONS[e["key"]] = e
+                    if e.get("compact_key") is not None:
+                        COMPACT_SESSIONS[e["compact_key"]] = e
+                    preserved = True
         if keep_session and not preserved:
             discard(e["session"])
-        if isinstance(ex, (ClientGone, RequestDeadline)):  # a fresh chat would stop the same way
+        if isinstance(ex, (ClientGone, RequestDeadline, AuthSignedOutError)):  # a fresh chat would stop the same way
             raise
         set_fresh_reason(f"reuse_error:{type(ex).__name__}", overwrite=True)
         log(f"{model}: reused chat failed ({ex}); sending the full prompt")
@@ -3039,8 +3182,8 @@ def pick_half(pool, stops, ok, check, extra, h1, h2):
             return h1, extra + h2
         if f1.done() and f2.done():  # neither answered: a failure goes up as before; else (stopped) keep both out
             errs = [f.exception() for f in (f1, f2) if f.exception()]
-            for e in errs:  # the client leaving or the step's deadline outranks a server error
-                if isinstance(e, (ClientGone, RequestDeadline)):
+            for e in errs:  # the client leaving, signed-out, or the step's deadline outranks a server error
+                if isinstance(e, (ClientGone, RequestDeadline, AuthSignedOutError)):
                     raise e
             if errs:
                 raise errs[0]
@@ -3118,7 +3261,7 @@ def doctor(body, model, rounds=3, gone=lambda: False, info=None):
                 BAD.update(out_hash(body["contents"][ci]["parts"][pi]) for ci, pi in found)
                 BAD_FILE.write_text(json.dumps(sorted(BAD)))
             return text
-    except (ClientGone, RequestDeadline):
+    except (ClientGone, RequestDeadline, AuthSignedOutError):
         raise
     except Exception as e:  # network or auth trouble mid-search: fall back to the usual note, don't fail the step
         log(f"{model}: doctor stopped: {e}")
@@ -3642,7 +3785,12 @@ _TASK_MSG_RE = re.compile(
 
 
 def _clean_turn0_text(contents):
-    first = "\n".join(p.get("text", "") for p in contents[0].get("parts", []) if isinstance(p.get("text"), str))
+    if not isinstance(contents, list) or not contents or not isinstance(contents[0], dict):
+        return ""
+    parts = contents[0].get("parts")
+    if not isinstance(parts, list):
+        return ""
+    first = "\n".join(p.get("text", "") for p in parts if isinstance(p, dict) and isinstance(p.get("text"), str))
     return INLINE_CODE.sub("", _FENCED_BLOCK_RE.sub("", CONTEXT_SUMMARY_TAG.sub("", first)))
 
 
@@ -3746,7 +3894,7 @@ def ask_in_chat(note, model, kept, body):
     try:
         text = strip_web_artifacts("".join(assist(note.strip(), model, session=kept["session"], keep=True, out=o,
                                                   known_ids=known_ids)))
-    except (ClientGone, RequestDeadline):  # out of time: the caller keeps the first reply and its chat
+    except (ClientGone, RequestDeadline, AuthSignedOutError):  # out of time or signed out: keep first reply / fail fast
         raise
     except Exception as e:
         log(f"{model}: asking again in the same chat failed ({e})")
@@ -4493,6 +4641,76 @@ class ProseStreamer:
 
 
 _REAL_ASSIST = assist
+EARLY_THOUGHT_TEXT = "Waiting for Gemini Enterprise..."
+
+
+def _early_thought_delay():
+    env = os.environ.get("GEMPROXY_EARLY_THOUGHT_DELAY_S")
+    if env is not None:
+        try:
+            return max(0.0, float(env))
+        except ValueError:
+            return 0.0
+    try:
+        return max(0.0, float(load_config().get("early_thought_delay_s", 0.0) or 0.0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _is_loopback_host(host):
+    h = str(host or "").strip().lower()
+    return h in ("127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1")
+
+
+def _validate_bind_config(cfg):
+    bind_host = str(cfg.get("bind_host") or "127.0.0.1").strip()
+    token = cfg.get("relay_token")
+    if not _is_loopback_host(bind_host):
+        if not isinstance(token, str) or len(token.strip()) < 24:
+            raise RuntimeError(
+                f"Refusing to bind non-loopback address {bind_host!r} without relay_token (>= 24 chars). "
+                "Run: python gemproxy.py relay-init"
+            )
+    return bind_host
+
+
+_CONC_LOCK = threading.Lock()
+_CONC_COND = threading.Condition(_CONC_LOCK)
+_CONC_ACTIVE = 0
+_CONC_QUEUED = 0
+
+
+def _acquire_concurrency_slot(limit, max_wait_s, gone_fn):
+    global _CONC_ACTIVE, _CONC_QUEUED
+    if not limit or limit <= 0:
+        return True
+    deadline = time.monotonic() + max(0.0, float(max_wait_s or 0.0))
+    with _CONC_COND:
+        if _CONC_ACTIVE < limit:
+            _CONC_ACTIVE += 1
+            return True
+        _CONC_QUEUED += 1
+        try:
+            while _CONC_ACTIVE >= limit:
+                if gone_fn():
+                    raise ClientGone("client disconnected while queued")
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return False
+                _CONC_COND.wait(min(rem, 0.25))
+            _CONC_ACTIVE += 1
+            return True
+        finally:
+            _CONC_QUEUED -= 1
+
+
+def _release_concurrency_slot(acquired):
+    global _CONC_ACTIVE
+    if not acquired:
+        return
+    with _CONC_COND:
+        _CONC_ACTIVE = max(0, _CONC_ACTIVE - 1)
+        _CONC_COND.notify()
 
 
 class H(BaseHTTPRequestHandler):
@@ -4509,11 +4727,185 @@ class H(BaseHTTPRequestHandler):
         except ConnectionError:  # clients (agy) drop idle keep-alive sockets; not an error
             pass
 
-    def send_json(self, code, obj):
+    def _cfg(self):
+        ov = getattr(getattr(self, "server", None), "cfg_override", None)
+        return ov if isinstance(ov, dict) else load_config()
+
+    def _is_relay_mode(self):
+        pinned = getattr(getattr(self, "server", None), "relay_mode", None)
+        if pinned is not None:
+            return bool(pinned)
+        return bool(self._cfg().get("upstream_url"))
+
+    def _listen_port(self):
+        addr = getattr(getattr(self, "server", None), "server_address", None)
+        return addr[1] if isinstance(addr, tuple) and len(addr) >= 2 else PORT
+
+    _PROXY_HEADERS = (
+        "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto",
+        "forwarded", "tailscale-user-login", "tailscale-headers-info",
+    )
+
+    def _is_loopback(self):
+        addr = self.client_address[0] if getattr(self, "client_address", None) else ""
+        return _is_loopback_host(addr) and not any(self.headers.get(h) for h in self._PROXY_HEADERS)
+
+    def _check_remote_auth(self):
+        if self._is_loopback():
+            return True
+        token = str(self._cfg().get("relay_token") or "").strip()
+        if len(token) < 24:
+            self.close_connection = True
+            self.send_json(401, {"error": {"code": 401, "message": "remote auth not configured",
+                                           "status": "UNAUTHENTICATED"}})
+            return False
+        auth_hdr = self.headers.get("authorization") or ""
+        cand = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+        if not cand:
+            cand = (self.headers.get("x-goog-api-key") or "").strip()
+        if not cand or not hmac.compare_digest(cand, token):
+            self.close_connection = True
+            self.send_json(401, {"error": {"code": 401, "message": "invalid or missing relay token",
+                                           "status": "UNAUTHENTICATED"}})
+            return False
+        return True
+
+    def _require_loopback_admin(self):
+        if self._is_loopback():
+            return True
+        self.close_connection = True
+        self.send_json(403, {"error": {"code": 403, "message": "admin endpoint is loopback-only",
+                                       "status": "PERMISSION_DENIED"}})
+        return False
+
+    def _relay_request(self, method, raw_body=b"", timeout=None):
+        if self.headers.get("x-gemproxy-relay-hop"):
+            self.close_connection = True
+            self.send_json(502, {"error": {"code": 502, "message": "relay loop detected (upstream_url points to a relay)",
+                                           "status": "FAILED_PRECONDITION"}})
+            return
+        cfg = self._cfg()
+        listen_port = self._listen_port()
+        upstream = str(cfg.get("upstream_url") or "").strip().rstrip("/")
+        token = str(cfg.get("relay_token") or "").strip()
+        parsed = urllib.parse.urlsplit(upstream)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            self.send_json(502, {"error": {"code": 502, "message": f"invalid upstream_url: {upstream!r}",
+                                           "status": "UNAVAILABLE"}})
+            return
+        base_path = parsed.path.rstrip("/")
+        req_path = base_path + self.path
+        is_health = self.path.split("?")[0].rstrip("/") in ("", "/health")
+        is_inflight = self.path.split("?")[0].startswith("/inflight/")
+        track_busy = not is_health and not is_inflight
+        req_timeout = timeout if timeout is not None else (5.0 if (is_health or is_inflight) else STALL)
+        hdrs = {"X-Gemproxy-Relay-Hop": "1"}
+        if token:
+            hdrs["Authorization"] = f"Bearer {token}"
+        ct = self.headers.get("content-type")
+        if ct:
+            hdrs["Content-Type"] = ct
+        if raw_body:
+            hdrs["Content-Length"] = str(len(raw_body))
+        conn = None
+        headers_sent = False
+        resp_is_sse = False
+        if track_busy:
+            with INFLIGHT_LOCK:
+                STATE["busy"] += 1
+        try:
+            conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+            conn = conn_cls(parsed.hostname, parsed.port, timeout=req_timeout)
+            conn.request(method, req_path, body=raw_body if method == "POST" else None, headers=hdrs)
+            resp = conn.getresponse()
+            if is_health:
+                data = resp.read()
+                if resp.status == 200:
+                    try:
+                        obj = json.loads(data.decode("utf-8", "replace"))
+                        if isinstance(obj, dict):
+                            obj.update(mode="relay", upstream=upstream, port=listen_port)
+                            return self.send_json(200, obj)
+                    except ValueError:
+                        pass
+                return self.send_json(200, {
+                    "status": "error", "mode": "relay", "upstream": upstream, "port": listen_port, "version": VERSION,
+                    "last_error": f"upstream /health returned HTTP {resp.status}",
+                })
+            resp_ct = resp.getheader("content-type", "application/octet-stream")
+            resp_is_sse = "text/event-stream" in resp_ct.lower()
+            is_stream = resp_is_sse or resp.chunked
+            if is_stream:
+                self.send_response(resp.status)
+                self.send_header("content-type", resp_ct)
+                self.send_header("cache-control", "no-cache")
+                self.send_header("transfer-encoding", "chunked")
+                self.end_headers()
+                headers_sent = True
+                while True:
+                    chunk = resp.read1(8192) if hasattr(resp, "read1") else resp.read(8192)
+                    if not chunk:
+                        break
+                    self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                    self.wfile.flush()
+                if not resp.chunked and getattr(resp, "length", 0):
+                    raise http.client.IncompleteRead(b"", resp.length)
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            else:
+                data = resp.read()
+                self.send_response(resp.status)
+                self.send_header("content-type", resp_ct)
+                self.send_header("content-length", str(len(data)))
+                ra = resp.getheader("retry-after")
+                if ra:
+                    self.send_header("retry-after", ra)
+                self.end_headers()
+                headers_sent = True
+                self.wfile.write(data)
+        except (OSError, http.client.HTTPException) as exc:
+            if headers_sent:
+                if resp_is_sse:
+                    try:
+                        err_obj = {"error": {"code": 502, "message": f"upstream_stream_error: {exc}",
+                                             "status": "UNAVAILABLE"}}
+                        raw_frame = f"\r\n\r\ndata: {json.dumps(err_obj)}\r\n\r\n".encode("utf-8")
+                        self.wfile.write(f"{len(raw_frame):x}\r\n".encode("ascii") + raw_frame + b"\r\n0\r\n\r\n")
+                        self.wfile.flush()
+                    except OSError:
+                        pass
+                self.close_connection = True
+                return
+            if is_health:
+                return self.send_json(200, {
+                    "status": "error", "mode": "relay", "upstream": upstream, "port": listen_port, "version": VERSION,
+                    "last_error": f"upstream unreachable: {exc}",
+                })
+            try:
+                self.send_json(502, {"error": {"code": 502, "message": f"upstream_unreachable: {exc}",
+                                               "status": "UNAVAILABLE"}})
+            except OSError:
+                self.close_connection = True
+        finally:
+            if track_busy:
+                with INFLIGHT_LOCK:
+                    STATE["busy"] = max(0, STATE["busy"] - 1)
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def send_json(self, code, obj, extra_headers=None):
         b = json.dumps(obj).encode()
         self.send_response(code)
         self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(b)))
+        if extra_headers:
+            for hk, hv in extra_headers.items():
+                self.send_header(hk, str(hv))
+        if self.close_connection:
+            self.send_header("connection", "close")
         self.end_headers()
         self.wfile.write(b)
 
@@ -4521,14 +4913,17 @@ class H(BaseHTTPRequestHandler):
         """Web pages can POST to localhost (e.g. /shutdown, or prompts on the user's account). Agy, T3
         and the tray never send these headers; browsers always do on cross-site requests."""
         if self.headers.get("origin") or self.headers.get("sec-fetch-site") not in (None, "none"):
+            self.close_connection = True
             self.send_json(403, {"error": {"code": 403, "message": "browser requests are not allowed",
                                            "status": "PERMISSION_DENIED"}})
             return True
         return False
 
     def do_GET(self):
-        if self.from_browser():
+        if self.from_browser() or not self._check_remote_auth():
             return
+        if self._is_relay_mode():
+            return self._relay_request("GET")
         path = self.path.split("?")[0].rstrip("/")
         if path.startswith("/inflight/"):
             return self.send_json(200, inflight_detail(path[10:]))
@@ -4564,13 +4959,23 @@ class H(BaseHTTPRequestHandler):
                     SESS_LOCK.release()
             else:
                 warm_sessions = _LAST_WARM_SESSIONS
-            return self.send_json(200, {
+            max_conc = int(self._cfg().get("max_concurrent_requests", 0) or 0)
+            with _CONC_LOCK:
+                queued_n = _CONC_QUEUED
+            health = {
                 **state, **usage, **conv_snap,
                 "warm_sessions": warm_sessions,
+                "queued": queued_n,
+                "max_concurrent": max_conc,
+                "backpressure": bool(queued_n > 0 or (max_conc > 0 and state.get("busy", 0) >= max_conc)),
                 "version": VERSION,
                 "uptime": int(time.time() - state["started"]),
-                "port": PORT, "app_url": APP_URL, "dir": str(HERE),
-            })
+                "port": self._listen_port(), "app_url": APP_URL, "dir": str(HERE),
+            }
+            if not self._is_loopback():
+                health.pop("dir", None)
+                health.pop("app_url", None)
+            return self.send_json(200, health)
         info = lambda k: {"name": f"models/{k}", "displayName": MODELS[k], "baseModelId": k,
                           "inputTokenLimit": int(load_config()["context_tokens"]), "outputTokenLimit": 65536,
                           "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]}
@@ -4582,10 +4987,12 @@ class H(BaseHTTPRequestHandler):
         self.send_json(404, {"error": {"code": 404, "message": f"not found: {path}", "status": "NOT_FOUND"}})
 
     def do_POST(self):
-        if self.from_browser():
+        if self.from_browser() or not self._check_remote_auth():
             return
         path, _, query = self.path.partition("?")
         if path == "/shutdown":
+            if not self._require_loopback_admin():
+                return
             qs = urllib.parse.parse_qs(query)
             force = (qs.get("force") or [""])[0].lower() in ("1", "true", "yes")
             if not force:
@@ -4612,12 +5019,16 @@ class H(BaseHTTPRequestHandler):
                         "active_tool_calls": active_tc,
                     })
             self.send_json(200, {"ok": True})
+            is_relay = self._is_relay_mode()
             def _stop():
                 time.sleep(0.15)
-                save_sessions_state()
+                if not is_relay:
+                    save_sessions_state()
                 if SESSION_POOL is not None:
                     SESSION_POOL.shutdown(timeout=1.5)
                 HTTP_POOL.clear()
+                if ACCOUNT_LEASE is not None:
+                    ACCOUNT_LEASE.release()
                 os._exit(0)
             threading.Thread(target=_stop, daemon=True).start()
             return
@@ -4625,12 +5036,29 @@ class H(BaseHTTPRequestHandler):
         started = time.perf_counter()
         n = int(self.headers.get("content-length", 0))
         raw = self.rfile.read(n)
-        body = json.loads(raw or b"{}")
+        if path in ("/browser", "/debug/raw"):
+            if not self._require_loopback_admin():
+                return
+            if self._is_relay_mode():
+                return self.send_json(400, {"error": {"code": 400, "message": f"{path} is unavailable in relay mode",
+                                                      "status": "FAILED_PRECONDITION"}})
+        elif self._is_relay_mode():
+            return self._relay_request("POST", raw)
+        try:
+            body = json.loads(raw or b"{}")
+        except ValueError:
+            return self.send_json(400, {"error": {"code": 400, "message": "invalid JSON body", "status": "INVALID_ARGUMENT"}})
+        if not isinstance(body, dict):
+            return self.send_json(400, {"error": {"code": 400, "message": "JSON body must be an object", "status": "INVALID_ARGUMENT"}})
         if path == "/browser":  # tray "Show browser window": swap only the browser, keep serving
+            if AUTH is None:
+                return self.send_json(503, {"error": {"code": 503, "message": "connector browser not initialized", "status": "UNAVAILABLE"}})
             save_config(show_browser=bool(body.get("show")))
             AUTH.cmds.put("show" if body.get("show") else "hide")
             return self.send_json(200, {"ok": True})
         if path == "/debug/raw":  # one raw prompt, no wrapping or retries; for diagnosing policy blocks
+            if AUTH is None:
+                return self.send_json(503, {"error": {"code": 503, "message": "connector browser not initialized", "status": "UNAVAILABLE"}})
             o = {"raw": []} if body.get("full") else None  # "full": also return every streamed object
             text = "".join(assist(body["prompt"], body.get("model"), out=o, tools=body.get("toolsSpec")))
             return self.send_json(200, {"text": text, **({"raw": o["raw"]} if o else {})})
@@ -4641,25 +5069,26 @@ class H(BaseHTTPRequestHandler):
             return self.send_json(200, {"totalTokens": len(json.dumps(body)) // 4})
         if verb not in ("generateContent", "streamGenerateContent"):
             return self.send_json(400, {"error": {"code": 400, "message": f"unsupported {verb}", "status": "INVALID_ARGUMENT"}})
-        norm = web_model(model)
-        if "flash" in model.lower() or norm != model:
-            log(f"remapped {model} -> {norm}")
-            model = norm
-        with INFLIGHT_LOCK:  # handler threads overlap; an unlocked += can lose a count and pin "busy"
-            STATE.update(requests=STATE["requests"] + 1, last_request=time.time(), last_model=model,
-                         busy=STATE["busy"] + 1)
-        tag = re.match(r"/s/([\w-]+)/", path)
-        tag = tag[1] if tag else None
-        cid = _extract_conv_id(body)
-        is_sub = bool(_is_delegated_subagent(body) or _is_native_subagent(body))
-        inflight(tag, 1)
-        _track_conv_start(cid, tag, model, is_sub)
+        req_cfg = self._cfg()
+        max_conc = int(req_cfg.get("max_concurrent_requests", 0) or 0)
+        slot_acquired = False
+        busy_started = False
+        inflight_started = False
+        conv_started = False
+        tag = None
+        cid = None
+        is_sub = False
         stop_kind, resp_tool_calls = "error", 0
         kept = {}
         is_sse = verb == "streamGenerateContent" and "alt=sse" in self.path
         sse_started = False
+        sse_done = False
+        sse_lock = threading.Lock()
+        ack_timer = None
+        summary = False
+        main_step, sent = False, None
 
-        def send_sse_frame(payload):
+        def _write_sse_frame_unlocked(payload):
             nonlocal sse_started
             if client_gone(self.connection):
                 raise ClientGone("client disconnected")
@@ -4677,16 +5106,53 @@ class H(BaseHTTPRequestHandler):
             except OSError as exc:
                 raise ClientGone("client disconnected") from exc
 
+        def send_sse_frame(payload):
+            t = ack_timer
+            if t is not None:
+                t.cancel()
+            with sse_lock:
+                if sse_done:
+                    return
+                _write_sse_frame_unlocked(payload)
+
         prose_streamer = ProseStreamer(lambda _: None)
         prompt, files, full, usage_keys, usage_key_map = None, [], "", (), None
         original = body
         t0 = stream_end = started
-        main_step, sent = False, None
-        timing = TIMING.request = {"attempts": 0, "input_chars": 0, "thought_chars": 0, "attempted_thought_chars": 0,
-                                   "t0": time.monotonic(), "fresh_reason": None,
-                                   "gone": lambda: client_gone(self.connection)}
+        timing = {"attempts": 0, "input_chars": 0, "thought_chars": 0, "attempted_thought_chars": 0,
+                  "t0": time.monotonic(), "fresh_reason": None,
+                  "gone": lambda: client_gone(self.connection)}
         fail = None
         try:
+            if max_conc > 0:
+                slot_acquired = _acquire_concurrency_slot(
+                    max_conc, float(req_cfg.get("max_queue_wait_s", 30.0) or 30.0),
+                    lambda: client_gone(self.connection),
+                )
+                if not slot_acquired:
+                    return self.send_json(
+                        503,
+                        {"error": {"code": 503, "message": f"connector busy (max_concurrent_requests={max_conc})",
+                                    "status": "UNAVAILABLE"}},
+                        extra_headers={"Retry-After": "5"},
+                    )
+            norm = web_model(model)
+            if "flash" in model.lower() or norm != model:
+                log(f"remapped {model} -> {norm}")
+                model = norm
+            with INFLIGHT_LOCK:  # handler threads overlap; an unlocked += can lose a count and pin "busy"
+                STATE.update(requests=STATE["requests"] + 1, last_request=time.time(), last_model=model,
+                             busy=STATE["busy"] + 1)
+            busy_started = True
+            tag_m = re.match(r"/s/([\w-]+)/", path)
+            tag = tag_m[1] if tag_m else None
+            cid = _extract_conv_id(body)
+            is_sub = bool(_is_delegated_subagent(body) or _is_native_subagent(body))
+            inflight(tag, 1)
+            inflight_started = True
+            _track_conv_start(cid, tag, model, is_sub)
+            conv_started = True
+            TIMING.request = timing
             incoming = body
             body = strip_bad(body)
             summary = is_compaction(body)
@@ -4793,6 +5259,35 @@ class H(BaseHTTPRequestHandler):
                                 raise
                             limit = min(limit, SAFE_SIZE, int(len(q) * 0.7))
 
+                delay_s = _early_thought_delay() if (is_sse and main_step and not summary) else 0.0
+
+                def _arm_ack_timer():
+                    nonlocal ack_timer
+                    if delay_s <= 0.0 or ack_timer is not None:
+                        return
+                    if STATE.get("status") == "signed_out" or (
+                        AUTH is not None and callable(getattr(AUTH, "is_signed_out", None)) and AUTH.is_signed_out()
+                    ):
+                        return
+                    def _emit_early_thought():
+                        with sse_lock:
+                            if sse_started or sse_done:
+                                return
+                            try:
+                                _write_sse_frame_unlocked({
+                                    "candidates": [{
+                                        "content": {"role": "model", "parts": [{"text": EARLY_THOUGHT_TEXT, "thought": True}]},
+                                        "index": 0,
+                                    }]
+                                })
+                            except (OSError, ClientGone):
+                                pass
+                    t = threading.Timer(delay_s, _emit_early_thought)
+                    t.daemon = True
+                    ack_timer = t
+                    t.start()
+
+                timing["on_upstream"] = _arm_ack_timer
                 try:
                     # The size limit is per message, not per chat (reused chats passed 1M chars): a kept chat only
                     # gets the new turns, so try it even when the full prompt would have to be cut.
@@ -4804,6 +5299,7 @@ class H(BaseHTTPRequestHandler):
                     else:  # a cut chat is kept too: the next fresh step would cut the same outputs again
                         prompt, files = build_prompt(body)
                         timing.setdefault("prep_done", time.perf_counter())
+                        _arm_ack_timer()
                         full = prompt
                         text, body, prompt = fresh(body, out=kept if keep else None, built=(prompt, files))
                 except Blocked:  # never end the user's session on a block: withhold the newest output, else explain
@@ -4964,6 +5460,8 @@ class H(BaseHTTPRequestHandler):
             if kept.get("session"):
                 discard(kept["session"])
             if isinstance(e, ClientGone):  # nobody to answer; not an error
+                with sse_lock:
+                    sse_done = True
                 log(f"{model}: client disconnected; stopped working on this request")
                 self.close_connection = True
                 return
@@ -4987,22 +5485,31 @@ class H(BaseHTTPRequestHandler):
                 log(f"upstream error: {e}")
                 fail = {"error": {"code": 502, "message": str(e), "status": "UNAVAILABLE"}}
         finally:
+            if ack_timer is not None:
+                ack_timer.cancel()
+            _release_concurrency_slot(slot_acquired)
             TIMING.request = None
-            with INFLIGHT_LOCK:
-                STATE["busy"] -= 1
-            inflight(tag, -1)  # before replying, so the T3 shim's keepalive stops even if the reply write stalls
-            _track_conv_end(cid, tag, model, is_sub, stop_kind, tool_calls=resp_tool_calls,
-                            is_side_call=(not main_step and not summary))
+            if busy_started:
+                with INFLIGHT_LOCK:
+                    STATE["busy"] -= 1
+            if inflight_started:
+                inflight(tag, -1)  # before replying, so the T3 shim's keepalive stops even if the reply write stalls
+            if conv_started:
+                _track_conv_end(cid, tag, model, is_sub, stop_kind, tool_calls=resp_tool_calls,
+                                is_side_call=(not main_step and not summary))
         if fail:
-            if sse_started:
-                try:
-                    send_sse_frame(fail)
-                    self.wfile.write(b"0\r\n\r\n")
-                    self.wfile.flush()
-                except (OSError, ClientGone):
-                    pass
-                self.close_connection = True
-                return
+            with sse_lock:
+                sse_done = True
+                already_sse = sse_started
+                if already_sse:
+                    try:
+                        _write_sse_frame_unlocked(fail)
+                        self.wfile.write(b"0\r\n\r\n")
+                        self.wfile.flush()
+                    except (OSError, ClientGone):
+                        pass
+                    self.close_connection = True
+                    return
             return self.send_json(502, fail)
         parts = out["candidates"][0]["content"]["parts"]
         finished = time.perf_counter()
@@ -5025,27 +5532,30 @@ class H(BaseHTTPRequestHandler):
             + (f" fresh_reason={timing['fresh_reason']}" if not sent and timing.get("fresh_reason") else ""))
         if verb == "generateContent":
             return self.send_json(200, out)
-        if sse_started:
-            if prose_streamer.emitted_text and parts and "text" in parts[0]:
-                emitted = prose_streamer.emitted_text
-                final_txt = parts[0]["text"]
-                if final_txt.startswith(emitted):
-                    rem = final_txt[len(emitted):]
-                elif final_txt in emitted:
-                    rem = ""
-                else:
-                    max_k = min(len(emitted), len(final_txt))
-                    ov = next((k for k in range(max_k, 0, -1) if emitted.endswith(final_txt[:k])), 0)
-                    rem = final_txt[ov:]
-                tail_parts = ([{"text": rem}] if rem else []) + parts[1:]
-                out["candidates"][0]["content"]["parts"] = tail_parts or [{"text": ""}]
-            try:
-                send_sse_frame(out)
-                self.wfile.write(b"0\r\n\r\n")
-                self.wfile.flush()
-            except (OSError, ClientGone):
-                self.close_connection = True
-            return
+        with sse_lock:
+            sse_done = True
+            already_sse = sse_started
+            if already_sse:
+                if prose_streamer.emitted_text and parts and "text" in parts[0]:
+                    emitted = prose_streamer.emitted_text
+                    final_txt = parts[0]["text"]
+                    if final_txt.startswith(emitted):
+                        rem = final_txt[len(emitted):]
+                    elif final_txt in emitted:
+                        rem = ""
+                    else:
+                        max_k = min(len(emitted), len(final_txt))
+                        ov = next((k for k in range(max_k, 0, -1) if emitted.endswith(final_txt[:k])), 0)
+                        rem = final_txt[ov:]
+                    tail_parts = ([{"text": rem}] if rem else []) + parts[1:]
+                    out["candidates"][0]["content"]["parts"] = tail_parts or [{"text": ""}]
+                try:
+                    _write_sse_frame_unlocked(out)
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                except (OSError, ClientGone):
+                    self.close_connection = True
+                return
         sse = "alt=sse" in self.path
         data = (f"data: {json.dumps(out)}\r\n\r\n" if sse else json.dumps([out])).encode()
         self.send_response(200)
@@ -5072,12 +5582,50 @@ FROM_T3 = [(b, a) for a, b in TO_T3[::2]] + [
 
 ACP_PAYLOAD = {"text", "content", "arguments", "args", "output", "input", "prompt", "data", "rawInput", "rawOutput"}
 FLASH_ID = re.compile(r"^gemini-[\w.-]*flash[\w.-]*$", re.I)
+THOUGHT_SUFFIX_ID = re.compile(r"-(?:low|medium|high|xhigh)$", re.I)
+THOUGHT_SUFFIX_NAME = re.compile(r"\s*\((?:Low|Medium|High|XHigh|Extra)\)$", re.I)
 
 
 def _is_flash_entry(x):
     return isinstance(x, dict) and any(
         isinstance(x.get(k), str) and "flash" in x[k].lower() for k in ("modelId", "value")
     )
+
+
+def _is_thought_option(x):
+    return isinstance(x, dict) and (
+        x.get("id") == "thought_level" or x.get("category") == "thought_level"
+    )
+
+
+def _strip_thought_levels(o):
+    """Remove agy's no-op thought_level picker and -low/-medium/-high/-xhigh model suffixes on agy -> T3."""
+    if isinstance(o, list):
+        out, seen_models = [], set()
+        for x in o:
+            if _is_thought_option(x):
+                continue
+            y = _strip_thought_levels(x)
+            if isinstance(y, dict) and "modelId" in y and isinstance(y["modelId"], str):
+                mid = y["modelId"]
+                if mid in seen_models:
+                    continue
+                seen_models.add(mid)
+            out.append(y)
+        return out
+    if isinstance(o, dict):
+        res = {}
+        for k, v in o.items():
+            if k in ACP_PAYLOAD:
+                res[k] = v
+            elif k in ("modelId", "currentModelId") and isinstance(v, str):
+                res[k] = THOUGHT_SUFFIX_ID.sub("", v)
+            elif k == "name" and isinstance(v, str) and "modelId" in o:
+                res[k] = THOUGHT_SUFFIX_NAME.sub("", v)
+            else:
+                res[k] = _strip_thought_levels(v)
+        return res
+    return o
 
 
 def _drop_hidden(o):
@@ -5120,44 +5668,76 @@ def shim(argv, tag=None):
     import subprocess
     p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     prompts, last_out, out_lock = {}, [time.monotonic()], threading.Lock()  # prompt request id -> sessionId
+    done = threading.Event()
 
     def emit(dst, b):
         with out_lock:
-            dst.write(b)
-            dst.flush()
-            last_out[0] = time.monotonic()
+            if done.is_set():
+                return
+            try:
+                dst.write(b)
+                dst.flush()
+                last_out[0] = time.monotonic()
+            except (OSError, ValueError):
+                pass
 
     def pump(src, dst, pairs, filt):
-        for line in src:
-            s = line.decode("utf-8")
-            if any(a in s for a, _ in pairs) or "flash" in s.lower() or (not filt and "gemini-auto" in s.lower()):
-                try:
-                    o = json.loads(s)
-                    s = json.dumps(_rename(_drop_hidden(o) if filt else o, pairs)) + "\n"
-                except json.JSONDecodeError:
-                    pass
-            if tag and '"session/prompt"' in s or prompts and filt and len(s) < 20000 and ('"stopReason"' in s or '"error"' in s):
-                try:
-                    o = json.loads(s)
-                    if o.get("method") == "session/prompt":
-                        prompts[o["id"]] = o["params"]["sessionId"]
-                    elif filt and "method" not in o:
-                        prompts.pop(o.get("id"), None)
-                except (json.JSONDecodeError, KeyError, TypeError, AttributeError):
-                    pass
-            if filt:  # agy -> T3 shares stdout with keepalive()
-                emit(dst, s.encode("utf-8"))
+        try:
+            for line in src:
+                s = line.decode("utf-8")
+                need_xform = (
+                    any(a in s for a, _ in pairs)
+                    or "flash" in s.lower()
+                    or (not filt and "gemini-auto" in s.lower())
+                    or (filt and ("thought_level" in s or "availableModels" in s or "currentModelId" in s))
+                )
+                if need_xform:
+                    try:
+                        o = json.loads(s)
+                        if filt:
+                            o = _strip_thought_levels(_rename(_drop_hidden(o), pairs))
+                        else:
+                            o = _rename(o, pairs)
+                        s = json.dumps(o) + "\n"
+                    except json.JSONDecodeError:
+                        pass
+                if tag and '"session/prompt"' in s or prompts and filt and len(s) < 20000 and ('"stopReason"' in s or '"error"' in s):
+                    try:
+                        o = json.loads(s)
+                        if o.get("method") == "session/prompt":
+                            prompts[o["id"]] = o["params"]["sessionId"]
+                        elif filt and "method" not in o:
+                            prompts.pop(o.get("id"), None)
+                    except (json.JSONDecodeError, KeyError, TypeError, AttributeError):
+                        pass
+                if filt:  # agy -> T3 shares stdout with keepalive()
+                    emit(dst, s.encode("utf-8"))
+                else:
+                    dst.write(s.encode("utf-8"))
+                    dst.flush()
+        except (OSError, ValueError):
+            pass
+        finally:
+            if filt:
+                with out_lock:
+                    done.set()
+                    try:
+                        dst.flush()
+                    except (OSError, ValueError):
+                        pass
             else:
-                dst.write(s.encode("utf-8"))
-                dst.flush()
-        dst.close()
+                try:
+                    dst.close()
+                except (OSError, ValueError):
+                    pass
 
     def keepalive():
         """While agy waits on a slow Gemini reply (one of this session's connector requests is still in flight),
         tell T3 it is still thinking so T3's 15-minute silence limit doesn't kill a turn that is only waiting."""
-        while p.poll() is None:
-            time.sleep(min(30, KEEPALIVE_S))
-            if not prompts or time.monotonic() - last_out[0] < KEEPALIVE_S:
+        while not done.is_set() and p.poll() is None:
+            if done.wait(min(30, KEEPALIVE_S)):
+                break
+            if done.is_set() or not prompts or time.monotonic() - last_out[0] < KEEPALIVE_S:
                 continue
             try:
                 busy = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{PORT}/inflight/{tag}", timeout=5).read())["busy"]
@@ -5175,7 +5755,13 @@ def shim(argv, tag=None):
     threading.Thread(target=pump, args=(sys.stdin.buffer, p.stdin, FROM_T3, False),
                      daemon=True).start()
     pump(p.stdout, sys.stdout.buffer, TO_T3, True)
-    sys.exit(p.wait())
+    rc = p.wait()
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except (OSError, ValueError):
+            pass
+    os._exit(rc)
 
 
 def _spawn_detached_daemon(here_dir=None):
@@ -5239,9 +5825,126 @@ def agy(args):
             pass
 
 
+# ------------------------------------------------------------------- single-writer lease & relay CLI
+def _lease_dir():
+    override = os.environ.get("GEMPROXY_LEASE_DIR")
+    if override:
+        return Path(override)
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return Path(base) / "EmulatedAntigravity" / ".leases"
+    return Path.home() / ".emulated-antigravity" / ".leases"
+
+
+class _AccountLease:
+    """OS-level non-blocking exclusive file lock preventing two local installs from sharing one account."""
+
+    def __init__(self, key_str, meta=None):
+        self.key_str = str(key_str)
+        self.meta = dict(meta or {})
+        self.path = _lease_dir() / f"{hashlib.sha256(self.key_str.encode('utf-8')).hexdigest()[:16]}.lock"
+        self.meta_path = self.path.with_suffix(".meta.json")
+        self._fp = None
+
+    def acquire(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fp = open(self.path, "a+b")
+        try:
+            fp.seek(0)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(fp.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            fp.close()
+            owner = ""
+            try:
+                owner = self.meta_path.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                pass
+            return False, owner
+        self._fp = fp
+        payload = json.dumps({"pid": os.getpid(), "port": PORT, "dir": str(HERE), "started": time.time(), **self.meta})
+        try:
+            self.meta_path.write_text(payload, encoding="utf-8")
+        except OSError:
+            pass
+        return True, payload
+
+    def release(self):
+        fp, self._fp = self._fp, None
+        if fp is None:
+            return
+        try:
+            fp.seek(0)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(fp.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            try:
+                fp.close()
+            except OSError:
+                pass
+
+
+ACCOUNT_LEASE = None
+
+
+def relay_init():
+    """Generate a high-entropy relay_token on the primary machine and print client setup commands."""
+    token = secrets.token_urlsafe(32)
+    save_config(relay_token=token)
+    print(f"Saved relay_token to {CONFIG}.")
+    print("Next steps:")
+    print(f"  1. Expose primary over Tailscale TLS (recommended): tailscale serve --https=443 http://127.0.0.1:{PORT}")
+    print(f"     (Or bind directly to Tailscale IP: python gemproxy.py set bind_host <100.x.y.z>)")
+    print(f"  2. On each secondary machine, sign out first, then run:")
+    print(f"     python gemproxy.py logout")
+    print(f"     python gemproxy.py relay-connect https://<primary-host>.<tailnet>.ts.net {token}")
+
+
+def relay_connect(upstream_url, token):
+    """Configure this install as a browserless relay forwarding to a primary gemproxy."""
+    upstream = str(upstream_url or "").strip().rstrip("/")
+    parsed = urllib.parse.urlsplit(upstream)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        sys.exit(f"Invalid upstream_url: {upstream!r} (expected http:// or https:// URL)")
+    tok = str(token or "").strip()
+    if len(tok) < 24:
+        sys.exit("Relay token must be at least 24 characters (generated via: python gemproxy.py relay-init).")
+    save_config(upstream_url=upstream, relay_token=tok)
+    if PROFILE.exists():
+        print(f"Warning: local browser profile exists at {PROFILE}. Run `python gemproxy.py logout` to avoid stale sessions.")
+    req = urllib.request.Request(f"{upstream}/health", headers={"Authorization": f"Bearer {tok}"})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            info = json.loads(r.read().decode("utf-8", "replace"))
+        print(f"Connected to primary {upstream} (status={info.get('status')}, account={info.get('account')}).")
+    except Exception as exc:
+        print(f"Saved relay config, but primary health check failed ({exc}). Verify primary is running and reachable.")
+
+
 # ------------------------------------------------------------------- commands
-def login():
+def login(force_primary=False):
     """Visible browser; finishes by itself once the app has loaded with a signed-in session."""
+    cfg = load_config()
+    if cfg.get("upstream_url") and not force_primary:
+        sys.exit(f"This install is configured in relay mode (upstream_url={cfg['upstream_url']}). "
+                 "Sign in on the primary machine only, run 'python gemproxy.py relay-disconnect' first, or pass --force-primary.")
+    lease = None
+    if cfg.get("account_lease", True):
+        lease = _AccountLease(f"{CID}", meta={"cmd": "login"})
+        ok_lease, owner = lease.acquire()
+        if not ok_lease:
+            sys.exit(f"Another local gemproxy instance already owns the session lease for cid={CID} ({owner}). "
+                     "Stop it first, or connect as a relay.")
     if PROFILE.exists():
         lf = PROFILE / ("parent.lock" if BROWSER == "firefox" else "lockfile")
         if lf.exists():
@@ -5282,6 +5985,8 @@ def login():
                 ctx.close()
             except Exception:
                 pass
+            if lease is not None:
+                lease.release()
 
 
 def setup_t3():
@@ -5325,10 +6030,21 @@ def main():
         return agy(sys.argv[2:])
     if sys.stderr is None:  # started windowless (pythonw) by the tray or launcher
         sys.stdout = sys.stderr = open(HERE / "proxy.log", "a", buffering=1, encoding="utf-8")
+    if cmd in ("-h", "--help", "help"):
+        return print(__doc__.strip())
     if cmd == "browser-check":
         return browser_check(sys.argv[2] if len(sys.argv) > 2 else BROWSER)
     if cmd == "login":
-        return login()
+        return login(force_primary="--force-primary" in sys.argv[2:])
+    if cmd == "relay-init":
+        return relay_init()
+    if cmd == "relay-connect":
+        if len(sys.argv) < 4:
+            sys.exit("Usage: python gemproxy.py relay-connect <upstream_url> <relay_token>")
+        return relay_connect(sys.argv[2], sys.argv[3])
+    if cmd == "relay-disconnect":
+        save_config(upstream_url=None)
+        return print("Disconnected relay mode: upstream_url cleared.")
     if cmd == "logout":
         if PROFILE.exists():
             lf = PROFILE / ("parent.lock" if BROWSER == "firefox" else "lockfile")
@@ -5366,28 +6082,80 @@ def main():
         AUTH = Auth()
         print(complete(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else None))
         return
+    if cmd != "serve":
+        sys.exit(f"Unknown command: {cmd!r}. Run `python gemproxy.py --help` for usage.")
+    cfg = load_config()
+    port = int(cfg.get("port") or PORT)
+    cid = str(cfg.get("cid") or CID)
+    upstream_url = str(cfg.get("upstream_url") or "").strip()
+    try:
+        bind_host = "127.0.0.1" if upstream_url else _validate_bind_config(cfg)
+    except RuntimeError as exc:
+        log(str(exc))
+        return sys.exit(1)
+    loopback_server = None
     try:  # bind before opening the browser: a second copy exits here instead of fighting over the profile
         ThreadingHTTPServer.allow_reuse_address = False  # on Windows reuse lets two servers share a port
         ThreadingHTTPServer.daemon_threads = True
         ThreadingHTTPServer.request_queue_size = 512  # default 5: 30-90+ agents + /health probes connecting at once
-        server = ThreadingHTTPServer(("127.0.0.1", PORT), H)
-    except OSError:
-        return log(f"port {PORT} is already in use (connector already running?); exiting")
+        server = ThreadingHTTPServer((bind_host, port), H)
+        server.relay_mode = bool(upstream_url)
+        if not _is_loopback_host(bind_host) and bind_host not in ("0.0.0.0", "::"):
+            loopback_server = ThreadingHTTPServer(("127.0.0.1", port), H)
+            loopback_server.relay_mode = False
+    except OSError as exc:
+        if "server" in locals():
+            server.server_close()
+        if exc.errno in (errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", 10048)) or getattr(exc, "winerror", None) == 10048:
+            return log(f"port {port} is already in use (connector already running?); exiting")
+        log(f"failed to bind {bind_host}:{port}: {exc}")
+        return sys.exit(1)
+    if upstream_url:
+        STATE.update(status="ready")
+        log(f"gemproxy relay listening on http://{bind_host}:{port} -> {upstream_url}")
+        try:
+            server.serve_forever(poll_interval=0.05)
+        finally:
+            server.server_close()
+        return
+    global ACCOUNT_LEASE
+    if cfg.get("account_lease", True):
+        lease = _AccountLease(f"{cid}", meta={"cmd": "serve"})
+        ok_lease, owner = lease.acquire()
+        if not ok_lease:
+            server.server_close()
+            if loopback_server is not None:
+                loopback_server.server_close()
+            msg = (f"Another local gemproxy instance already holds the account lease for cid={cid} ({owner}). "
+                   "Stop the other instance or run in relay mode (python gemproxy.py relay-connect).")
+            log(msg)
+            return sys.exit(1)
+        ACCOUNT_LEASE = lease
     SESSIONS_FILE = HERE / "sessions_state.json"
     BADCALLS_DIR = HERE / "badcalls"
     restored = load_sessions_state()
     if restored:
         log(f"restored {restored} warm session(s)")
-    AUTH = Auth(headless=not CFG["show_browser"])
+    AUTH = Auth(headless=not cfg.get("show_browser", False))
     SESSION_POOL = SessionPool()
     SESSION_POOL.start()
-    log(f"gemproxy listening on http://127.0.0.1:{PORT}")
+    if loopback_server is not None:
+        threading.Thread(target=loopback_server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        log(f"gemproxy listening on http://{bind_host}:{port} and http://127.0.0.1:{port}")
+    else:
+        log(f"gemproxy listening on http://{bind_host}:{port}")
     threading.Thread(target=reap_sessions, daemon=True).start()
     try:
         server.serve_forever(poll_interval=0.05)
     finally:
+        if loopback_server is not None:
+            loopback_server.shutdown()
+            loopback_server.server_close()
         save_sessions_state()
         SESSION_POOL.shutdown()
+        if ACCOUNT_LEASE is not None:
+            ACCOUNT_LEASE.release()
+            ACCOUNT_LEASE = None
 
 
 if __name__ == "__main__":

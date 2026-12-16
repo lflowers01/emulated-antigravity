@@ -209,9 +209,9 @@ Follow these steps exactly. Never handle the user's credentials.
    It's idempotent. From a local checkout, `.\install.ps1` accepts `-Dir <path>` (install root, default `%LOCALAPPDATA%\EmulatedAntigravity`), `-Browser <chrome|msedge|firefox>` (explicit browser choice), `-Update` (pull latest from GitHub instead of copying the local folder), and `-NonInteractive` (skip launching the interactive `login` browser window so unattended runs don't block). When piping `irm ... | iex`, the matching env vars are `EMULATED_ANTIGRAVITY_DIR`, `EMULATED_ANTIGRAVITY_BROWSER`, `EMULATED_ANTIGRAVITY_UPDATE=1`, and `EMULATED_ANTIGRAVITY_NONINTERACTIVE=1`.
 2. **Sign-in needs the human.** `python gemproxy.py login` opens a visible browser, where the human signs in with
    Purdue SSO and 2FA. Never type credentials yourself. The command exits 0 once a session is captured, and saves
-   `app_url` (including the `/u/N` account slot) to `config.json`.
+   `app_url` (including the `/u/N` account slot) to `config.json`. On a relay install, `login` refuses unless `--force-primary` is passed.
 3. **Health and in-flight checks:** `GET http://127.0.0.1:48765/health` returns `status` (`starting`, `ready`, `signed_out` or `error`), `version`,
-   `account`, `requests`, `errors`, `blocked`, `busy`, `busy_subagents`, `warm_sessions`, `last_model`, `last_error`, `inflight_tags`, `tag_conversations`, `inflight_conversations`, `recent_conversations`, and rolling latency metrics (`prep_ms_avg`, `prep_ms_p50`, `prep_s_avg`, `prep_s_p50`, `proxy_ms_avg`, `proxy_ms_p50`, `ttft_ms_p50`, `ttft_ms_avg`, `web_extra_ms_p50`, `reuse_pct`). `GET /inflight/<id>` inspects a single conversation UUID or `/s/<tag>` session tag (`busy`, `tag_busy`, `subagent`, `last_stop_kind`, `tool_calls`, `last_activity_ts`, `conversations`). If `/health` fails, the proxy isn't running.
+   `account`, `requests`, `errors`, `blocked`, `busy`, `busy_subagents`, `queued`, `max_concurrent`, `backpressure`, `warm_sessions`, `last_model`, `last_error`, `inflight_tags`, `tag_conversations`, `inflight_conversations`, `recent_conversations`, and rolling latency metrics (`prep_ms_avg`, `prep_ms_p50`, `prep_s_avg`, `prep_s_p50`, `proxy_ms_avg`, `proxy_ms_p50`, `ttft_ms_p50`, `ttft_ms_avg`, `web_extra_ms_p50`, `reuse_pct`). In relay mode `/health` adds `mode: "relay"` and `upstream`; for non-loopback or reverse-proxied callers `dir` and `app_url` are redacted. `GET /inflight/<id>` inspects a single conversation UUID or `/s/<tag>` session tag (`busy`, `tag_busy`, `subagent`, `last_stop_kind`, `tool_calls`, `last_activity_ts`, `conversations`). If `/health` fails, the proxy isn't running.
 4. **Start and stop:** `pythonw gemproxy.py serve` starts it. The tray and `bin\agy.cmd` start it automatically.
    `POST /shutdown` stops it when idle and returns HTTP `409` if any request, subagent, session tag, or recent `tool_call` (within 600 s) is still active; pass `POST /shutdown?force=1` to stop immediately anyway. Only one copy can run, and a second one exits right away. Stop the proxy before `login` or `tests\test_session_cleanup.py`.
 5. **T3 Code:** `python gemproxy.py setup-t3` writes `providerInstances.emulated_antigravity` to
@@ -220,6 +220,7 @@ Follow these steps exactly. Never handle the user's credentials.
    T3 only accepts custom binaries named `agy.exe`, `agy.cmd` or `agy.bat`.
 6. **Verify:**
    - `python tests\test_parser.py`: offline tool-call parsing check.
+   - `python tests\test_auth_recovery.py`, `tests\test_relay_and_lease.py`, `tests\test_early_thought.py`, `tests\test_shim_thinking.py`: offline auth fail-fast/SSO recovery, relay/lease/back-pressure, pre-thinking SSE ack, and ACP thinking-level strip checks.
    - `python tests\test_proxy.py`: proxy running. Checks a plain reply, a tool call, a tool result and a 150k-character prompt.
    - `python tests\acp_probe.py --prompt`: drives `bin\agy.cmd` over ACP the way T3 does, and prints the model list.
    - `powershell -ExecutionPolicy Bypass -File tests\test_app_control.ps1`: tests the current machine and browser build in audit mode. It cannot certify another build or an enforced policy. It loads Microsoft's Smart App Control policy in audit mode (admin, one UAC prompt), checks that a new unsigned exe is flagged, runs the connector, T3's ACP path and the terminal, then removes the policy. It restarts the connector.
@@ -242,6 +243,13 @@ Follow these steps exactly. Never handle the user's credentials.
    | `reuse_idle_minutes` | minutes before an idle kept web chat is dropped and deleted, default `60` |
    | `report_blocks` | offer a GitHub issue report in the tray on an unrecovered filter block, default `true` |
    | `hide_routing` | strip Gemini Enterprise file-and-coding handoff sentences from replies, default `true` |
+   | `bind_host` | listen address on the primary machine, default `"127.0.0.1"` (non-loopback requires `relay_token` >= 24 chars and also keeps `127.0.0.1` open for local clients) |
+   | `relay_token` | shared bearer token for remote primary/relay mode (`python gemproxy.py relay-init`) |
+   | `upstream_url` | when set (`python gemproxy.py relay-connect <url> <token>`), run as a browserless relay forwarding to the primary machine (`relay-disconnect` clears it) |
+   | `account_lease` | OS-level local lock preventing two installs from opening competing browsers on the same `cid`, default `true` |
+   | `early_thought_delay_s` | seconds before slow SSE turns emit a pre-thinking status chunk (`<= 0` disables), default `1.8` |
+   | `max_concurrent_requests` | optional concurrency cap (`0` = unlimited; `> 0` queues overflow and returns HTTP `503` with `Retry-After` after `max_queue_wait_s`) |
+   | `max_queue_wait_s` | seconds a queued request waits when `max_concurrent_requests > 0`, default `30.0` |
 
    Debugging: `last_prompt.txt` and `last_reply.txt` hold the latest exchange. `POST /debug/raw {"prompt", "model"}`
    sends one unwrapped prompt, which is useful for finding out why a reply gets blocked.

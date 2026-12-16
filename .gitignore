@@ -30,5 +30,9 @@ bad_outputs.json
 !tests/test_app_control.ps1
 !tests/test_doctor.py
 !tests/test_stall.py
+!tests/test_auth_recovery.py
+!tests/test_relay_and_lease.py
+!tests/test_early_thought.py
+!tests/test_shim_thinking.py
 !docs/
 !docs/performance-audit.md
