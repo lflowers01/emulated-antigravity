@@ -14,7 +14,10 @@ def test_strip_thought_levels_unit():
     sample = {
         "result": {
             "configOptions": [
-                {"id": "model", "currentValue": "gemini-4-neon", "options": [{"value": "gemini-4-neon", "name": "Gemini 4 Neon"}]},
+                {"id": "model", "currentValue": "gemini-4-neon-low", "options": [
+                    {"value": "gemini-4-neon-low", "name": "Gemini 4 Neon (Low)"},
+                    {"value": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"},
+                ]},
                 {"id": "thought_level", "category": "thought_level", "currentValue": "low", "options": [{"value": "low", "name": "Low"}]},
                 {"id": "mode", "currentValue": "default", "options": [{"value": "default", "name": "Default"}]},
             ],
@@ -34,6 +37,8 @@ def test_strip_thought_levels_unit():
     cleaned = g._strip_thought_levels(sample)
     res = cleaned["result"]
     assert [o["id"] for o in res["configOptions"]] == ["model", "mode"], res["configOptions"]
+    assert res["configOptions"][0]["currentValue"] == "gemini-4-neon", res["configOptions"][0]
+    assert res["configOptions"][0]["options"] == [{"value": "gemini-4-neon", "name": "Gemini 4 Neon"}], res["configOptions"][0]
     assert res["models"]["currentModelId"] == "gemini-4-neon", res["models"]
     assert res["models"]["availableModels"] == [
         {"modelId": "gemini-4-neon", "name": "Gemini 4 Neon"},

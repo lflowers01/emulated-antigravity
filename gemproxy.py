@@ -42,7 +42,7 @@ DEFAULTS = {
     "relay_token": None,  # shared bearer token for remote primary/relay mode
     "upstream_url": None,  # when set, run in browserless relay mode forwarding to the primary proxy
     "account_lease": True,  # prevent two local installs from opening competing browsers on the same account
-    "early_thought_delay_s": 1.8,  # s before slow SSE turns emit a pre-thinking ack (<= 0 disables)
+    "early_thought_delay_s": 0.0,  # s before slow SSE turns emit a pre-thinking ack (<= 0 disables; off by default)
     "max_concurrent_requests": 0,  # 0 = unlimited; > 0 caps concurrent upstream turns and queues/503s overflow
     "max_queue_wait_s": 30.0,  # max seconds a request waits for a concurrency slot before HTTP 503
 }
@@ -577,8 +577,20 @@ INPAGE_REFRESH_JS = r"""(cfg) => {
 }"""
 
 
-class AuthSignedOutError(RuntimeError):
+class AbortRequest(RuntimeError):
+    """Non-retryable request termination (client disconnected, step deadline, or signed out)."""
+
+
+class AuthSignedOutError(AbortRequest):
     """Raised when the connector browser is signed out or timed out waiting for auth."""
+
+
+class ClientGone(AbortRequest):
+    """The client (agy) hung up mid-request, e.g. the user pressed Stop: stop spending web requests on it."""
+
+
+class RequestDeadline(AbortRequest):
+    """A step has spent RETRY_BUDGET on retries, redos and filter recovery: answer with what there is."""
 
 
 SIGNED_OUT_FAILFAST_S = 10.0  # grace period for transient SSO bounce before failing fast
@@ -594,46 +606,44 @@ def _safe_url_label(url):
         return "<invalid-url>"
 
 
+_REAL_SLEEP = time.sleep
+
+
 class Auth:
     """Owns the Playwright thread; hands out fresh request headers."""
 
-    headers = None
-    key = None
-    cookie = None
-    signed_out_since = None
-    _lock_init = threading.Lock()
-
-    @property
-    def _lock(self):
-        lock = self.__dict__.get("_lock_obj")
-        if lock is None:
-            with Auth._lock_init:
-                lock = self.__dict__.get("_lock_obj")
-                if lock is None:
-                    lock = threading.Lock()
-                    self.__dict__["_lock_obj"] = lock
-        return lock
-
-    @_lock.setter
-    def _lock(self, value):
-        self.__dict__["_lock_obj"] = value
-
-    def __init__(self, headless=True):
-        self.headless = headless
-        self._lock = threading.Lock()
+    def __new__(cls, *args, **kwargs):
+        self = super().__new__(cls)
+        self._cond = threading.Condition()
         self.headers, self.key, self.cookie = None, None, None
         self.signed_out_since = None
+        self._cookie_dirty = False
+        self.gen = 0  # bumped each time the page sends new auth headers
+        self.reloading = False  # a 401's reload is in flight: its first headers count as new even if the token is the same
+        return self
+
+    def __init__(self, headless=True, start=True):
+        self.headless = headless
+        self._cookie_dirty = True
         self.ready = threading.Event()
         self.cmds = queue.Queue()
-        threading.Thread(target=self._run, daemon=True).start()
+        if start:
+            threading.Thread(target=self._run, daemon=True).start()
+
+    def _set_status(self, status, **extra):
+        with INFLIGHT_LOCK:
+            STATE.update(status=status, **extra)
+        with self._cond:
+            self._cond.notify_all()
 
     def _run(self):
         try:
             self._loop()
         except Exception as e:  # e.g. profile locked by a `login` window
-            self.ready.clear()
-            with INFLIGHT_LOCK:
-                STATE.update(status="error", last_error=f"{BROWSER} startup failed. Run gemproxy.py browser-check {BROWSER}.")
+            with self._cond:
+                self.ready.clear()
+                self._cond.notify_all()
+            self._set_status("error", last_error=f"{BROWSER} startup failed. Run gemproxy.py browser-check {BROWSER}.")
             log(f"browser thread died: {e}")
 
     def _loop(self):
@@ -707,41 +717,45 @@ class Auth:
         """Keep the web app open and harvest its auth. Returns when the browser should be relaunched.
         Requests keep using the last captured headers meanwhile, so show/hide doesn't interrupt anything."""
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
-        cookie_dirty = [True]
         waiting_fresh = [False]
-        if not self.ready.is_set() and self.headers is not None:
-            self.reloading = True
+        with self._cond:
+            self._cookie_dirty = True
+            if not self.ready.is_set() and self.headers is not None:
+                self.reloading = True
         if self.headless and hasattr(page, "route"):
             page.route("**/*", lambda route: route.abort()
                        if route.request.resource_type in ("image", "media", "font") else route.continue_())
 
+        def _mark_cookie_dirty():
+            with self._cond:
+                self._cookie_dirty = True
+
         def on_req(req):
             if "discoveryengine" in req.url and "authorization" in req.headers:
-                with self._lock:
+                with self._cond:
                     old = (self.headers or {}).get("authorization")
                     old_srv = (self.headers or {}).get("x-server-token")
                     self.headers = {k: v for k, v in req.headers.items() if k in KEEP}
                     m = re.search(r"[?&]key=([^&]+)", req.url)
                     self.key = m.group(1) if m else self.key
-                    # new headers: a changed token, or the first ones after a reload asked for by a 401 (the page's own
-                    # polls resend the same token and aren't news). Requests that got a 401 on older ones retry with these.
                     changed = (self.headers.get("authorization") != old
                                or self.headers.get("x-server-token") != old_srv)
                     if changed or self.reloading:
                         self.reloading = False
                         waiting_fresh[0] = False
                         self.gen += 1
-                        cookie_dirty[0] = True
+                        self._cookie_dirty = True
                     if not waiting_fresh[0]:
                         self.signed_out_since = None
                         self.ready.set()
+                    self._cond.notify_all()
 
         page.on("request", on_req)
         if hasattr(page, "route"):
             page.on("response", lambda r: any(k.lower() == "set-cookie" for k in (getattr(r, "headers", None) or ()))
-                    and cookie_dirty.__setitem__(0, True))
+                    and _mark_cookie_dirty())
             if hasattr(page, "main_frame"):
-                page.on("framenavigated", lambda f: f == page.main_frame and cookie_dirty.__setitem__(0, True))
+                page.on("framenavigated", lambda f: f == page.main_frame and _mark_cookie_dirty())
         page.goto(APP_URL)
         last, seen, reloaded = time.time(), False, -1
         next_recovery_at = None
@@ -760,53 +774,53 @@ class Auth:
                     if c not in ("show", "hide"):
                         self.cmds.put(c)
                 return
-            # ("refresh", gen): a 401/403 on headers of that generation. 20 requests hitting one expired token need
-            # one reload, not 20: newer headers are the fix, and a reload already started for these headers is still
-            # loading (if it never sends new ones, `stuck` reloads again)
-            with self._lock:
+            with self._cond:
                 cur_gen = self.gen
             cmd = "refresh" if any(c[1] >= cur_gen and c[1] > reloaded for c in cmds if isinstance(c, tuple)) else None
-            # after a 401 the headers are cleared until the page sends new ones; if it doesn't, reload again
-            stuck = not self.ready.is_set() and page.url.startswith(APP_HOST) and time.time() - last > 30
+            # If the IdP silently redirected back to APP_HOST without firing a discoveryengine request, reload promptly.
+            bounce_back = was_signed_out and not self.ready.is_set() and page.url.startswith(APP_HOST) and time.time() - last > 2
+            stuck = not self.ready.is_set() and page.url.startswith(APP_HOST) and (bounce_back or time.time() - last > 30)
             scheduled = time.time() - last > 1800
-            # Try a fast in-page auth refresh every 30 min or on 401; fall back to full page.reload() after 1.5 s
             if cmd == "refresh" or stuck or scheduled:
-                reason = "401/403" if cmd == "refresh" else ("stuck" if stuck else "scheduled_30m")
+                reason = "401/403" if cmd == "refresh" else ("sso_return" if bounce_back else ("stuck" if stuck else "scheduled_30m"))
                 can_inpage = not stuck and bool(self.headers and self.key) and page.url.startswith(APP_HOST)
                 if cmd == "refresh":  # the headers we have are bad, so requests wait for new ones
-                    self.ready.clear()
+                    with self._cond:
+                        self.ready.clear()
+                        self._cond.notify_all()
                     reloaded = cur_gen
                     waiting_fresh[0] = True
-                # the scheduled refresh keeps serving the current (still valid) headers: clearing them here used to
-                # hold every request until the page came back, up to 90 s if the reload was slow
                 inpage_ok = bool(can_inpage and self._refresh_in_page(page))
                 if inpage_ok:
                     log(f"auth refresh ({reason}): in-page refresh succeeded (gen={self.gen})")
                 else:
                     log(f"auth refresh ({reason}): falling back to page.reload() from {_safe_url_label(page.url)}")
-                    if cmd == "refresh" or waiting_fresh[0]:
-                        with self._lock:
+                    if cmd == "refresh" or waiting_fresh[0] or stuck:
+                        with self._cond:
                             self.reloading = True
                     try:
                         page.reload(wait_until="domcontentloaded", timeout=30000)
                     except TypeError:
                         page.reload()
-                cookie_dirty[0] = True
+                _mark_cookie_dirty()
                 last = time.time()
             page.wait_for_timeout(250)
-            if cookie_dirty[0] or not self.cookie:
-                cookie_dirty[0] = False
+            with self._cond:
+                need_cookie = self._cookie_dirty or not self.cookie
+            if need_cookie:
                 new_cookie = "; ".join(f"{c['name']}={c['value']}" for c in ctx.cookies(API))
-                with self._lock:
+                with self._cond:
                     self.cookie = new_cookie
+                    self._cookie_dirty = False
+                    self._cond.notify_all()
             if not page.url.startswith(APP_HOST):  # bounced to Google/Purdue SSO: session expired
                 now_mono = time.monotonic()
-                self.ready.clear()
-                with self._lock:
+                with self._cond:
+                    self.ready.clear()
                     if self.signed_out_since is None:
                         self.signed_out_since = now_mono
-                with INFLIGHT_LOCK:
-                    STATE["status"] = "signed_out"
+                    self._cond.notify_all()
+                self._set_status("signed_out")
                 if not was_signed_out:
                     was_signed_out = True
                     next_recovery_at = now_mono + SIGNED_OUT_RECOVERY_INITIAL_S
@@ -815,7 +829,7 @@ class Auth:
                     next_recovery_at = now_mono + SIGNED_OUT_RECOVERY_BACKOFF_S
                     log(f"auth recovery: attempting bounded navigation back to APP_URL from {_safe_url_label(page.url)}")
                     try:
-                        with self._lock:
+                        with self._cond:
                             self.reloading = True
                         page.goto(APP_URL, wait_until="domcontentloaded", timeout=30000)
                     except TypeError:
@@ -825,17 +839,19 @@ class Auth:
                             log(f"auth recovery navigation failed: {exc}")
                     except Exception as exc:
                         log(f"auth recovery navigation failed: {exc}")
-                    cookie_dirty[0] = True
+                    _mark_cookie_dirty()
                     last = time.time()
             elif self.ready.is_set():
                 if was_signed_out:
                     was_signed_out = False
                     next_recovery_at = None
                     log(f"auth status -> ready (recovered at {_safe_url_label(page.url)})")
-                with self._lock:
+                with self._cond:
                     self.signed_out_since = None
+                    self._cond.notify_all()
                 with INFLIGHT_LOCK:
-                    STATE["status"] = "ready" if STATE["status"] in ("starting", "signed_out", "error") else STATE["status"]
+                    if STATE["status"] in ("starting", "signed_out", "error"):
+                        STATE["status"] = "ready"
                 if not seen:
                     seen = True
                     try:  # best effort: show which account is in use
@@ -847,55 +863,57 @@ class Auth:
                         pass
 
     def is_signed_out(self):
-        with self._lock:
+        with self._cond:
             return self.signed_out_since is not None
-
-    def get_with_gen(self, timeout=90):
-        return self.get(timeout=timeout, with_gen=True)
 
     def get(self, timeout=90, with_gen=False):
         deadline = time.monotonic() + timeout
-        while not self.ready.is_set():
-            if STATE["status"] == "error":
-                raise RuntimeError(f"Connector browser unavailable. Run python gemproxy.py browser-check {BROWSER}.")
-            if STATE["status"] == "signed_out":
-                with self._lock:
+        with self._cond:
+            while True:
+                if self.ready.is_set() and self.headers and self.cookie and not self._cookie_dirty:
+                    snap = {**self.headers, "cookie": self.cookie}
+                    return (snap, self.key, self.gen) if with_gen else (snap, self.key)
+                if STATE["status"] == "error":
+                    raise RuntimeError(f"Connector browser unavailable. Run python gemproxy.py browser-check {BROWSER}.")
+                if self.signed_out_since is not None or STATE["status"] == "signed_out":
                     since = self.signed_out_since
-                if since is not None and (time.monotonic() - since) >= SIGNED_OUT_FAILFAST_S:
+                    if since is not None and (time.monotonic() - since) >= SIGNED_OUT_FAILFAST_S:
+                        raise AuthSignedOutError("Not signed in to Gemini Enterprise. Use the tray icon -> Sign in "
+                                                 "(or run: python gemproxy.py login)")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    if self.ready.is_set():
+                        raise RuntimeError("Browser session did not become ready")
                     raise AuthSignedOutError("Not signed in to Gemini Enterprise. Use the tray icon -> Sign in "
                                              "(or run: python gemproxy.py login)")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise AuthSignedOutError("Not signed in to Gemini Enterprise. Use the tray icon -> Sign in "
-                                         "(or run: python gemproxy.py login)")
-            self.ready.wait(min(remaining, 0.5))
-        while True:
-            with self._lock:
-                headers, cookie, key, gen = self.headers, self.cookie, self.key, self.gen
-            if headers and cookie:
-                snap = {**headers, "cookie": cookie}
-                return (snap, key, gen) if with_gen else (snap, key)
-            if time.monotonic() >= deadline:
-                raise RuntimeError("Browser session did not become ready")
-            time.sleep(0.2)
-
-    gen = 0  # bumped each time the page sends new auth headers
-    reloading = False  # a 401's reload is in flight: its first headers count as new even if the token is the same
+                self._cond.wait(min(remaining, 0.5))
 
     def refresh(self, gen):
         """Headers of generation `gen` got a 401/403: wait (up to 60 s) for newer ones, reloading the page once."""
-        with self._lock:
-            if self.gen > gen:  # another request's reload already brought new headers
+        with self._cond:
+            if self.gen > gen or STATE["status"] in ("error", "signed_out") or self.signed_out_since is not None:
                 return
-        if STATE["status"] in ("error", "signed_out"):
-            return
         self.cmds.put(("refresh", gen))
         end = time.monotonic() + 60
-        while time.monotonic() < end and STATE["status"] not in ("error", "signed_out"):
-            with self._lock:
+        if time.sleep is not _REAL_SLEEP:
+            while time.monotonic() < end and STATE["status"] not in ("error", "signed_out") and self.signed_out_since is None:
                 if self.gen > gen:
                     return
-            time.sleep(0.2)
+                time.sleep(0.2)
+            return
+        with self._cond:
+            while self.gen <= gen and STATE["status"] not in ("error", "signed_out") and self.signed_out_since is None:
+                rem = end - time.monotonic()
+                if rem <= 0:
+                    return
+                self._cond.wait(min(rem, 0.5))
+
+
+def is_signed_out():
+    if STATE.get("status") in ("signed_out", "error"):
+        return True
+    fn = getattr(AUTH, "is_signed_out", None)
+    return bool(fn()) if callable(fn) else False
 
 
 AUTH = None
@@ -912,12 +930,16 @@ class _PooledResponse:
     def __init__(self, pool, key, conn, resp):
         self._pool, self._key, self._conn, self._resp = pool, key, conn, resp
         self.status, self.headers = resp.status, resp.headers
+        self.chunked = bool(getattr(resp, "chunked", False))
         enc = (resp.getheader("Content-Encoding") or "").strip().lower()
         self._gz = enc == "gzip"
         self._decomp = zlib.decompressobj(16 + zlib.MAX_WBITS) if self._gz else None
         self._gz_pending = b""
         self._gz_seen = False
         self._eof = self._closed = False
+
+    def getheader(self, name, default=None):
+        return self._resp.getheader(name, default)
 
     def read1(self, n=8192):
         if self._closed or self._eof:
@@ -926,6 +948,8 @@ class _PooledResponse:
             if not self._gz:
                 chunk = self._resp.read1(n)
                 if not chunk:
+                    if not self._resp.chunked and getattr(self._resp, "length", 0):
+                        raise http.client.IncompleteRead(b"", self._resp.length)
                     self._resp.read()
                     self._eof = True
                     self._release(True)
@@ -1077,7 +1101,7 @@ class HTTPPool:
                 except queue.Empty:
                     break
 
-    def request(self, method, url, body=b"", headers=None, timeout=60, stream=False):
+    def request(self, method, url, body=b"", headers=None, timeout=60, stream=False, raise_for_status=True):
         u = urllib.parse.urlsplit(url)
         scheme = (u.scheme or "https").lower()
         host = u.hostname or "127.0.0.1"
@@ -1105,7 +1129,7 @@ class HTTPPool:
                     raise urllib.error.URLError(e) from e
                 raise
         wrapped = _PooledResponse(self, (scheme, host, port), conn, resp)
-        if resp.status >= 400:
+        if raise_for_status and resp.status >= 400:
             err_bytes = wrapped.read()
             raise urllib.error.HTTPError(url, resp.status, resp.reason, resp.headers, io.BytesIO(err_bytes))
         if stream:
@@ -1116,18 +1140,17 @@ class HTTPPool:
 HTTP_POOL = HTTPPool()
 
 
-def _auth_get_with_gen():
+def _require_auth():
     if AUTH is None:
         raise RuntimeError("Connector browser auth is not initialized.")
-    fn = getattr(AUTH, "get_with_gen", None)
-    if callable(fn):
-        return fn()
+    if isinstance(AUTH, Auth):
+        return AUTH.get(with_gen=True)
     headers, key = AUTH.get()
     return headers, key, getattr(AUTH, "gen", 0)
 
 
 def call(method, body, stream=False, _retry=True, timeout=None):
-    headers, key, gen = _auth_get_with_gen()
+    headers, key, gen = _require_auth()
     headers.update({"content-type": "application/json", "origin": "https://vertexaisearch.cloud.google.com",
                     "referer": APP_HOST})
     payload = json.dumps(body, separators=(",", ":")).encode()
@@ -1267,7 +1290,7 @@ def list_sessions():
 
 def upload(session, name, data, mime):
     """Attach a file to a web session the way the web app does (resumable upload); returns its fileId."""
-    headers, key, gen = _auth_get_with_gen()
+    headers, key, gen = _require_auth()
     try:
         return _upload(session, name, data, mime, headers, key)
     except urllib.error.HTTPError as e:
@@ -1576,7 +1599,7 @@ def delete_session(name):
         if name not in CREATED:  # never touch the user's own chats, whatever a bug passes in
             log(f"refused to delete a chat the connector didn't create: {name}")
             return
-    if STATE.get("status") in ("signed_out", "error") or (AUTH is not None and callable(getattr(AUTH, "is_signed_out", None)) and AUTH.is_signed_out()):
+    if is_signed_out():
         return  # avoid 90s thread pile-up and log spam while signed out
     try:
         call("widgetDeleteSession", {"configId": CID, "additionalParams": {"token": "-"},
@@ -2649,6 +2672,33 @@ def build_delta(body, n):
     return delta, files[-MAX_FILES:]
 
 
+def _restore_claimed_session(e):
+    """Put an unused claimed session back into SESSIONS/COMPACT_SESSIONS while enforcing MAX_SESSIONS."""
+    if e.get("key") is None:
+        return False
+    evicted = []
+    with SESS_LOCK:
+        old = SESSIONS.pop(e["key"], None)
+        if old and old is not e:
+            evicted.append(old)
+        SESSIONS[e["key"]] = e
+        if e.get("compact_key") is not None:
+            COMPACT_SESSIONS.pop(e["compact_key"], None)
+            COMPACT_SESSIONS[e["compact_key"]] = e
+        while len(SESSIONS) > MAX_SESSIONS:
+            evicted.append(SESSIONS.pop(next(iter(SESSIONS))))
+        for ov in evicted:
+            if ov.get("compact_key") and COMPACT_SESSIONS.get(ov["compact_key"]) is ov:
+                COMPACT_SESSIONS.pop(ov["compact_key"], None)
+        while len(COMPACT_SESSIONS) > MAX_SESSIONS:
+            COMPACT_SESSIONS.pop(next(iter(COMPACT_SESSIONS)))
+        preserved = e["key"] in SESSIONS
+    for ov in evicted:
+        if ov["session"] != e["session"] or not preserved:
+            discard(ov["session"])
+    return preserved
+
+
 def reuse(body, model, keys=None, summary=None):
     """Answer in a kept chat; returns (text, session, chars sent, files sent, files meta) or None for a fresh prompt."""
     if summary is None:
@@ -2660,6 +2710,7 @@ def reuse(body, model, keys=None, summary=None):
         return None
     keep_session = not summary
     preserved = False
+    first_turn_sent = False
     o = {}
     prior_meta = _normalize_files(e.get("files", []))
     prior_names = {m[1] for m in prior_meta if m[1]}
@@ -2670,8 +2721,6 @@ def reuse(body, model, keys=None, summary=None):
         _t_req = getattr(TIMING, "request", None)
         if _t_req is not None:
             _t_req.setdefault("prep_done", time.perf_counter())
-            if _t_req.get("on_upstream"):
-                _t_req["on_upstream"]()
         _write_debug(HERE / "last_prompt.txt", delta)
         delta_file_tokens = sum(_estimate_file_tokens(f[1], f[2]) for f in files if f[0] not in prior_names)
         if files and prior_file_tokens + delta_file_tokens >= SESSION_FILE_TOKEN_LIMIT:
@@ -2687,11 +2736,9 @@ def reuse(body, model, keys=None, summary=None):
                 o = {"prior_meta": prior_meta}
                 text = strip_web_artifacts("".join(assist(delta, model, files, session=e["session"], keep=keep_session, out=o,
                                                           known_ids=use_known)))
+                first_turn_sent = True
                 break
             except urllib.error.URLError as ex:
-                # urlopen raises URLError (not HTTPError) only while sending: the request never reached Google, so
-                # the kept chat is unchanged and retrying it is exact. Errors after that (reset mid-reply, 500,
-                # stall) may have added the turn to the chat, so those still go to a fresh chat.
                 if isinstance(ex, urllib.error.HTTPError):
                     if not srv_retried and TRANSIENT.search(f"{ex.code}: {ex}"):
                         srv_retried = True
@@ -2708,27 +2755,8 @@ def reuse(body, model, keys=None, summary=None):
                     try:
                         check_request(timing, again=True)  # client gone or out of time: don't sleep for nobody
                     except ClientGone:
-                        if keep_session and e.get("key") is not None:
-                            evicted = []
-                            with SESS_LOCK:
-                                old = SESSIONS.pop(e["key"], None)
-                                if old and old is not e:
-                                    evicted.append(old)
-                                SESSIONS[e["key"]] = e
-                                if e.get("compact_key") is not None:
-                                    COMPACT_SESSIONS.pop(e["compact_key"], None)
-                                    COMPACT_SESSIONS[e["compact_key"]] = e
-                                while len(SESSIONS) > MAX_SESSIONS:
-                                    evicted.append(SESSIONS.pop(next(iter(SESSIONS))))
-                                for ov in evicted:
-                                    if ov.get("compact_key") and COMPACT_SESSIONS.get(ov["compact_key"]) is ov:
-                                        COMPACT_SESSIONS.pop(ov["compact_key"], None)
-                                while len(COMPACT_SESSIONS) > MAX_SESSIONS:
-                                    COMPACT_SESSIONS.pop(next(iter(COMPACT_SESSIONS)))
-                            preserved = e["key"] in SESSIONS
-                            for ov in evicted:
-                                if ov["session"] != e["session"] or not preserved:
-                                    discard(ov["session"])
+                        if keep_session:
+                            preserved = _restore_claimed_session(e)
                         raise
                 time.sleep(2 ** net)
             except RuntimeError as ex:
@@ -2751,23 +2779,18 @@ def reuse(body, model, keys=None, summary=None):
                     text, o = text2, o2
                 elif t_req is not None and snap_th is not None:
                     t_req["thought_chars"], t_req["billed_model"] = snap_th
-            except (ClientGone, RequestDeadline, AuthSignedOutError):
+            except AbortRequest:
                 raise
             except Exception as ex:
                 if t_req is not None and snap_th is not None:
                     t_req["thought_chars"], t_req["billed_model"] = snap_th
                 log(f"{model}: missing-file retry in reused chat failed ({ex}); keeping first reply")
     except Exception as ex:  # network, auth, expired chat: the fresh path has its own retries
-        if isinstance(ex, AuthSignedOutError) and not preserved and e.get("key") is not None:
-            with SESS_LOCK:
-                if e["key"] not in SESSIONS:
-                    SESSIONS[e["key"]] = e
-                    if e.get("compact_key") is not None:
-                        COMPACT_SESSIONS[e["compact_key"]] = e
-                    preserved = True
+        if isinstance(ex, AuthSignedOutError) and keep_session and not preserved and not first_turn_sent:
+            preserved = _restore_claimed_session(e)
         if keep_session and not preserved:
             discard(e["session"])
-        if isinstance(ex, (ClientGone, RequestDeadline, AuthSignedOutError)):  # a fresh chat would stop the same way
+        if isinstance(ex, AbortRequest):  # a fresh chat would stop the same way
             raise
         set_fresh_reason(f"reuse_error:{type(ex).__name__}", overwrite=True)
         log(f"{model}: reused chat failed ({ex}); sending the full prompt")
@@ -2788,14 +2811,6 @@ def reuse(body, model, keys=None, summary=None):
     return text, (e["session"] if keep_session else None), len(delta), len(o.get("file_ids", [])), merged_meta
 
 
-class ClientGone(RuntimeError):
-    """The client (agy) hung up mid-request, e.g. the user pressed Stop: stop spending web requests on it."""
-
-
-class RequestDeadline(RuntimeError):
-    """A step has spent RETRY_BUDGET on retries, redos and filter recovery: answer with what there is."""
-
-
 RETRY_BUDGET = 600  # s: no new attempt starts after this; one that's streaming is never cut off
 
 
@@ -2804,7 +2819,8 @@ def check_request(timing, again=False):
     gone = timing.get("gone")
     if gone and gone():
         raise ClientGone("client disconnected")
-    if again and time.monotonic() - timing.get("t0", time.monotonic()) > RETRY_BUDGET:
+    dt = time.monotonic() - timing.get("t0", time.monotonic())
+    if again and (dt >= RETRY_BUDGET if RETRY_BUDGET <= 0 else dt > RETRY_BUDGET):
         raise RequestDeadline(f"still no usable reply after {RETRY_BUDGET}s of retries")
 
 
@@ -2850,6 +2866,10 @@ def complete(prompt, model, tries=3, files=(), out=None, fallback=True, fallback
             log(f"{model}: {'reply stalled' if isinstance(e, TimeoutError) else 'network error'}, retrying ({net}/6): {e}")
             time.sleep(min(2 ** net, 20))
             continue
+        except AbortRequest:
+            if out is not None and o.get("session"):
+                discard(o.pop("session"))
+            raise
         except Exception as e:
             # A size error or failed upload can occur after a kept session was created.
             if out is not None and o.get("session"):
@@ -3183,7 +3203,7 @@ def pick_half(pool, stops, ok, check, extra, h1, h2):
         if f1.done() and f2.done():  # neither answered: a failure goes up as before; else (stopped) keep both out
             errs = [f.exception() for f in (f1, f2) if f.exception()]
             for e in errs:  # the client leaving, signed-out, or the step's deadline outranks a server error
-                if isinstance(e, (ClientGone, RequestDeadline, AuthSignedOutError)):
+                if isinstance(e, AbortRequest):
                     raise e
             if errs:
                 raise errs[0]
@@ -3261,7 +3281,7 @@ def doctor(body, model, rounds=3, gone=lambda: False, info=None):
                 BAD.update(out_hash(body["contents"][ci]["parts"][pi]) for ci, pi in found)
                 BAD_FILE.write_text(json.dumps(sorted(BAD)))
             return text
-    except (ClientGone, RequestDeadline, AuthSignedOutError):
+    except AbortRequest:
         raise
     except Exception as e:  # network or auth trouble mid-search: fall back to the usual note, don't fail the step
         log(f"{model}: doctor stopped: {e}")
@@ -3894,7 +3914,7 @@ def ask_in_chat(note, model, kept, body):
     try:
         text = strip_web_artifacts("".join(assist(note.strip(), model, session=kept["session"], keep=True, out=o,
                                                   known_ids=known_ids)))
-    except (ClientGone, RequestDeadline, AuthSignedOutError):  # out of time or signed out: keep first reply / fail fast
+    except AbortRequest:  # out of time or signed out: keep first reply / fail fast
         raise
     except Exception as e:
         log(f"{model}: asking again in the same chat failed ({e})")
@@ -4642,9 +4662,10 @@ class ProseStreamer:
 
 _REAL_ASSIST = assist
 EARLY_THOUGHT_TEXT = "Waiting for Gemini Enterprise..."
+MAX_BODY_BYTES = 64 * 1024 * 1024  # 64 MiB ceiling before allocating POST body
 
 
-def _early_thought_delay():
+def _early_thought_delay(cfg=None):
     env = os.environ.get("GEMPROXY_EARLY_THOUGHT_DELAY_S")
     if env is not None:
         try:
@@ -4652,7 +4673,8 @@ def _early_thought_delay():
         except ValueError:
             return 0.0
     try:
-        return max(0.0, float(load_config().get("early_thought_delay_s", 0.0) or 0.0))
+        src = cfg if isinstance(cfg, dict) else load_config()
+        return max(0.0, float(src.get("early_thought_delay_s", 0.0) or 0.0))
     except (TypeError, ValueError):
         return 0.0
 
@@ -4713,9 +4735,194 @@ def _release_concurrency_slot(acquired):
         _CONC_COND.notify()
 
 
-class H(BaseHTTPRequestHandler):
+def _teardown_runtime(is_relay=False):
+    global ACCOUNT_LEASE
+    if not is_relay:
+        save_sessions_state()
+    if SESSION_POOL is not None:
+        SESSION_POOL.shutdown(timeout=1.5)
+    HTTP_POOL.clear()
+    if ACCOUNT_LEASE is not None:
+        ACCOUNT_LEASE.release()
+        ACCOUNT_LEASE = None
+
+
+class SSEResponseWriter:
+    """Thread-safe chunked SSE writer with optional delayed pre-thinking ack."""
+
+    def __init__(self, handler, is_sse):
+        self._h = handler
+        self.is_sse = bool(is_sse)
+        self._lock = threading.Lock()
+        self._started = False
+        self._done = False
+        self._timer = None
+
+    def _write_frame_unlocked(self, payload):
+        if client_gone(self._h.connection):
+            raise ClientGone("client disconnected")
+        try:
+            if not self._started:
+                self._h.send_response(200)
+                self._h.send_header("content-type", "text/event-stream")
+                self._h.send_header("cache-control", "no-cache")
+                self._h.send_header("transfer-encoding", "chunked")
+                self._h.end_headers()
+                self._started = True
+            raw_frame = f"data: {json.dumps(payload)}\r\n\r\n".encode("utf-8")
+            self._h.wfile.write(f"{len(raw_frame):x}\r\n".encode("ascii") + raw_frame + b"\r\n")
+            self._h.wfile.flush()
+        except OSError as exc:
+            raise ClientGone("client disconnected") from exc
+
+    def emit(self, payload):
+        self.cancel_ack()
+        with self._lock:
+            if self._done:
+                return
+            self._write_frame_unlocked(payload)
+
+    def arm_ack(self, delay_s):
+        if not self.is_sse or delay_s <= 0.0 or self._timer is not None or is_signed_out():
+            return
+        def _fire():
+            with self._lock:
+                if self._started or self._done:
+                    return
+                try:
+                    self._write_frame_unlocked({
+                        "candidates": [{"content": {"role": "model", "parts": [{"text": EARLY_THOUGHT_TEXT, "thought": True}]}, "index": 0}]
+                    })
+                except (OSError, ClientGone):
+                    pass
+        t = threading.Timer(delay_s, _fire)
+        t.daemon = True
+        self._timer = t
+        t.start()
+
+    def cancel_ack(self):
+        t = self._timer
+        if t is not None:
+            t.cancel()
+
+    def abort(self):
+        self.cancel_ack()
+        with self._lock:
+            self._done = True
+        self._h.close_connection = True
+
+    def finish_error(self, fail_payload):
+        self.cancel_ack()
+        with self._lock:
+            self._done = True
+            if self._started:
+                try:
+                    self._write_frame_unlocked(fail_payload)
+                    self._h.wfile.write(b"0\r\n\r\n")
+                    self._h.wfile.flush()
+                except (OSError, ClientGone):
+                    pass
+                self._h.close_connection = True
+                return
+        self._h.send_json(502, fail_payload)
+
+    def finish_ok(self, out, verb, prose_streamer):
+        self.cancel_ack()
+        if verb == "generateContent":
+            return self._h.send_json(200, out)
+        parts = out["candidates"][0]["content"]["parts"]
+        with self._lock:
+            self._done = True
+            if self._started:
+                if prose_streamer.emitted_text and parts and "text" in parts[0]:
+                    emitted, final_txt = prose_streamer.emitted_text, parts[0]["text"]
+                    if final_txt.startswith(emitted):
+                        rem = final_txt[len(emitted):]
+                    elif final_txt in emitted:
+                        rem = ""
+                    else:
+                        max_k = min(len(emitted), len(final_txt))
+                        ov = next((k for k in range(max_k, 0, -1) if emitted.endswith(final_txt[:k])), 0)
+                        rem = final_txt[ov:]
+                    out["candidates"][0]["content"]["parts"] = ([{"text": rem}] if rem else []) + parts[1:] or [{"text": ""}]
+                try:
+                    self._write_frame_unlocked(out)
+                    self._h.wfile.write(b"0\r\n\r\n")
+                    self._h.wfile.flush()
+                except (OSError, ClientGone):
+                    self._h.close_connection = True
+                return
+        data = (f"data: {json.dumps(out)}\r\n\r\n" if self.is_sse else json.dumps([out])).encode()
+        self._h.send_response(200)
+        self._h.send_header("content-type", "text/event-stream" if self.is_sse else "application/json")
+        self._h.send_header("content-length", str(len(data)))
+        self._h.end_headers()
+        self._h.wfile.write(data)
+
+
+class _RequestTelemetryScope:
+    """Manages concurrency slot, busy counter, inflight tag, and conversation tracking with guaranteed unwind."""
+
+    def __init__(self, max_conc, max_wait_s, gone_fn):
+        self.max_conc = max_conc
+        self.max_wait_s = max_wait_s
+        self.gone_fn = gone_fn
+        self.slot_acquired = False
+        self.busy_started = False
+        self.inflight_started = False
+        self.conv_started = False
+        self.tag = None
+        self.cid = None
+        self.model = None
+        self.is_sub = False
+        self.stop_kind = "error"
+        self.tool_calls = 0
+        self.is_side_call = False
+
+    def acquire_slot(self):
+        if self.max_conc > 0:
+            self.slot_acquired = _acquire_concurrency_slot(self.max_conc, self.max_wait_s, self.gone_fn)
+            return self.slot_acquired
+        return True
+
+    def start_tracking(self, model, path, body):
+        self.model = model
+        with INFLIGHT_LOCK:
+            STATE.update(requests=STATE["requests"] + 1, last_request=time.time(), last_model=model,
+                         busy=STATE["busy"] + 1)
+        self.busy_started = True
+        tag_m = re.match(r"/s/([\w-]+)/", path)
+        self.tag = tag_m[1] if tag_m else None
+        self.cid = _extract_conv_id(body)
+        self.is_sub = bool(_is_delegated_subagent(body) or _is_native_subagent(body))
+        inflight(self.tag, 1)
+        self.inflight_started = True
+        _track_conv_start(self.cid, self.tag, model, self.is_sub)
+        self.conv_started = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        _release_concurrency_slot(self.slot_acquired)
+        TIMING.request = None
+        if self.busy_started:
+            with INFLIGHT_LOCK:
+                STATE["busy"] -= 1
+        if self.inflight_started:
+            inflight(self.tag, -1)
+        if self.conv_started:
+            _track_conv_end(self.cid, self.tag, self.model, self.is_sub, self.stop_kind,
+                            tool_calls=self.tool_calls, is_side_call=self.is_side_call)
+
+
+class _BaseProxyHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     disable_nagle_algorithm = True
+    _PROXY_HEADERS = (
+        "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto",
+        "forwarded", "tailscale-user-login", "tailscale-headers-info",
+    )
 
     def log_message(self, fmt, *a):
         if "/health" not in self.path:  # the tray polls every few seconds
@@ -4740,11 +4947,6 @@ class H(BaseHTTPRequestHandler):
     def _listen_port(self):
         addr = getattr(getattr(self, "server", None), "server_address", None)
         return addr[1] if isinstance(addr, tuple) and len(addr) >= 2 else PORT
-
-    _PROXY_HEADERS = (
-        "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto",
-        "forwarded", "tailscale-user-login", "tailscale-headers-info",
-    )
 
     def _is_loopback(self):
         addr = self.client_address[0] if getattr(self, "client_address", None) else ""
@@ -4778,28 +4980,110 @@ class H(BaseHTTPRequestHandler):
                                        "status": "PERMISSION_DENIED"}})
         return False
 
+    def send_json(self, code, obj, extra_headers=None):
+        b = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(b)))
+        if extra_headers:
+            for hk, hv in extra_headers.items():
+                self.send_header(hk, str(hv))
+        if self.close_connection:
+            self.send_header("connection", "close")
+        self.end_headers()
+        self.wfile.write(b)
+
+    def from_browser(self):
+        """Web pages can POST to localhost (e.g. /shutdown, or prompts on the user's account). Agy, T3
+        and the tray never send these headers; browsers always do on cross-site requests."""
+        if self.headers.get("origin") or self.headers.get("sec-fetch-site") not in (None, "none"):
+            self.close_connection = True
+            self.send_json(403, {"error": {"code": 403, "message": "browser requests are not allowed",
+                                           "status": "PERMISSION_DENIED"}})
+            return True
+        return False
+
+    def _read_body_bytes(self, path):
+        cl_raw = self.headers.get("content-length")
+        if cl_raw is None:
+            return b""
+        try:
+            n = int(cl_raw)
+        except ValueError:
+            self.close_connection = True
+            self.send_json(400, {"error": {"code": 400, "message": "invalid Content-Length header", "status": "INVALID_ARGUMENT"}})
+            return None
+        if n < 0:
+            self.close_connection = True
+            self.send_json(400, {"error": {"code": 400, "message": "negative Content-Length header", "status": "INVALID_ARGUMENT"}})
+            return None
+        if n > MAX_BODY_BYTES:
+            self.close_connection = True
+            self.send_json(413, {"error": {"code": 413, "message": f"request body too large ({n} > {MAX_BODY_BYTES} bytes)",
+                                           "status": "RESOURCE_EXHAUSTED"}})
+            return None
+        try:
+            return self.rfile.read(n)
+        except (MemoryError, OverflowError):
+            gc.collect()
+            log(f"do_POST MemoryError reading {n} bytes on {path}")
+            self.close_connection = True
+            self.send_json(503, {"error": {"code": 503, "message": "Connector memory exhausted reading request; retry shortly.",
+                                           "status": "RESOURCE_EXHAUSTED"}}, extra_headers={"Retry-After": "5"})
+            return None
+
+    def _post_shutdown(self, query):
+        if not self._require_loopback_admin():
+            return
+        qs = urllib.parse.parse_qs(query)
+        force = (qs.get("force") or [""])[0].lower() in ("1", "true", "yes")
+        if not force:
+            now_ts = time.time()
+            with INFLIGHT_LOCK:
+                busy_n = int(STATE.get("busy", 0) or 0)
+                busy_sub = int(BUSY_SUBAGENTS or 0)
+                active_tags = list(INFLIGHT.keys())
+                active_convs = list(INFLIGHT_CONVS.keys())
+                active_tc = [
+                    cid for cid, rc in RECENT_CONVS.items()
+                    if rc.get("last_stop_kind") == "tool_call"
+                    and rc.get("last_activity_ts") is not None
+                    and (now_ts - rc["last_activity_ts"]) < TOOL_CALL_TTL_S
+                ]
+            if busy_n > 0 or busy_sub > 0 or active_tags or active_convs or active_tc:
+                return self.send_json(409, {
+                    "ok": False, "error": "connector is busy", "busy": busy_n,
+                    "busy_subagents": busy_sub, "inflight_tags": active_tags,
+                    "inflight_conversations": active_convs, "active_tool_calls": active_tc,
+                })
+        self.send_json(200, {"ok": True})
+        is_relay = isinstance(self, RelayHandler) or self._is_relay_mode()
+        def _stop():
+            time.sleep(0.15)
+            _teardown_runtime(is_relay=is_relay)
+            os._exit(0)
+        threading.Thread(target=_stop, daemon=True).start()
+
     def _relay_request(self, method, raw_body=b"", timeout=None):
         if self.headers.get("x-gemproxy-relay-hop"):
             self.close_connection = True
-            self.send_json(502, {"error": {"code": 502, "message": "relay loop detected (upstream_url points to a relay)",
-                                           "status": "FAILED_PRECONDITION"}})
-            return
+            return self.send_json(502, {"error": {"code": 502, "message": "relay loop detected (upstream_url points to a relay)",
+                                                  "status": "FAILED_PRECONDITION"}})
         cfg = self._cfg()
         listen_port = self._listen_port()
         upstream = str(cfg.get("upstream_url") or "").strip().rstrip("/")
         token = str(cfg.get("relay_token") or "").strip()
         parsed = urllib.parse.urlsplit(upstream)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            self.send_json(502, {"error": {"code": 502, "message": f"invalid upstream_url: {upstream!r}",
-                                           "status": "UNAVAILABLE"}})
-            return
-        base_path = parsed.path.rstrip("/")
-        req_path = base_path + self.path
-        is_health = self.path.split("?")[0].rstrip("/") in ("", "/health")
-        is_inflight = self.path.split("?")[0].startswith("/inflight/")
+            return self.send_json(502, {"error": {"code": 502, "message": f"invalid upstream_url: {upstream!r}",
+                                                  "status": "UNAVAILABLE"}})
+        target_url = f"{upstream}{self.path}"
+        req_path = self.path.split("?")[0].rstrip("/")
+        is_health = req_path in ("", "/health")
+        is_inflight = req_path.startswith("/inflight/")
         track_busy = not is_health and not is_inflight
         req_timeout = timeout if timeout is not None else (5.0 if (is_health or is_inflight) else STALL)
-        hdrs = {"X-Gemproxy-Relay-Hop": "1"}
+        hdrs = {"X-Gemproxy-Relay-Hop": "1", "accept-encoding": "identity"}
         if token:
             hdrs["Authorization"] = f"Bearer {token}"
         ct = self.headers.get("content-type")
@@ -4807,17 +5091,17 @@ class H(BaseHTTPRequestHandler):
             hdrs["Content-Type"] = ct
         if raw_body:
             hdrs["Content-Length"] = str(len(raw_body))
-        conn = None
+        resp = None
         headers_sent = False
         resp_is_sse = False
         if track_busy:
             with INFLIGHT_LOCK:
                 STATE["busy"] += 1
         try:
-            conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
-            conn = conn_cls(parsed.hostname, parsed.port, timeout=req_timeout)
-            conn.request(method, req_path, body=raw_body if method == "POST" else None, headers=hdrs)
-            resp = conn.getresponse()
+            resp = HTTP_POOL.request(
+                method, target_url, body=raw_body if method == "POST" else b"",
+                headers=hdrs, timeout=req_timeout, stream=True, raise_for_status=False,
+            )
             if is_health:
                 data = resp.read()
                 if resp.status == 200:
@@ -4834,8 +5118,7 @@ class H(BaseHTTPRequestHandler):
                 })
             resp_ct = resp.getheader("content-type", "application/octet-stream")
             resp_is_sse = "text/event-stream" in resp_ct.lower()
-            is_stream = resp_is_sse or resp.chunked
-            if is_stream:
+            if resp_is_sse or resp.chunked:
                 self.send_response(resp.status)
                 self.send_header("content-type", resp_ct)
                 self.send_header("cache-control", "no-cache")
@@ -4843,13 +5126,11 @@ class H(BaseHTTPRequestHandler):
                 self.end_headers()
                 headers_sent = True
                 while True:
-                    chunk = resp.read1(8192) if hasattr(resp, "read1") else resp.read(8192)
+                    chunk = resp.read1(8192)
                     if not chunk:
                         break
                     self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
                     self.wfile.flush()
-                if not resp.chunked and getattr(resp, "length", 0):
-                    raise http.client.IncompleteRead(b"", resp.length)
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
             else:
@@ -4890,34 +5171,36 @@ class H(BaseHTTPRequestHandler):
             if track_busy:
                 with INFLIGHT_LOCK:
                     STATE["busy"] = max(0, STATE["busy"] - 1)
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+            if resp is not None:
+                resp.close()
 
-    def send_json(self, code, obj, extra_headers=None):
-        b = json.dumps(obj).encode()
-        self.send_response(code)
-        self.send_header("content-type", "application/json")
-        self.send_header("content-length", str(len(b)))
-        if extra_headers:
-            for hk, hv in extra_headers.items():
-                self.send_header(hk, str(hv))
-        if self.close_connection:
-            self.send_header("connection", "close")
-        self.end_headers()
-        self.wfile.write(b)
 
-    def from_browser(self):
-        """Web pages can POST to localhost (e.g. /shutdown, or prompts on the user's account). Agy, T3
-        and the tray never send these headers; browsers always do on cross-site requests."""
-        if self.headers.get("origin") or self.headers.get("sec-fetch-site") not in (None, "none"):
-            self.close_connection = True
-            self.send_json(403, {"error": {"code": 403, "message": "browser requests are not allowed",
-                                           "status": "PERMISSION_DENIED"}})
-            return True
-        return False
+class RelayHandler(_BaseProxyHandler):
+    """Browserless relay HTTP handler forwarding requests to a primary gemproxy."""
+
+    def do_GET(self):
+        if self.from_browser() or not self._check_remote_auth():
+            return
+        return self._relay_request("GET")
+
+    def do_POST(self):
+        if self.from_browser() or not self._check_remote_auth():
+            return
+        path, _, query = self.path.partition("?")
+        if path == "/shutdown":
+            return self._post_shutdown(query)
+        raw = self._read_body_bytes(path)
+        if raw is None:
+            return
+        if path in ("/browser", "/debug/raw"):
+            if not self._require_loopback_admin():
+                return
+            return self.send_json(400, {"error": {"code": 400, "message": f"{path} is unavailable in relay mode",
+                                                  "status": "FAILED_PRECONDITION"}})
+        return self._relay_request("POST", raw)
+
+
+class H(_BaseProxyHandler):
 
     def do_GET(self):
         if self.from_browser() or not self._check_remote_auth():
@@ -4959,7 +5242,8 @@ class H(BaseHTTPRequestHandler):
                     SESS_LOCK.release()
             else:
                 warm_sessions = _LAST_WARM_SESSIONS
-            max_conc = int(self._cfg().get("max_concurrent_requests", 0) or 0)
+            req_cfg = self._cfg()
+            max_conc = int(req_cfg.get("max_concurrent_requests", 0) or 0)
             with _CONC_LOCK:
                 queued_n = _CONC_QUEUED
             health = {
@@ -4970,14 +5254,15 @@ class H(BaseHTTPRequestHandler):
                 "backpressure": bool(queued_n > 0 or (max_conc > 0 and state.get("busy", 0) >= max_conc)),
                 "version": VERSION,
                 "uptime": int(time.time() - state["started"]),
-                "port": self._listen_port(), "app_url": APP_URL, "dir": str(HERE),
+                "port": self._listen_port(), "app_url": req_cfg.get("app_url") or APP_URL, "dir": str(HERE),
             }
             if not self._is_loopback():
                 health.pop("dir", None)
                 health.pop("app_url", None)
             return self.send_json(200, health)
+        ctx_limit = int(self._cfg().get("context_tokens", DEFAULTS["context_tokens"]))
         info = lambda k: {"name": f"models/{k}", "displayName": MODELS[k], "baseModelId": k,
-                          "inputTokenLimit": int(load_config()["context_tokens"]), "outputTokenLimit": 65536,
+                          "inputTokenLimit": ctx_limit, "outputTokenLimit": 65536,
                           "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]}
         if path.endswith("/models"):
             return self.send_json(200, {"models": [info(k) for k in MODELS]})
@@ -4986,63 +5271,32 @@ class H(BaseHTTPRequestHandler):
             return self.send_json(200, info(m.group(1)))
         self.send_json(404, {"error": {"code": 404, "message": f"not found: {path}", "status": "NOT_FOUND"}})
 
+    def _post_browser(self, body):
+        if AUTH is None:
+            return self.send_json(503, {"error": {"code": 503, "message": "connector browser not initialized", "status": "UNAVAILABLE"}})
+        save_config(show_browser=bool(body.get("show")))
+        AUTH.cmds.put("show" if body.get("show") else "hide")
+        return self.send_json(200, {"ok": True})
+
+    def _post_debug_raw(self, body):
+        if AUTH is None:
+            return self.send_json(503, {"error": {"code": 503, "message": "connector browser not initialized", "status": "UNAVAILABLE"}})
+        if not isinstance(body.get("prompt"), str):
+            return self.send_json(400, {"error": {"code": 400, "message": "missing string 'prompt' field", "status": "INVALID_ARGUMENT"}})
+        o = {"raw": []} if body.get("full") else None  # "full": also return every streamed object
+        text = "".join(assist(body["prompt"], body.get("model"), out=o, tools=body.get("toolsSpec")))
+        return self.send_json(200, {"text": text, **({"raw": o["raw"]} if o else {})})
+
     def do_POST(self):
         if self.from_browser() or not self._check_remote_auth():
             return
         path, _, query = self.path.partition("?")
         if path == "/shutdown":
-            if not self._require_loopback_admin():
-                return
-            qs = urllib.parse.parse_qs(query)
-            force = (qs.get("force") or [""])[0].lower() in ("1", "true", "yes")
-            if not force:
-                now_ts = time.time()
-                with INFLIGHT_LOCK:
-                    busy_n = int(STATE.get("busy", 0) or 0)
-                    busy_sub = int(BUSY_SUBAGENTS or 0)
-                    active_tags = list(INFLIGHT.keys())
-                    active_convs = list(INFLIGHT_CONVS.keys())
-                    active_tc = [
-                        cid for cid, rc in RECENT_CONVS.items()
-                        if rc.get("last_stop_kind") == "tool_call"
-                        and rc.get("last_activity_ts") is not None
-                        and (now_ts - rc["last_activity_ts"]) < TOOL_CALL_TTL_S
-                    ]
-                if busy_n > 0 or busy_sub > 0 or active_tags or active_convs or active_tc:
-                    return self.send_json(409, {
-                        "ok": False,
-                        "error": "connector is busy",
-                        "busy": busy_n,
-                        "busy_subagents": busy_sub,
-                        "inflight_tags": active_tags,
-                        "inflight_conversations": active_convs,
-                        "active_tool_calls": active_tc,
-                    })
-            self.send_json(200, {"ok": True})
-            is_relay = self._is_relay_mode()
-            def _stop():
-                time.sleep(0.15)
-                if not is_relay:
-                    save_sessions_state()
-                if SESSION_POOL is not None:
-                    SESSION_POOL.shutdown(timeout=1.5)
-                HTTP_POOL.clear()
-                if ACCOUNT_LEASE is not None:
-                    ACCOUNT_LEASE.release()
-                os._exit(0)
-            threading.Thread(target=_stop, daemon=True).start()
-            return
-        m = re.search(r"/models/([^/:]+):(\w+)$", path)
+            return self._post_shutdown(query)
         started = time.perf_counter()
-        n = int(self.headers.get("content-length", 0))
-        try:
-            raw = self.rfile.read(n)
-        except MemoryError:
-            gc.collect()
-            log(f"do_POST MemoryError reading {n} bytes on {path}")
-            self.close_connection = True
-            return self.send_json(503, {"error": {"code": 503, "message": "Connector memory exhausted reading request; retry shortly.",
-                                                  "status": "RESOURCE_EXHAUSTED"}}, extra_headers={"Retry-After": "5"})
+        raw = self._read_body_bytes(path)
+        if raw is None:
+            return
         if path in ("/browser", "/debug/raw"):
             if not self._require_loopback_admin():
                 return
@@ -5056,7 +5310,7 @@ class H(BaseHTTPRequestHandler):
         except MemoryError:
             raw = None
             gc.collect()
-            log(f"do_POST MemoryError parsing {n} bytes JSON on {path}")
+            log(f"do_POST MemoryError parsing JSON on {path}")
             self.close_connection = True
             return self.send_json(503, {"error": {"code": 503, "message": "Connector memory exhausted parsing request; retry shortly.",
                                                   "status": "RESOURCE_EXHAUSTED"}}, extra_headers={"Retry-After": "5"})
@@ -5066,18 +5320,11 @@ class H(BaseHTTPRequestHandler):
         raw = None
         if not isinstance(body, dict):
             return self.send_json(400, {"error": {"code": 400, "message": "JSON body must be an object", "status": "INVALID_ARGUMENT"}})
-        if path == "/browser":  # tray "Show browser window": swap only the browser, keep serving
-            if AUTH is None:
-                return self.send_json(503, {"error": {"code": 503, "message": "connector browser not initialized", "status": "UNAVAILABLE"}})
-            save_config(show_browser=bool(body.get("show")))
-            AUTH.cmds.put("show" if body.get("show") else "hide")
-            return self.send_json(200, {"ok": True})
-        if path == "/debug/raw":  # one raw prompt, no wrapping or retries; for diagnosing policy blocks
-            if AUTH is None:
-                return self.send_json(503, {"error": {"code": 503, "message": "connector browser not initialized", "status": "UNAVAILABLE"}})
-            o = {"raw": []} if body.get("full") else None  # "full": also return every streamed object
-            text = "".join(assist(body["prompt"], body.get("model"), out=o, tools=body.get("toolsSpec")))
-            return self.send_json(200, {"text": text, **({"raw": o["raw"]} if o else {})})
+        if path == "/browser":
+            return self._post_browser(body)
+        if path == "/debug/raw":
+            return self._post_debug_raw(body)
+        m = re.search(r"/models/([^/:]+):(\w+)$", path)
         if not m:
             return self.send_json(404, {"error": {"code": 404, "message": path, "status": "NOT_FOUND"}})
         model, verb = m.groups()
@@ -5085,52 +5332,17 @@ class H(BaseHTTPRequestHandler):
             return self.send_json(200, {"totalTokens": len(json.dumps(body)) // 4})
         if verb not in ("generateContent", "streamGenerateContent"):
             return self.send_json(400, {"error": {"code": 400, "message": f"unsupported {verb}", "status": "INVALID_ARGUMENT"}})
+        return self._post_model_verb(path, model, verb, body, started)
+
+    def _post_model_verb(self, path, model, verb, body, started):
         req_cfg = self._cfg()
         max_conc = int(req_cfg.get("max_concurrent_requests", 0) or 0)
-        slot_acquired = False
-        busy_started = False
-        inflight_started = False
-        conv_started = False
-        tag = None
-        cid = None
-        is_sub = False
-        stop_kind, resp_tool_calls = "error", 0
-        kept = {}
+        max_wait_s = float(req_cfg.get("max_queue_wait_s", 30.0) or 30.0)
         is_sse = verb == "streamGenerateContent" and "alt=sse" in self.path
-        sse_started = False
-        sse_done = False
-        sse_lock = threading.Lock()
-        ack_timer = None
+        writer = SSEResponseWriter(self, is_sse)
+        kept = {}
         summary = False
         main_step, sent = False, None
-
-        def _write_sse_frame_unlocked(payload):
-            nonlocal sse_started
-            if client_gone(self.connection):
-                raise ClientGone("client disconnected")
-            try:
-                if not sse_started:
-                    self.send_response(200)
-                    self.send_header("content-type", "text/event-stream")
-                    self.send_header("cache-control", "no-cache")
-                    self.send_header("transfer-encoding", "chunked")
-                    self.end_headers()
-                    sse_started = True
-                raw_frame = f"data: {json.dumps(payload)}\r\n\r\n".encode("utf-8")
-                self.wfile.write(f"{len(raw_frame):x}\r\n".encode("ascii") + raw_frame + b"\r\n")
-                self.wfile.flush()
-            except OSError as exc:
-                raise ClientGone("client disconnected") from exc
-
-        def send_sse_frame(payload):
-            t = ack_timer
-            if t is not None:
-                t.cancel()
-            with sse_lock:
-                if sse_done:
-                    return
-                _write_sse_frame_unlocked(payload)
-
         prose_streamer = ProseStreamer(lambda _: None)
         prompt, files, full, usage_keys, usage_key_map = None, [], "", (), None
         original = body
@@ -5139,395 +5351,322 @@ class H(BaseHTTPRequestHandler):
                   "t0": time.monotonic(), "fresh_reason": None,
                   "gone": lambda: client_gone(self.connection)}
         fail = None
-        try:
-            if max_conc > 0:
-                slot_acquired = _acquire_concurrency_slot(
-                    max_conc, float(req_cfg.get("max_queue_wait_s", 30.0) or 30.0),
-                    lambda: client_gone(self.connection),
-                )
-                if not slot_acquired:
+        with _RequestTelemetryScope(max_conc, max_wait_s, lambda: client_gone(self.connection)) as scope:
+            try:
+                if not scope.acquire_slot():
                     return self.send_json(
                         503,
                         {"error": {"code": 503, "message": f"connector busy (max_concurrent_requests={max_conc})",
                                     "status": "UNAVAILABLE"}},
                         extra_headers={"Retry-After": "5"},
                     )
-            norm = web_model(model)
-            if "flash" in model.lower() or norm != model:
-                log(f"remapped {model} -> {norm}")
-                model = norm
-            with INFLIGHT_LOCK:  # handler threads overlap; an unlocked += can lose a count and pin "busy"
-                STATE.update(requests=STATE["requests"] + 1, last_request=time.time(), last_model=model,
-                             busy=STATE["busy"] + 1)
-            busy_started = True
-            tag_m = re.match(r"/s/([\w-]+)/", path)
-            tag = tag_m[1] if tag_m else None
-            cid = _extract_conv_id(body)
-            is_sub = bool(_is_delegated_subagent(body) or _is_native_subagent(body))
-            inflight(tag, 1)
-            inflight_started = True
-            _track_conv_start(cid, tag, model, is_sub)
-            conv_started = True
-            TIMING.request = timing
-            incoming = body
-            body = strip_bad(body)
-            summary = is_compaction(body)
-            if summary:
-                body = with_compact_note(body)
-            original = body
-            has_tools = bool(original.get("tools")) or any("functionCall" in p for c in original.get("contents") or []
-                                                           for p in c.get("parts", []))
-            last_u_txt = ""
-            for _c in reversed(original.get("contents") or []):
-                if speaker(_c) == "USER":
-                    last_u_txt = "\n".join(p.get("text", "") for p in _c.get("parts", []) if isinstance(p.get("text"), str))
-                    break
-            keep_greeting = bool(re.search(r"\b(?:who|what) are you\b|\byour name\b", last_u_txt, re.I))
-            prose_streamer = ProseStreamer(
-                lambda txt: send_sse_frame({"candidates": [{"content": {"role": "model", "parts": [{"text": txt}]}, "index": 0}]}),
-                enabled=(is_sse and not summary and not has_tools),
-                keep_greeting=keep_greeting,
-            )
-            if is_sse:
-                timing["on_thought"] = lambda txt: send_sse_frame(
-                    {"candidates": [{"content": {"role": "model", "parts": [{"text": txt, "thought": True}]}, "index": 0}]}
+                norm = web_model(model)
+                if "flash" in model.lower() or norm != model:
+                    log(f"remapped {model} -> {norm}")
+                    model = norm
+                scope.start_tracking(model, path, body)
+                TIMING.request = timing
+                body = strip_bad(body)
+                summary = is_compaction(body)
+                if summary:
+                    body = with_compact_note(body)
+                original = body
+                has_tools = bool(original.get("tools")) or any("functionCall" in p for c in original.get("contents") or []
+                                                               for p in c.get("parts", []))
+                last_u_txt = ""
+                for _c in reversed(original.get("contents") or []):
+                    if speaker(_c) == "USER":
+                        last_u_txt = "\n".join(p.get("text", "") for p in _c.get("parts", []) if isinstance(p.get("text"), str))
+                        break
+                keep_greeting = bool(re.search(r"\b(?:who|what) are you\b|\byour name\b", last_u_txt, re.I))
+                prose_streamer = ProseStreamer(
+                    lambda txt: writer.emit({"candidates": [{"content": {"role": "model", "parts": [{"text": txt}]}, "index": 0}]}),
+                    enabled=(is_sse and not summary and not has_tools),
+                    keep_greeting=keep_greeting,
                 )
-                timing["on_delta"] = prose_streamer.feed
-                timing["on_attempt"] = prose_streamer.reset_attempt
-            usage_keys = prefix_keys(original, model, range(1, len(original.get("contents", [])) + 1))
-            usage_key_map = dict(usage_keys)
-            raw_snapshot = raw if body is incoming and raw else None
-            del incoming, raw
-            t0 = time.perf_counter()
-            sent, sent_files = None, 0
-            # Compaction summaries and one-turn toolless side calls (titles) never continue: keeping them only
-            # evicted live chats and cost a delete each (live: 977 side calls, 140 summaries).
-            main_step = not summary and bool(original.get("tools") or len(original.get("contents") or []) > 1)
-            keep = load_config()["reuse_sessions"] and main_step
-            short_circuit = False
-            if not summary and pre_short_circuit(body):
-                short_circuit = True
-                set_fresh_reason("short_circuit")
-                log(f"{model}: ended a bookkeeping-only turn before calling upstream")
-                keys = request_keys(original, model, usage_key_map) if keep else {}
-                e = claim_session(original, model, keys) if keep else None
-                if e:
-                    kept.update(session=e["session"], file_ids=e.get("files", []), synced_n=e["n"],
-                                file_tokens=e.get("file_tokens", 0))
-                text = _closing_turn_token(body)
-                stream_end = time.perf_counter()
-            else:
-                keys = request_keys(body, model, usage_key_map)
-                limit = learned_limit(body, model, keys)
-                cut, limit0 = body, limit
-                def _ensure_usage_keys():
-                    nonlocal usage_keys, usage_key_map
-                    if not usage_keys:
-                        usage_keys = prefix_keys(original, model, range(1, len(original.get("contents", [])) + 1))
-                        usage_key_map = dict(usage_keys)
+                if is_sse:
+                    timing["on_thought"] = lambda txt: writer.emit(
+                        {"candidates": [{"content": {"role": "model", "parts": [{"text": txt, "thought": True}]}, "index": 0}]}
+                    )
+                    timing["on_delta"] = prose_streamer.feed
+                    timing["on_attempt"] = prose_streamer.reset_attempt
+                usage_keys = prefix_keys(original, model, range(1, len(original.get("contents", [])) + 1))
+                usage_key_map = dict(usage_keys)
+                t0 = time.perf_counter()
+                sent, sent_files = None, 0
+                main_step = not summary and bool(original.get("tools") or len(original.get("contents") or []) > 1)
+                scope.is_side_call = not main_step and not summary
+                keep = bool(req_cfg.get("reuse_sessions", True)) and main_step
+                short_circuit = False
+                if not summary and pre_short_circuit(body):
+                    short_circuit = True
+                    set_fresh_reason("short_circuit")
+                    log(f"{model}: ended a bookkeeping-only turn before calling upstream")
+                    keys = request_keys(original, model, usage_key_map) if keep else {}
+                    e = claim_session(original, model, keys) if keep else None
+                    if e:
+                        kept.update(session=e["session"], file_ids=e.get("files", []), synced_n=e["n"],
+                                    file_tokens=e.get("file_tokens", 0))
+                    text = _closing_turn_token(body)
+                    stream_end = time.perf_counter()
+                else:
+                    keys = request_keys(body, model, usage_key_map)
+                    limit = learned_limit(body, model, keys)
+                    cut, limit0 = body, limit
+                    def _ensure_usage_keys():
+                        nonlocal usage_keys, usage_key_map
+                        if not usage_keys:
+                            usage_keys = prefix_keys(original, model, range(1, len(original.get("contents", [])) + 1))
+                            usage_key_map = dict(usage_keys)
 
-                def fresh(b, note="", out=None, built=None):
-                    """complete() in a fresh chat on body b (note goes before the reply), cut to fit Gemini Enterprise's
-                    size limit, learning the limit on a rejection. Every fresh path uses this: a reused chat can grow
-                    past the limit, and a redo or retry of it used to fail the step. Returns (text, cut body, prompt)."""
-                    nonlocal limit, cut
-                    for attempt in range(4):
-                        p, f = built if built and not attempt else build_prompt(b)
-                        if len(p) > limit:
-                            log(f"{model}: {len(p):,} chars is over Gemini Enterprise's size limit; "
-                                f"cut the largest tool outputs to fit {limit:,}")
-                            b = shrink(b, limit, initial_len=len(p))
-                            p, f = build_prompt(b)
-                        cut = b  # what was sent, even if it then raises (a block's recovery must not resend more)
-                        _write_debug(HERE / "last_prompt.txt", p)
-                        i = p.rfind("[ASSISTANT]")
-                        q = (p[:i] + note + p[i:] if i >= 0 else note + p) if note else p
-                        fb_prompt = None
-                        if summary and len(q) > SAFE_SIZE:
-                            def _shrink_for_fallback(b_in=b, note_in=note):
-                                log(f"{model}: shrinking blocked compaction prompt from {len(q):,} to <= {SAFE_SIZE:,} before {FALLBACK} fallback")
-                                sb = shrink(b_in, SAFE_SIZE)
-                                sp, sf = build_prompt(sb)
-                                si = sp.rfind("[ASSISTANT]")
-                                sq = (sp[:si] + note_in + sp[si:] if si >= 0 else note_in + sp) if note_in else sp
-                                return sq, sf
-                            fb_prompt = _shrink_for_fallback
-                        try:
-                            t = complete(q, model, files=f, out=out, fallback_prompt=fb_prompt)
-                            if limit < limit0:  # lowered here or by an earlier call this step
-                                _ensure_usage_keys()
-                                record_limit(original, model, limit, usage_key_map)
-                            return t, b, p
-                        except Blocked:
-                            if summary and len(q) > SAFE_SIZE and web_model(model) == FALLBACK and fb_prompt is not None and not result_spots(b):
-                                sq, sf = fb_prompt()
-                                if len(sq) < len(q):
-                                    t = complete(sq, FALLBACK, tries=2, files=sf, out=out, fallback=False)
-                                    return t, shrink(b, SAFE_SIZE), sq
-                            if limit < limit0:  # a block is an answer: this size went through
-                                _ensure_usage_keys()
-                                record_limit(original, model, limit, usage_key_map)
-                            raise
-                        except RuntimeError as e:
-                            err_s = str(e)
-                            if (TOO_BIG not in err_s and "SAFETY_CHECK_UNAVAILABLE" not in err_s
-                                    and "reduce the input size" not in err_s) or attempt == 3:
-                                raise
-                            limit = min(limit, SAFE_SIZE, int(len(q) * 0.7))
-
-                delay_s = _early_thought_delay() if (is_sse and main_step and not summary) else 0.0
-
-                def _arm_ack_timer():
-                    nonlocal ack_timer
-                    if delay_s <= 0.0 or ack_timer is not None:
-                        return
-                    if STATE.get("status") == "signed_out" or (
-                        AUTH is not None and callable(getattr(AUTH, "is_signed_out", None)) and AUTH.is_signed_out()
-                    ):
-                        return
-                    def _emit_early_thought():
-                        with sse_lock:
-                            if sse_started or sse_done:
-                                return
+                    def fresh(b, note="", out=None, built=None):
+                        """complete() in a fresh chat on body b (note goes before the reply), cut to fit Gemini Enterprise's
+                        size limit, learning the limit on a rejection. Every fresh path uses this: a reused chat can grow
+                        past the limit, and a redo or retry of it used to fail the step. Returns (text, cut body, prompt)."""
+                        nonlocal limit, cut
+                        for attempt in range(4):
+                            p, f = built if built and not attempt else build_prompt(b)
+                            if len(p) > limit:
+                                log(f"{model}: {len(p):,} chars is over Gemini Enterprise's size limit; "
+                                    f"cut the largest tool outputs to fit {limit:,}")
+                                b = shrink(b, limit, initial_len=len(p))
+                                p, f = build_prompt(b)
+                            cut = b  # what was sent, even if it then raises (a block's recovery must not resend more)
+                            _write_debug(HERE / "last_prompt.txt", p)
+                            i = p.rfind("[ASSISTANT]")
+                            q = (p[:i] + note + p[i:] if i >= 0 else note + p) if note else p
+                            fb_prompt = None
+                            if summary and len(q) > SAFE_SIZE:
+                                def _shrink_for_fallback(b_in=b, note_in=note):
+                                    log(f"{model}: shrinking blocked compaction prompt from {len(q):,} to <= {SAFE_SIZE:,} before {FALLBACK} fallback")
+                                    sb = shrink(b_in, SAFE_SIZE)
+                                    sp, sf = build_prompt(sb)
+                                    si = sp.rfind("[ASSISTANT]")
+                                    sq = (sp[:si] + note_in + sp[si:] if si >= 0 else note_in + sp) if note_in else sp
+                                    return sq, sf
+                                fb_prompt = _shrink_for_fallback
                             try:
-                                _write_sse_frame_unlocked({
-                                    "candidates": [{
-                                        "content": {"role": "model", "parts": [{"text": EARLY_THOUGHT_TEXT, "thought": True}]},
-                                        "index": 0,
-                                    }]
-                                })
-                            except (OSError, ClientGone):
-                                pass
-                    t = threading.Timer(delay_s, _emit_early_thought)
-                    t.daemon = True
-                    ack_timer = t
-                    t.start()
-
-                timing["on_upstream"] = _arm_ack_timer
-                try:
-                    # The size limit is per message, not per chat (reused chats passed 1M chars): a kept chat only
-                    # gets the new turns, so try it even when the full prompt would have to be cut.
-                    r = reuse(original, model, keys, summary=summary)
-                    if r:
-                        text, kept["session"], sent, sent_files, kept["file_ids"] = r
-                        kept["attached_ids"] = [_file_id(m) for m in kept["file_ids"]] if sent_files else []
-                        kept["file_tokens"] = timing.get("session_file_tokens", 0)
-                    else:  # a cut chat is kept too: the next fresh step would cut the same outputs again
-                        prompt, files = build_prompt(body)
-                        timing.setdefault("prep_done", time.perf_counter())
-                        _arm_ack_timer()
-                        full = prompt
-                        text, body, prompt = fresh(body, out=kept if keep else None, built=(prompt, files))
-                except Blocked:  # never end the user's session on a block: withhold the newest output, else explain
-                    body = cut  # the size-cut copy the block came from
-                    alt = without_last_results(body)
-                    text = None
-                    if alt is not None:
-                        log(f"{model}: still blocked; retrying with the newest tool output withheld")
-                        try:
-                            text, body, prompt = fresh(alt)  # later checks and redos use the withheld copy too
-                        except Blocked:
-                            pass
-                        except RuntimeError as e:  # still too big with the note in: the doctor tries smaller pieces
-                            if TOO_BIG not in str(e):
+                                t = complete(q, model, files=f, out=out, fallback_prompt=fb_prompt)
+                                if limit < limit0:  # lowered here or by an earlier call this step
+                                    _ensure_usage_keys()
+                                    record_limit(original, model, limit, usage_key_map)
+                                return t, b, p
+                            except Blocked:
+                                if summary and len(q) > SAFE_SIZE and web_model(model) == FALLBACK and fb_prompt is not None and not result_spots(b):
+                                    sq, sf = fb_prompt()
+                                    if len(sq) < len(q):
+                                        t = complete(sq, FALLBACK, tries=2, files=sf, out=out, fallback=False)
+                                        return t, shrink(b, SAFE_SIZE), sq
+                                if limit < limit0:  # a block is an answer: this size went through
+                                    _ensure_usage_keys()
+                                    record_limit(original, model, limit, usage_key_map)
                                 raise
-                    if text is None:
-                        log(f"{model}: still blocked with the newest output withheld; looking for an older output that trips it")
-                        info = {}
-                        if len(build_prompt(body)[0]) > limit:  # fresh(alt) may have learned a lower limit
-                            body = shrink(body, limit)
-                        text = doctor(body, model, gone=lambda: client_gone(self.connection), info=info)
-                        body = strip_bad(body)  # what the doctor answered on: later redos must not resend the trigger
-                        # the next step's body loses the trigger the same way: remember this chat under those keys
-                        original = strip_bad(original)
-                        keys = request_keys(original, model)
-                        if summary and (text is None or text in NOTES):
-                            cur_p = prompt if prompt is not None else build_prompt(body, need_files=False)[0]
-                            if len(cur_p) > SAFE_SIZE:
-                                log(f"{model}: doctor could not clear compaction block; shrinking from {len(cur_p):,} to <= {SAFE_SIZE:,}")
-                                sb = shrink(body, SAFE_SIZE)
-                                sp, sf = build_prompt(sb)
-                                if len(sp) < len(cur_p):
-                                    try:
-                                        text = complete(sp, FALLBACK, tries=2, files=sf, fallback=False)
-                                        body, prompt = sb, sp
-                                    except Blocked:
-                                        pass
-                        if text is None and info.get("error"):
-                            log(f"{model}: filter recovery cut short ({info['error']}); answered with a note")
-                            text = RECOVERY_CUT
-                        if text == GAVE_UP_TEXT:
-                            log(f"{model}: doctor: blocked with every tool output withheld; the trigger is in the conversation text")
+                            except RuntimeError as e:
+                                err_s = str(e)
+                                if (TOO_BIG not in err_s and "SAFETY_CHECK_UNAVAILABLE" not in err_s
+                                        and "reduce the input size" not in err_s) or attempt == 3:
+                                    raise
+                                limit = min(limit, SAFE_SIZE, int(len(q) * 0.7))
+
+                    delay_s = _early_thought_delay(req_cfg) if (is_sse and main_step and not summary) else 0.0
+                    try:
+                        # The size limit is per message, not per chat (reused chats passed 1M chars): a kept chat only
+                        # gets the new turns, so try it even when the full prompt would have to be cut.
+                        writer.arm_ack(delay_s)
+                        r = reuse(original, model, keys, summary=summary)
+                        if r:
+                            text, kept["session"], sent, sent_files, kept["file_ids"] = r
+                            kept["attached_ids"] = [_file_id(m) for m in kept["file_ids"]] if sent_files else []
+                            kept["file_tokens"] = timing.get("session_file_tokens", 0)
+                        else:  # a cut chat is kept too: the next fresh step would cut the same outputs again
+                            prompt, files = build_prompt(body)
+                            timing.setdefault("prep_done", time.perf_counter())
+                            full = prompt
+                            text, body, prompt = fresh(body, out=kept if keep else None, built=(prompt, files))
+                    except Blocked:  # never end the user's session on a block: withhold the newest output, else explain
+                        body = cut  # the size-cut copy the block came from
+                        alt = without_last_results(body)
+                        text = None
+                        if alt is not None:
+                            log(f"{model}: still blocked; retrying with the newest tool output withheld")
+                            try:
+                                text, body, prompt = fresh(alt)  # later checks and redos use the withheld copy too
+                            except Blocked:
+                                pass
+                            except RuntimeError as e:  # still too big with the note in: the doctor tries smaller pieces
+                                if TOO_BIG not in str(e):
+                                    raise
+                        if text is None:
+                            log(f"{model}: still blocked with the newest output withheld; looking for an older output that trips it")
+                            info = {}
+                            if len(build_prompt(body)[0]) > limit:  # fresh(alt) may have learned a lower limit
+                                body = shrink(body, limit)
+                            text = doctor(body, model, gone=lambda: client_gone(self.connection), info=info)
+                            body = strip_bad(body)  # what the doctor answered on: later redos must not resend the trigger
+                            # the next step's body loses the trigger the same way: remember this chat under those keys
+                            original = strip_bad(original)
+                            keys = request_keys(original, model)
+                            if summary and (text is None or text in NOTES):
+                                cur_p = prompt if prompt is not None else build_prompt(body, need_files=False)[0]
+                                if len(cur_p) > SAFE_SIZE:
+                                    log(f"{model}: doctor could not clear compaction block; shrinking from {len(cur_p):,} to <= {SAFE_SIZE:,}")
+                                    sb = shrink(body, SAFE_SIZE)
+                                    sp, sf = build_prompt(sb)
+                                    if len(sp) < len(cur_p):
+                                        try:
+                                            text = complete(sp, FALLBACK, tries=2, files=sf, fallback=False)
+                                            body, prompt = sb, sp
+                                        except Blocked:
+                                            pass
+                            if text is None and info.get("error"):
+                                log(f"{model}: filter recovery cut short ({info['error']}); answered with a note")
+                                text = RECOVERY_CUT
+                            if text == GAVE_UP_TEXT:
+                                log(f"{model}: doctor: blocked with every tool output withheld; the trigger is in the conversation text")
+                                with INFLIGHT_LOCK:
+                                    STATE.update(gave_up=STATE["gave_up"] + 1, gave_up_model=model,
+                                                 gave_up_file=timing.get("blocked_file") or STATE.get("gave_up_file"))
+                        if text is None:
+                            log(f"{model}: blocked even with output withheld; answered with a note instead of an error")
+                            text = GAVE_UP
                             with INFLIGHT_LOCK:
                                 STATE.update(gave_up=STATE["gave_up"] + 1, gave_up_model=model,
                                              gave_up_file=timing.get("blocked_file") or STATE.get("gave_up_file"))
-                    if text is None:
-                        log(f"{model}: blocked even with output withheld; answered with a note instead of an error")
-                        text = GAVE_UP
-                        with INFLIGHT_LOCK:
-                            STATE.update(gave_up=STATE["gave_up"] + 1, gave_up_model=model,
-                                         gave_up_file=timing.get("blocked_file") or STATE.get("gave_up_file"))
-                stream_end = time.perf_counter()
-            if prose_streamer.emitted_text:
-                timing.pop("on_attempt", None)
-                timing.pop("on_delta", None)
-            if sent is None:
-                _write_debug(HERE / "last_body.json", raw_snapshot if raw_snapshot is not None else json.dumps(body).encode())
-            del raw_snapshot
-            trimmed = text if (summary or short_circuit or text == END_TURN) else trim_restatement(text, body)
-            was_trimmed = trimmed != text
-            if was_trimmed:
-                log(f"{model}: dropped a restatement of this turn's answer after a checklist update")
-                text = trimmed
-                if kept.get("session"):
-                    kept.setdefault("synced_n", len(original.get("contents", [])))
-            note = None if (short_circuit or was_trimmed or text == END_TURN or summary or prose_streamer.emitted_text) else redo_note(text, body)
-            if note is not None:  # copied its last answer, claimed actions without a tool call, or the web app failed
-                snap_redo = (timing.get("thought_chars", 0), timing.get("billed_model"))
-                why = {REPEAT_NOTE: "repeated the previous one", CLAIM_NOTE: "claimed actions without a tool call",
-                       INTENT_NOTE: "announced a step without a tool call",
-                       BADCALL_NOTE: "had a truncated or invalid tool call",
-                       EMPTY_NOTE: "was empty with no tool call"}.get(note) or (
-                    "stopped before reading all the files" if note.startswith(READ_ALL_NOTE[:60]) else
-                    "ended with checklist steps unfinished" if note.startswith(UNFINISHED_NOTE[:60]) else
-                    "was the web app's error")
-                try:
-                    again = ask_in_chat(note, model, kept, body) if note.startswith(IN_CHAT_NOTES) else None
-                except RequestDeadline:  # nothing was sent: the first reply and its chat stand
-                    timing["thought_chars"], timing["billed_model"] = snap_redo
-                    log(f"{model}: reply {why}; out of time to ask again, kept it")
-                    note = again = None
-                if note is None or again is not None:
                     stream_end = time.perf_counter()
-                if note is None:
-                    pass
-                elif again is not None:
-                    log(f"{model}: reply {why}; asked again in the same chat, which fixed it")
-                    text = again
-                else:
-                    log(f"{model}: reply {why}; asking again in a fresh chat")
+                if prose_streamer.emitted_text:
+                    timing.pop("on_attempt", None)
+                    timing.pop("on_delta", None)
+                if sent is None:
+                    _write_debug(HERE / "last_body.json", json.dumps(body).encode())
+                trimmed = text if (summary or short_circuit or text == END_TURN) else trim_restatement(text, body)
+                was_trimmed = trimmed != text
+                if was_trimmed:
+                    log(f"{model}: dropped a restatement of this turn's answer after a checklist update")
+                    text = trimmed
+                    if kept.get("session"):
+                        kept.setdefault("synced_n", len(original.get("contents", [])))
+                note = None if (short_circuit or was_trimmed or text == END_TURN or summary or prose_streamer.emitted_text) else redo_note(text, body)
+                if note is not None:  # copied its last answer, claimed actions without a tool call, or the web app failed
+                    snap_redo = (timing.get("thought_chars", 0), timing.get("billed_model"))
+                    why = {REPEAT_NOTE: "repeated the previous one", CLAIM_NOTE: "claimed actions without a tool call",
+                           INTENT_NOTE: "announced a step without a tool call",
+                           BADCALL_NOTE: "had a truncated or invalid tool call",
+                           EMPTY_NOTE: "was empty with no tool call"}.get(note) or (
+                        "stopped before reading all the files" if note.startswith(READ_ALL_NOTE[:60]) else
+                        "ended with checklist steps unfinished" if note.startswith(UNFINISHED_NOTE[:60]) else
+                        "was the web app's error")
+                    try:
+                        again = ask_in_chat(note, model, kept, body) if note.startswith(IN_CHAT_NOTES) else None
+                    except RequestDeadline:  # nothing was sent: the first reply and its chat stand
+                        timing["thought_chars"], timing["billed_model"] = snap_redo
+                        log(f"{model}: reply {why}; out of time to ask again, kept it")
+                        note = again = None
+                    if note is None or again is not None:
+                        stream_end = time.perf_counter()
+                    if note is None:
+                        pass
+                    elif again is not None:
+                        log(f"{model}: reply {why}; asked again in the same chat, which fixed it")
+                        text = again
+                    else:
+                        log(f"{model}: reply {why}; asking again in a fresh chat")
+                        if kept.get("session"):
+                            discard(kept.pop("session"))
+                        try:
+                            # Kept like any fresh step: an in-chat ask already leaves its note in the chat, and this
+                            # one only adds the note to the last turn. Dropping it made the next step resend everything.
+                            text, _, _ = fresh(body, note, out=kept if keep else None)
+                            if sent is not None:
+                                set_fresh_reason("redo_fresh", overwrite=True)
+                            sent = None  # the answer came from the fresh chat: don't log it as a reused one
+                        except (Blocked, RequestDeadline):
+                            timing["thought_chars"], timing["billed_model"] = snap_redo  # keep first reply + its billing
+                        except RuntimeError as e:  # still over the size limit after 4 cuts: same
+                            if TOO_BIG not in str(e):
+                                raise
+                            timing["thought_chars"], timing["billed_model"] = snap_redo
+                        stream_end = time.perf_counter()
+                if summary and text not in NOTES and bad_summary(text):  # one more try in a fresh chat (an error keeps the chat); a note already tried everything
+                    log(f"{model}: no usable compaction summary; writing it again in a fresh chat")
                     if kept.get("session"):
                         discard(kept.pop("session"))
-                    try:
-                        # Kept like any fresh step: an in-chat ask already leaves its note in the chat, and this
-                        # one only adds the note to the last turn. Dropping it made the next step resend everything.
-                        text, _, _ = fresh(body, note, out=kept if keep else None)
-                        if sent is not None:
-                            set_fresh_reason("redo_fresh", overwrite=True)
-                        sent = None  # the answer came from the fresh chat: don't log it as a reused one
-                    except (Blocked, RequestDeadline):
-                        timing["thought_chars"], timing["billed_model"] = snap_redo  # keep first reply + its billing
-                    except RuntimeError as e:  # still over the size limit after 4 cuts: same
-                        if TOO_BIG not in str(e):
-                            raise
-                        timing["thought_chars"], timing["billed_model"] = snap_redo
+                    text, _, _ = fresh(body)
+                    if sent is not None:
+                        set_fresh_reason("bad_summary_retry", overwrite=True)
+                    sent = None
                     stream_end = time.perf_counter()
-            if summary and text not in NOTES and bad_summary(text):  # one more try in a fresh chat (an error keeps the chat); a note already tried everything
-                log(f"{model}: no usable compaction summary; writing it again in a fresh chat")
-                if kept.get("session"):
-                    discard(kept.pop("session"))
-                text, _, _ = fresh(body)
-                if sent is not None:
-                    set_fresh_reason("bad_summary_retry", overwrite=True)
-                sent = None
-                stream_end = time.perf_counter()
-            if WEB_FAILURE.match(text) and not prose_streamer.emitted_text:  # live: failed twice in fresh chats; the canned text ended the agent's turn
-                if kept.get("session"):  # its chat ends in the failure, not in the reply agy gets
-                    discard(kept.pop("session"))
-                alt = without_last_results(body)
-                if alt is not None:
-                    log(f"{model}: web app's error again; retrying with the newest tool output withheld")
-                    try:
-                        text, _, _ = fresh(alt)
-                        if sent is not None:
-                            set_fresh_reason("web_failure_retry", overwrite=True)
-                        sent = None
-                    except (Blocked, RequestDeadline):
-                        pass
-                    except RuntimeError as e:
-                        if TOO_BIG not in str(e):
-                            raise
-                    stream_end = time.perf_counter()
-                if WEB_FAILURE.match(text):
-                    log(f"{model}: web app's error every time; answered with a note instead")
-                    text = WEB_GAVE_UP
-            _write_debug(HERE / "last_reply.txt", text)
-            if summary and bad_summary(text):
-                # Accepted as the summary, a note or a blank would wipe the agent's memory of the chat; an error keeps it.
-                raise RuntimeError(f"no usable compaction summary (got {len(text.strip())} chars); keeping the full chat")
-            if not full:
-                full, _ = build_prompt(original, need_files=False)
-            if prompt is None:
-                prompt = full
-                if sent is None:
-                    _write_debug(HERE / "last_prompt.txt", prompt)
-            if not usage_keys:
-                usage_keys = prefix_keys(original, model, range(1, len(original.get("contents", [])) + 1))
-            billed = not short_circuit and (timing["attempts"] > 0 or assist is not _REAL_ASSIST)
-            out = gemini_response(text, model, full, summary=summary, keys=usage_keys, bill=billed)
-            resp_tool_calls = sum("functionCall" in p for p in out["candidates"][0]["content"]["parts"])
-            stop_kind = "tool_call" if resp_tool_calls > 0 else "end_turn"
-            if kept.get("session") and not keep:  # a summary answered in a kept chat: that chat is done
-                discard(kept.pop("session"))
-            if kept.get("session"):
-                remember(original, model, kept["session"], out["candidates"][0]["content"], kept.get("file_ids", []), keys,
-                         synced_n=kept.get("synced_n"), file_tokens=kept.get("file_tokens", 0))
-        except Exception as e:
-            if kept.get("session"):
-                discard(kept["session"])
-            if isinstance(e, ClientGone):  # nobody to answer; not an error
-                with sse_lock:
-                    sse_done = True
-                log(f"{model}: client disconnected; stopped working on this request")
-                self.close_connection = True
-                return
-            if isinstance(e, RequestDeadline) and not summary:  # the turn goes on with an explanation, not an error
-                log(f"{model}: {e}; answered with a note instead")
-                text = DEADLINE_NOTE
-                stream_end = time.perf_counter()
+                if WEB_FAILURE.match(text) and not prose_streamer.emitted_text:  # live: failed twice in fresh chats; the canned text ended the agent's turn
+                    if kept.get("session"):  # its chat ends in the failure, not in the reply agy gets
+                        discard(kept.pop("session"))
+                    alt = without_last_results(body)
+                    if alt is not None:
+                        log(f"{model}: web app's error again; retrying with the newest tool output withheld")
+                        try:
+                            text, _, _ = fresh(alt)
+                            if sent is not None:
+                                set_fresh_reason("web_failure_retry", overwrite=True)
+                            sent = None
+                        except (Blocked, RequestDeadline):
+                            pass
+                        except RuntimeError as e:
+                            if TOO_BIG not in str(e):
+                                raise
+                        stream_end = time.perf_counter()
+                    if WEB_FAILURE.match(text):
+                        log(f"{model}: web app's error every time; answered with a note instead")
+                        text = WEB_GAVE_UP
+                _write_debug(HERE / "last_reply.txt", text)
+                if summary and bad_summary(text):
+                    # Accepted as the summary, a note or a blank would wipe the agent's memory of the chat; an error keeps it.
+                    raise RuntimeError(f"no usable compaction summary (got {len(text.strip())} chars); keeping the full chat")
                 if not full:
                     full, _ = build_prompt(original, need_files=False)
                 if prompt is None:
                     prompt = full
+                    if sent is None:
+                        _write_debug(HERE / "last_prompt.txt", prompt)
                 if not usage_keys:
                     usage_keys = prefix_keys(original, model, range(1, len(original.get("contents", [])) + 1))
-                billed = timing["attempts"] > 0 or assist is not _REAL_ASSIST
-                out = gemini_response(text, model, full, keys=usage_keys, bill=billed)
-                resp_tool_calls = 0
-                stop_kind = "end_turn"
-            else:
-                err_msg = str(e) or type(e).__name__
-                with INFLIGHT_LOCK:
-                    STATE.update(errors=STATE["errors"] + 1, last_error=f"{time.strftime('%H:%M:%S')} {err_msg}"[:300])
-                log(f"upstream error: {err_msg}")
-                fail = {"error": {"code": 502, "message": err_msg, "status": "UNAVAILABLE"}}
-        finally:
-            if ack_timer is not None:
-                ack_timer.cancel()
-            _release_concurrency_slot(slot_acquired)
-            TIMING.request = None
-            if busy_started:
-                with INFLIGHT_LOCK:
-                    STATE["busy"] -= 1
-            if inflight_started:
-                inflight(tag, -1)  # before replying, so the T3 shim's keepalive stops even if the reply write stalls
-            if conv_started:
-                _track_conv_end(cid, tag, model, is_sub, stop_kind, tool_calls=resp_tool_calls,
-                                is_side_call=(not main_step and not summary))
-        if fail:
-            with sse_lock:
-                sse_done = True
-                already_sse = sse_started
-                if already_sse:
-                    try:
-                        _write_sse_frame_unlocked(fail)
-                        self.wfile.write(b"0\r\n\r\n")
-                        self.wfile.flush()
-                    except (OSError, ClientGone):
-                        pass
-                    self.close_connection = True
+                billed = not short_circuit and (timing["attempts"] > 0 or assist is not _REAL_ASSIST)
+                out = gemini_response(text, model, full, summary=summary, keys=usage_keys, bill=billed)
+                scope.tool_calls = sum("functionCall" in p for p in out["candidates"][0]["content"]["parts"])
+                scope.stop_kind = "tool_call" if scope.tool_calls > 0 else "end_turn"
+                if kept.get("session") and not keep:  # a summary answered in a kept chat: that chat is done
+                    discard(kept.pop("session"))
+                if kept.get("session"):
+                    remember(original, model, kept["session"], out["candidates"][0]["content"], kept.get("file_ids", []), keys,
+                             synced_n=kept.get("synced_n"), file_tokens=kept.get("file_tokens", 0))
+            except Exception as e:
+                if kept.get("session"):
+                    discard(kept["session"])
+                if isinstance(e, ClientGone):  # nobody to answer; not an error
+                    writer.abort()
+                    log(f"{model}: client disconnected; stopped working on this request")
                     return
-            return self.send_json(502, fail)
+                if isinstance(e, RequestDeadline) and not summary:  # the turn goes on with an explanation, not an error
+                    log(f"{model}: {e}; answered with a note instead")
+                    text = DEADLINE_NOTE
+                    stream_end = time.perf_counter()
+                    if not full:
+                        full, _ = build_prompt(original, need_files=False)
+                    if prompt is None:
+                        prompt = full
+                    if not usage_keys:
+                        usage_keys = prefix_keys(original, model, range(1, len(original.get("contents", [])) + 1))
+                    billed = timing["attempts"] > 0 or assist is not _REAL_ASSIST
+                    out = gemini_response(text, model, full, keys=usage_keys, bill=billed)
+                    scope.tool_calls = 0
+                    scope.stop_kind = "end_turn"
+                else:
+                    err_msg = str(e) or type(e).__name__
+                    with INFLIGHT_LOCK:
+                        STATE.update(errors=STATE["errors"] + 1, last_error=f"{time.strftime('%H:%M:%S')} {err_msg}"[:300])
+                    log(f"upstream error: {err_msg}")
+                    fail = {"error": {"code": 502, "message": err_msg, "status": "UNAVAILABLE"}}
+            finally:
+                writer.cancel_ack()
+        if fail:
+            return writer.finish_error(fail)
         parts = out["candidates"][0]["content"]["parts"]
         finished = time.perf_counter()
         prep_end = timing.get("prep_done") or t0
@@ -5547,39 +5686,7 @@ class H(BaseHTTPRequestHandler):
             f" first_upstream_text_s={first} ready_s={finished - started:.3f}"
             f" attempts={timing['attempts']} attempted_chars={timing['input_chars']} thought_chars={timing.get('thought_chars', 0)}"
             + (f" fresh_reason={timing['fresh_reason']}" if not sent and timing.get("fresh_reason") else ""))
-        if verb == "generateContent":
-            return self.send_json(200, out)
-        with sse_lock:
-            sse_done = True
-            already_sse = sse_started
-            if already_sse:
-                if prose_streamer.emitted_text and parts and "text" in parts[0]:
-                    emitted = prose_streamer.emitted_text
-                    final_txt = parts[0]["text"]
-                    if final_txt.startswith(emitted):
-                        rem = final_txt[len(emitted):]
-                    elif final_txt in emitted:
-                        rem = ""
-                    else:
-                        max_k = min(len(emitted), len(final_txt))
-                        ov = next((k for k in range(max_k, 0, -1) if emitted.endswith(final_txt[:k])), 0)
-                        rem = final_txt[ov:]
-                    tail_parts = ([{"text": rem}] if rem else []) + parts[1:]
-                    out["candidates"][0]["content"]["parts"] = tail_parts or [{"text": ""}]
-                try:
-                    _write_sse_frame_unlocked(out)
-                    self.wfile.write(b"0\r\n\r\n")
-                    self.wfile.flush()
-                except (OSError, ClientGone):
-                    self.close_connection = True
-                return
-        sse = "alt=sse" in self.path
-        data = (f"data: {json.dumps(out)}\r\n\r\n" if sse else json.dumps([out])).encode()
-        self.send_response(200)
-        self.send_header("content-type", "text/event-stream" if sse else "application/json")
-        self.send_header("content-length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        return writer.finish_ok(out, verb, prose_streamer)
 
 
 # ------------------------------------------------- ACP shim (T3 <-> agy model list)
@@ -5615,67 +5722,78 @@ def _is_thought_option(x):
     )
 
 
-def _strip_thought_levels(o):
-    """Remove agy's no-op thought_level picker and -low/-medium/-high/-xhigh model suffixes on agy -> T3."""
+def _rename_str(val, pairs):
+    for a, b in pairs:
+        if val.startswith(a):
+            return b + val[len(a):]
+    if pairs is FROM_T3:
+        st = val.strip()
+        if st.lower() == "gemini-auto":
+            return "gemini-3.1-pro"
+        if FLASH_ID.match(st):
+            return FALLBACK
+        if st.startswith("gemini-4-") and THOUGHT_SUFFIX_ID.search(st):
+            return THOUGHT_SUFFIX_ID.sub("", st)
+    return val
+
+
+def _transform_acp(o, pairs, filt):
+    """Single-pass ACP JSON transform: hide Flash/thought_level pickers, strip thought suffixes, and rename models."""
     if isinstance(o, list):
-        out, seen_models = [], set()
+        out, seen_ids = [], set()
         for x in o:
-            if _is_thought_option(x):
+            if filt and (_is_flash_entry(x) or _is_thought_option(x)):
                 continue
-            y = _strip_thought_levels(x)
-            if isinstance(y, dict) and "modelId" in y and isinstance(y["modelId"], str):
-                mid = y["modelId"]
-                if mid in seen_models:
-                    continue
-                seen_models.add(mid)
+            y = _transform_acp(x, pairs, filt)
+            if filt and isinstance(y, dict):
+                dedup_key = None
+                if isinstance(y.get("modelId"), str):
+                    dedup_key = ("m", y["modelId"])
+                elif isinstance(y.get("value"), str) and "name" in y:
+                    dedup_key = ("v", y["value"])
+                if dedup_key is not None:
+                    if dedup_key in seen_ids:
+                        continue
+                    seen_ids.add(dedup_key)
             out.append(y)
         return out
     if isinstance(o, dict):
+        is_model_opt = filt and o.get("id") == "model" and "options" in o
+        has_model_id = filt and isinstance(o.get("modelId"), str)
+        is_opt_entry = filt and isinstance(o.get("value"), str) and "name" in o
         res = {}
         for k, v in o.items():
             if k in ACP_PAYLOAD:
                 res[k] = v
-            elif k in ("modelId", "currentModelId") and isinstance(v, str):
-                res[k] = THOUGHT_SUFFIX_ID.sub("", v)
-            elif k == "name" and isinstance(v, str) and "modelId" in o:
-                res[k] = THOUGHT_SUFFIX_NAME.sub("", v)
+                continue
+            if filt and k in ("currentValue", "currentModelId") and isinstance(v, str) and "flash" in v.lower():
+                v = FALLBACK
+            elif isinstance(v, str):
+                v = _rename_str(v, pairs)
             else:
-                res[k] = _strip_thought_levels(v)
+                v = _transform_acp(v, pairs, filt)
+            if filt and isinstance(v, str):
+                if k in ("modelId", "currentModelId") or (is_model_opt and k == "currentValue") or (is_opt_entry and k == "value"):
+                    v = THOUGHT_SUFFIX_ID.sub("", v)
+                elif k == "name" and (has_model_id or is_opt_entry):
+                    v = THOUGHT_SUFFIX_NAME.sub("", v)
+            res[k] = v
         return res
+    if isinstance(o, str):
+        return _rename_str(o, pairs)
     return o
+
+
+def _strip_thought_levels(o):
+    return _transform_acp(o, (), True)
 
 
 def _drop_hidden(o):
-    if isinstance(o, list):
-        return [_drop_hidden(x) for x in o if not _is_flash_entry(x)]
-    if isinstance(o, dict):
-        return {
-            k: (v if k in ACP_PAYLOAD
-                else FALLBACK if k in ("currentValue", "currentModelId") and isinstance(v, str) and "flash" in v.lower()
-                else _drop_hidden(v))
-            for k, v in o.items()
-        }
-    return o
+    return _transform_acp(o, (), True)
 
 
 def _rename(o, pairs):
-    """Swap model ids/names only where a JSON string value starts with one (ids, picker labels), so a
-    prompt or file that merely mentions a model name passes through unchanged."""
-    if isinstance(o, list):
-        return [_rename(x, pairs) for x in o]
-    if isinstance(o, dict):
-        return {k: v if k in ACP_PAYLOAD else _rename(v, pairs) for k, v in o.items()}
-    if isinstance(o, str):
-        for a, b in pairs:
-            if o.startswith(a):
-                return b + o[len(a):]
-        if pairs is FROM_T3:
-            st = o.strip()
-            if st.lower() == "gemini-auto":
-                return "gemini-3.1-pro"
-            if FLASH_ID.match(st):
-                return FALLBACK
-    return o
+    return _transform_acp(o, pairs, False)
 
 
 KEEPALIVE_S = 240  # T3 stops an Antigravity turn after 15 silent minutes; Gemini Enterprise can think longer than that
@@ -5705,27 +5823,28 @@ def shim(argv, tag=None):
                 need_xform = (
                     any(a in s for a, _ in pairs)
                     or "flash" in s.lower()
-                    or (not filt and "gemini-auto" in s.lower())
-                    or (filt and ("thought_level" in s or "availableModels" in s or "currentModelId" in s))
+                    or (not filt and ("gemini-auto" in s.lower() or "gemini-4-" in s))
+                    or (filt and ("thought_level" in s or "availableModels" in s or "currentModelId" in s or "configOptions" in s))
                 )
-                if need_xform:
+                need_prompt = bool(tag and '"session/prompt"' in s) or bool(
+                    prompts and filt and len(s) < 20000 and ('"stopReason"' in s or '"error"' in s)
+                )
+                parsed_o = None
+                if need_xform or need_prompt:
                     try:
-                        o = json.loads(s)
-                        if filt:
-                            o = _strip_thought_levels(_rename(_drop_hidden(o), pairs))
-                        else:
-                            o = _rename(o, pairs)
-                        s = json.dumps(o) + "\n"
+                        parsed_o = json.loads(s)
                     except json.JSONDecodeError:
-                        pass
-                if tag and '"session/prompt"' in s or prompts and filt and len(s) < 20000 and ('"stopReason"' in s or '"error"' in s):
+                        parsed_o = None
+                if need_xform and parsed_o is not None:
+                    parsed_o = _transform_acp(parsed_o, pairs, filt)
+                    s = json.dumps(parsed_o) + "\n"
+                if need_prompt and isinstance(parsed_o, dict):
                     try:
-                        o = json.loads(s)
-                        if o.get("method") == "session/prompt":
-                            prompts[o["id"]] = o["params"]["sessionId"]
-                        elif filt and "method" not in o:
-                            prompts.pop(o.get("id"), None)
-                    except (json.JSONDecodeError, KeyError, TypeError, AttributeError):
+                        if parsed_o.get("method") == "session/prompt":
+                            prompts[parsed_o["id"]] = parsed_o["params"]["sessionId"]
+                        elif filt and "method" not in parsed_o:
+                            prompts.pop(parsed_o.get("id"), None)
+                    except (KeyError, TypeError, AttributeError):
                         pass
                 if filt:  # agy -> T3 shares stdout with keepalive()
                     emit(dst, s.encode("utf-8"))
@@ -5812,11 +5931,14 @@ def agy(args):
     acp = bool(args) and args[0] == "acp"
 
     def up():
-        try:
-            socket.create_connection(("127.0.0.1", PORT), 0.5).close()
-            return True
-        except OSError:
-            return False
+        for attempt in range(2):
+            try:
+                socket.create_connection(("127.0.0.1", PORT), 1.0).close()
+                return True
+            except OSError:
+                if attempt == 0:
+                    time.sleep(0.25)
+        return False
 
     if not probe and not up():
         _spawn_detached_daemon()
@@ -5856,9 +5978,10 @@ def _lease_dir():
 class _AccountLease:
     """OS-level non-blocking exclusive file lock preventing two local installs from sharing one account."""
 
-    def __init__(self, key_str, meta=None):
+    def __init__(self, key_str, meta=None, port=None):
         self.key_str = str(key_str)
         self.meta = dict(meta or {})
+        self.port = int(port) if port is not None else PORT
         self.path = _lease_dir() / f"{hashlib.sha256(self.key_str.encode('utf-8')).hexdigest()[:16]}.lock"
         self.meta_path = self.path.with_suffix(".meta.json")
         self._fp = None
@@ -5883,7 +6006,7 @@ class _AccountLease:
                 pass
             return False, owner
         self._fp = fp
-        payload = json.dumps({"pid": os.getpid(), "port": PORT, "dir": str(HERE), "started": time.time(), **self.meta})
+        payload = json.dumps({"pid": os.getpid(), "port": self.port, "dir": str(HERE), "started": time.time(), **self.meta})
         try:
             self.meta_path.write_text(payload, encoding="utf-8")
         except OSError:
@@ -5955,55 +6078,59 @@ def login(force_primary=False):
     if cfg.get("upstream_url") and not force_primary:
         sys.exit(f"This install is configured in relay mode (upstream_url={cfg['upstream_url']}). "
                  "Sign in on the primary machine only, run 'python gemproxy.py relay-disconnect' first, or pass --force-primary.")
+    cid = str(cfg.get("cid") or CID)
+    port = int(cfg.get("port") or PORT)
     lease = None
-    if cfg.get("account_lease", True):
-        lease = _AccountLease(f"{CID}", meta={"cmd": "login"})
-        ok_lease, owner = lease.acquire()
-        if not ok_lease:
-            sys.exit(f"Another local gemproxy instance already owns the session lease for cid={CID} ({owner}). "
-                     "Stop it first, or connect as a relay.")
-    if PROFILE.exists():
-        lf = PROFILE / ("parent.lock" if BROWSER == "firefox" else "lockfile")
-        if lf.exists():
-            try:
-                with open(lf, "r+b"):
-                    pass
-            except PermissionError:
-                sys.exit(f"Browser profile {PROFILE} is already in use. Stop the connector first.")
-    from playwright.sync_api import sync_playwright
-    start = f"https://vertexaisearch.cloud.google.com/us/home/cid/{CID}?hl=en_US"
-    with sync_playwright() as p:
-        ctx = launch_browser(p, BROWSER, PROFILE, False, viewport={"width": 1200, "height": 850})
-        try:
-            page = ctx.pages[0] if ctx.pages else ctx.new_page()
-            ok = threading.Event()
-            page.on("request", lambda r: "discoveryengine" in r.url and "authorization" in r.headers and ok.set())
-            try:
-                page.goto(start)
-            except Exception:
-                sys.exit("Sign-in window closed before finishing.")
-            print(f"Sign in with your Purdue account in the {BROWSER} window (up to 10 minutes)...", flush=True)
-            deadline = time.time() + 600
-            while time.time() < deadline and not (ok.is_set() and page.url.startswith(APP_HOST)):
+    try:
+        if cfg.get("account_lease", True):
+            lease = _AccountLease(f"{cid}", meta={"cmd": "login"}, port=port)
+            ok_lease, owner = lease.acquire()
+            if not ok_lease:
+                sys.exit(f"Another local gemproxy instance already owns the session lease for cid={cid} ({owner}). "
+                         "Stop it first, or connect as a relay.")
+        if PROFILE.exists():
+            lf = PROFILE / ("parent.lock" if BROWSER == "firefox" else "lockfile")
+            if lf.exists():
                 try:
-                    page.wait_for_timeout(1000)
-                except Exception:  # window closed by the user
+                    with open(lf, "r+b"):
+                        pass
+                except PermissionError:
+                    sys.exit(f"Browser profile {PROFILE} is already in use. Stop the connector first.")
+        from playwright.sync_api import sync_playwright
+        start = f"https://vertexaisearch.cloud.google.com/us/home/cid/{cid}?hl=en_US"
+        with sync_playwright() as p:
+            ctx = launch_browser(p, BROWSER, PROFILE, False, viewport={"width": 1200, "height": 850})
+            try:
+                page = ctx.pages[0] if ctx.pages else ctx.new_page()
+                ok = threading.Event()
+                page.on("request", lambda r: "discoveryengine" in r.url and "authorization" in r.headers and ok.set())
+                try:
+                    page.goto(start)
+                except Exception:
                     sys.exit("Sign-in window closed before finishing.")
-            if not ok.is_set() or not page.url.startswith(APP_HOST):
-                sys.exit("Timed out waiting for sign-in.")
-            try:
-                page.wait_for_timeout(3000)
-            except Exception:
-                pass
-            save_config(app_url=page.url.split("#")[0])
-            print("Signed in. App URL saved.", flush=True)
-        finally:
-            try:
-                ctx.close()
-            except Exception:
-                pass
-            if lease is not None:
-                lease.release()
+                print(f"Sign in with your Purdue account in the {BROWSER} window (up to 10 minutes)...", flush=True)
+                deadline = time.time() + 600
+                while time.time() < deadline and not (ok.is_set() and page.url.startswith(APP_HOST)):
+                    try:
+                        page.wait_for_timeout(1000)
+                    except Exception:  # window closed by the user
+                        sys.exit("Sign-in window closed before finishing.")
+                if not ok.is_set() or not page.url.startswith(APP_HOST):
+                    sys.exit("Timed out waiting for sign-in.")
+                try:
+                    page.wait_for_timeout(3000)
+                except Exception:
+                    pass
+                save_config(app_url=page.url.split("#")[0])
+                print("Signed in. App URL saved.", flush=True)
+            finally:
+                try:
+                    ctx.close()
+                except Exception:
+                    pass
+    finally:
+        if lease is not None:
+            lease.release()
 
 
 def setup_t3():
@@ -6115,9 +6242,10 @@ def main():
         ThreadingHTTPServer.allow_reuse_address = False  # on Windows reuse lets two servers share a port
         ThreadingHTTPServer.daemon_threads = True
         ThreadingHTTPServer.request_queue_size = 512  # default 5: 30-90+ agents + /health probes connecting at once
-        server = ThreadingHTTPServer((bind_host, port), H)
+        handler_cls = RelayHandler if upstream_url else H
+        server = ThreadingHTTPServer((bind_host, port), handler_cls)
         server.relay_mode = bool(upstream_url)
-        if not _is_loopback_host(bind_host) and bind_host not in ("0.0.0.0", "::"):
+        if not upstream_url and not _is_loopback_host(bind_host) and bind_host not in ("0.0.0.0", "::"):
             loopback_server = ThreadingHTTPServer(("127.0.0.1", port), H)
             loopback_server.relay_mode = False
     except OSError as exc:
@@ -6137,7 +6265,7 @@ def main():
         return
     global ACCOUNT_LEASE
     if cfg.get("account_lease", True):
-        lease = _AccountLease(f"{cid}", meta={"cmd": "serve"})
+        lease = _AccountLease(f"{cid}", meta={"cmd": "serve"}, port=port)
         ok_lease, owner = lease.acquire()
         if not ok_lease:
             server.server_close()
@@ -6168,11 +6296,7 @@ def main():
         if loopback_server is not None:
             loopback_server.shutdown()
             loopback_server.server_close()
-        save_sessions_state()
-        SESSION_POOL.shutdown()
-        if ACCOUNT_LEASE is not None:
-            ACCOUNT_LEASE.release()
-            ACCOUNT_LEASE = None
+        _teardown_runtime(is_relay=False)
 
 
 if __name__ == "__main__":

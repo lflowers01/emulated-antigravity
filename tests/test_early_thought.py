@@ -40,6 +40,11 @@ def test_early_thought_suite():
     try:
         g.load_config = lambda: {**g.DEFAULTS, "reuse_sessions": False, "upstream_url": None}
 
+        # 0. Default config has early_thought_delay_s == 0 (disabled by default)
+        os.environ.pop("GEMPROXY_EARLY_THOUGHT_DELAY_S", None)
+        assert g.DEFAULTS["early_thought_delay_s"] == 0.0
+        assert g._early_thought_delay(g.DEFAULTS) == 0.0
+
         # 1. Slow tool-enabled SSE (> delay_s) emits early thought + valid tool call + keep-alive reuse
         os.environ["GEMPROXY_EARLY_THOUGHT_DELAY_S"] = "0.05"
         def slow_tool_assist(*a, **kw):

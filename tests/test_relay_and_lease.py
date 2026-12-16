@@ -133,7 +133,7 @@ def test_relay_mode_passthrough_and_sse():
     primary.cfg_override = {**g.DEFAULTS, "relay_token": tok, "upstream_url": None}
     threading.Thread(target=primary.serve_forever, daemon=True).start()
 
-    relay = ThreadingHTTPServer(("127.0.0.1", 0), g.H)
+    relay = ThreadingHTTPServer(("127.0.0.1", 0), g.RelayHandler)
     r_port = relay.server_address[1]
     relay.cfg_override = {**g.DEFAULTS, "relay_token": tok, "upstream_url": f"http://127.0.0.1:{p_port}"}
     threading.Thread(target=relay.serve_forever, daemon=True).start()

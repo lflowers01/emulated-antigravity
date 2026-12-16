@@ -930,11 +930,19 @@ with tempfile.TemporaryDirectory() as _td:
                 assert len(_xp_calls) == 1 and "[policy_or_dll_block: RuntimeError]" in str(_bse.code), _bse.code
             _ctx_closed.clear()
             g.launch_browser = lambda *a, **kw: _FakeCtx()
+            _orig_lease_dir = os.environ.get("GEMPROXY_LEASE_DIR")
+            os.environ["GEMPROXY_LEASE_DIR"] = str(pathlib.Path(_td) / "leases")
             try:
-                g.login()
-                raise AssertionError("expected login exit on closed window")
-            except SystemExit:
-                assert _ctx_closed == [True]
+                try:
+                    g.login()
+                    raise AssertionError("expected login exit on closed window")
+                except SystemExit:
+                    assert _ctx_closed == [True]
+            finally:
+                if _orig_lease_dir is None:
+                    os.environ.pop("GEMPROXY_LEASE_DIR", None)
+                else:
+                    os.environ["GEMPROXY_LEASE_DIR"] = _orig_lease_dir
         finally:
             g.launch_browser = _orig_lb
             g.PROFILE = _orig_prof2

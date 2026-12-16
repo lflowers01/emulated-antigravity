@@ -247,7 +247,7 @@ Follow these steps exactly. Never handle the user's credentials.
    | `relay_token` | shared bearer token for remote primary/relay mode (`python gemproxy.py relay-init`) |
    | `upstream_url` | when set (`python gemproxy.py relay-connect <url> <token>`), run as a browserless relay forwarding to the primary machine (`relay-disconnect` clears it) |
    | `account_lease` | OS-level local lock preventing two installs from opening competing browsers on the same `cid`, default `true` |
-   | `early_thought_delay_s` | seconds before slow SSE turns emit a pre-thinking status chunk (`<= 0` disables), default `1.8` |
+   | `early_thought_delay_s` | seconds before slow SSE turns emit a pre-thinking status chunk (`<= 0` disables), default `0` (off) |
    | `max_concurrent_requests` | optional concurrency cap (`0` = unlimited; `> 0` queues overflow and returns HTTP `503` with `Retry-After` after `max_queue_wait_s`) |
    | `max_queue_wait_s` | seconds a queued request waits when `max_concurrent_requests > 0`, default `30.0` |
 

@@ -10,17 +10,12 @@ import gemproxy as g
 
 
 def _make_bare_auth():
-    a = object.__new__(g.Auth)
-    a.headless = True
-    a._lock = threading.Lock()
+    a = g.Auth(headless=True, start=False)
     a.headers = {"authorization": "SAPISIDHASH old"}
     a.key = "k1"
     a.cookie = "SAPISID=abc"
+    a._cookie_dirty = False
     a.gen = 1
-    a.reloading = False
-    a.signed_out_since = None
-    a.ready = threading.Event()
-    a.cmds = queue.Queue()
     return a
 
 
@@ -233,6 +228,31 @@ def test_do_post_memory_error_and_empty_exc_message():
         conn.close()
         assert resp.status == 502, f"expected 502, got {resp.status}: {data}"
         assert data["error"]["message"] == "MemoryError", f"expected MemoryError message, got {data}"
+
+        # 3. Invalid/negative/oversized Content-Length and missing /debug/raw prompt return clean 400/413
+        import socket as _sock
+        for raw_req, expected_code in (
+            (b"POST /v1beta/models/gemini-4-neon:generateContent HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: -1\r\n\r\n{}", b"400"),
+            (b"POST /v1beta/models/gemini-4-neon:generateContent HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: abc\r\n\r\n{}", b"400"),
+            (b"POST /v1beta/models/gemini-4-neon:generateContent HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 9999999999999999999999\r\n\r\n", b"413"),
+        ):
+            s = _sock.create_connection(("127.0.0.1", port), timeout=3)
+            s.sendall(raw_req)
+            head = s.recv(512)
+            s.close()
+            assert expected_code in head.splitlines()[0], f"expected {expected_code} for {raw_req!r}, got {head!r}"
+
+        old_auth = g.AUTH
+        g.AUTH = _make_bare_auth()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("POST", "/debug/raw", body=b"{}", headers={"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            data = old_loads(resp.read())
+            conn.close()
+            assert resp.status == 400, f"expected 400 for /debug/raw missing prompt, got {resp.status}: {data}"
+        finally:
+            g.AUTH = old_auth
     finally:
         g.json.loads = old_loads
         g.assist = old_assist
