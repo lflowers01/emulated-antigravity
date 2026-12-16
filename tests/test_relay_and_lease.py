@@ -165,7 +165,28 @@ def test_relay_mode_passthrough_and_sse():
             r = c.getresponse()
             assert r.status == 400, (rpath, r.status)
             r.read()
+        # POST /health is not misclassified as GET /health
+        c.request("POST", "/health", body=b"{}", headers={"Content-Type": "application/json"})
+        r = c.getresponse()
+        assert r.status == 404, r.status
+        r.read()
         c.close()
+
+        # Relay blocks URL authority injection and HTTP framing smuggling
+        import socket as _sock
+        for raw_req, expect in (
+            (b"GET @127.0.0.1:9999/pwn HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", b"400"),
+            (b"GET .attacker.tld/pwn HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", b"400"),
+            (b"GET :9999/pwn HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", b"400"),
+            (b"POST /v1beta/models/gemini-4-neon:generateContent HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", b"411"),
+            (b"POST /v1beta/models/gemini-4-neon:generateContent HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n{}", b"400"),
+            (b"POST /v1beta/models/gemini-4-neon:generateContent HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}", b"400"),
+        ):
+            s = _sock.create_connection(("127.0.0.1", r_port), timeout=5)
+            s.sendall(raw_req)
+            head = s.recv(512)
+            s.close()
+            assert expect in head.splitlines()[0], (raw_req, head)
     finally:
         relay.shutdown()
         relay.server_close()

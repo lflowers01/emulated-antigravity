@@ -760,6 +760,7 @@ class Auth:
         last, seen, reloaded = time.time(), False, -1
         next_recovery_at = None
         was_signed_out = False
+        sso_return_reloaded = False
         while True:
             cmds = []  # all queued at once: a burst of stale refreshes must not cost 0.5 s each
             while True:
@@ -778,11 +779,13 @@ class Auth:
                 cur_gen = self.gen
             cmd = "refresh" if any(c[1] >= cur_gen and c[1] > reloaded for c in cmds if isinstance(c, tuple)) else None
             # If the IdP silently redirected back to APP_HOST without firing a discoveryengine request, reload promptly.
-            bounce_back = was_signed_out and not self.ready.is_set() and page.url.startswith(APP_HOST) and time.time() - last > 2
+            bounce_back = was_signed_out and not sso_return_reloaded and not self.ready.is_set() and page.url.startswith(APP_HOST) and time.time() - last > 2
             stuck = not self.ready.is_set() and page.url.startswith(APP_HOST) and (bounce_back or time.time() - last > 30)
             scheduled = time.time() - last > 1800
             if cmd == "refresh" or stuck or scheduled:
                 reason = "401/403" if cmd == "refresh" else ("sso_return" if bounce_back else ("stuck" if stuck else "scheduled_30m"))
+                if bounce_back:
+                    sso_return_reloaded = True
                 can_inpage = not stuck and bool(self.headers and self.key) and page.url.startswith(APP_HOST)
                 if cmd == "refresh":  # the headers we have are bad, so requests wait for new ones
                     with self._cond:
@@ -823,6 +826,7 @@ class Auth:
                 self._set_status("signed_out")
                 if not was_signed_out:
                     was_signed_out = True
+                    sso_return_reloaded = False
                     next_recovery_at = now_mono + SIGNED_OUT_RECOVERY_INITIAL_S
                     log(f"auth status -> signed_out (redirected to {_safe_url_label(page.url)})")
                 elif next_recovery_at is not None and now_mono >= next_recovery_at:
@@ -844,14 +848,15 @@ class Auth:
             elif self.ready.is_set():
                 if was_signed_out:
                     was_signed_out = False
+                    sso_return_reloaded = False
                     next_recovery_at = None
                     log(f"auth status -> ready (recovered at {_safe_url_label(page.url)})")
-                with self._cond:
-                    self.signed_out_since = None
-                    self._cond.notify_all()
                 with INFLIGHT_LOCK:
                     if STATE["status"] in ("starting", "signed_out", "error"):
                         STATE["status"] = "ready"
+                with self._cond:
+                    self.signed_out_since = None
+                    self._cond.notify_all()
                 if not seen:
                     seen = True
                     try:  # best effort: show which account is in use
@@ -5004,11 +5009,22 @@ class _BaseProxyHandler(BaseHTTPRequestHandler):
         return False
 
     def _read_body_bytes(self, path):
-        cl_raw = self.headers.get("content-length")
-        if cl_raw is None:
+        te = self.headers.get("transfer-encoding")
+        cls = self.headers.get_all("content-length") or []
+        if te is not None:
+            self.close_connection = True
+            code = 400 if cls else 411
+            msg = "conflicting Transfer-Encoding and Content-Length" if cls else "Content-Length required (chunked requests unsupported)"
+            self.send_json(code, {"error": {"code": code, "message": msg, "status": "INVALID_ARGUMENT"}})
+            return None
+        if len(cls) > 1:
+            self.close_connection = True
+            self.send_json(400, {"error": {"code": 400, "message": "multiple Content-Length headers", "status": "INVALID_ARGUMENT"}})
+            return None
+        if not cls:
             return b""
         try:
-            n = int(cl_raw)
+            n = int(cls[0])
         except ValueError:
             self.close_connection = True
             self.send_json(400, {"error": {"code": 400, "message": "invalid Content-Length header", "status": "INVALID_ARGUMENT"}})
@@ -5023,7 +5039,7 @@ class _BaseProxyHandler(BaseHTTPRequestHandler):
                                            "status": "RESOURCE_EXHAUSTED"}})
             return None
         try:
-            return self.rfile.read(n)
+            data = self.rfile.read(n)
         except (MemoryError, OverflowError):
             gc.collect()
             log(f"do_POST MemoryError reading {n} bytes on {path}")
@@ -5031,6 +5047,12 @@ class _BaseProxyHandler(BaseHTTPRequestHandler):
             self.send_json(503, {"error": {"code": 503, "message": "Connector memory exhausted reading request; retry shortly.",
                                            "status": "RESOURCE_EXHAUSTED"}}, extra_headers={"Retry-After": "5"})
             return None
+        if len(data) < n:
+            self.close_connection = True
+            self.send_json(400, {"error": {"code": 400, "message": f"incomplete request body ({len(data)} < {n} bytes)",
+                                           "status": "INVALID_ARGUMENT"}})
+            return None
+        return data
 
     def _post_shutdown(self, query):
         if not self._require_loopback_admin():
@@ -5077,12 +5099,19 @@ class _BaseProxyHandler(BaseHTTPRequestHandler):
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             return self.send_json(502, {"error": {"code": 502, "message": f"invalid upstream_url: {upstream!r}",
                                                   "status": "UNAVAILABLE"}})
+        if not self.path.startswith("/") or self.path.startswith("//"):
+            self.close_connection = True
+            return self.send_json(400, {"error": {"code": 400, "message": "invalid request target", "status": "INVALID_ARGUMENT"}})
         target_url = f"{upstream}{self.path}"
+        tp = urllib.parse.urlsplit(target_url)
+        if (tp.scheme, tp.netloc) != (parsed.scheme, parsed.netloc):
+            self.close_connection = True
+            return self.send_json(400, {"error": {"code": 400, "message": "invalid request target", "status": "INVALID_ARGUMENT"}})
         req_path = self.path.split("?")[0].rstrip("/")
-        is_health = req_path in ("", "/health")
-        is_inflight = req_path.startswith("/inflight/")
+        is_health = method == "GET" and req_path in ("", "/health")
+        is_inflight = method == "GET" and req_path.startswith("/inflight/")
         track_busy = not is_health and not is_inflight
-        req_timeout = timeout if timeout is not None else (5.0 if (is_health or is_inflight) else STALL)
+        req_timeout = timeout if timeout is not None else (5.0 if (is_health or is_inflight) else max(RETRY_BUDGET + 60.0, float(STALL)))
         hdrs = {"X-Gemproxy-Relay-Hop": "1", "accept-encoding": "identity"}
         if token:
             hdrs["Authorization"] = f"Bearer {token}"
@@ -5109,6 +5138,10 @@ class _BaseProxyHandler(BaseHTTPRequestHandler):
                         obj = json.loads(data.decode("utf-8", "replace"))
                         if isinstance(obj, dict):
                             obj.update(mode="relay", upstream=upstream, port=listen_port)
+                            if not self._is_loopback():
+                                obj.pop("dir", None)
+                                obj.pop("app_url", None)
+                                obj.pop("gave_up_file", None)
                             return self.send_json(200, obj)
                     except ValueError:
                         pass
@@ -5259,6 +5292,7 @@ class H(_BaseProxyHandler):
             if not self._is_loopback():
                 health.pop("dir", None)
                 health.pop("app_url", None)
+                health.pop("gave_up_file", None)
             return self.send_json(200, health)
         ctx_limit = int(self._cfg().get("context_tokens", DEFAULTS["context_tokens"]))
         info = lambda k: {"name": f"models/{k}", "displayName": MODELS[k], "baseModelId": k,
@@ -5284,7 +5318,11 @@ class H(_BaseProxyHandler):
         if not isinstance(body.get("prompt"), str):
             return self.send_json(400, {"error": {"code": 400, "message": "missing string 'prompt' field", "status": "INVALID_ARGUMENT"}})
         o = {"raw": []} if body.get("full") else None  # "full": also return every streamed object
-        text = "".join(assist(body["prompt"], body.get("model"), out=o, tools=body.get("toolsSpec")))
+        try:
+            text = "".join(assist(body["prompt"], body.get("model"), out=o, tools=body.get("toolsSpec")))
+        except Exception as exc:
+            err_msg = str(exc) or type(exc).__name__
+            return self.send_json(502, {"error": {"code": 502, "message": err_msg, "status": "UNAVAILABLE"}})
         return self.send_json(200, {"text": text, **({"raw": o["raw"]} if o else {})})
 
     def do_POST(self):
@@ -5473,7 +5511,7 @@ class H(_BaseProxyHandler):
                         # The size limit is per message, not per chat (reused chats passed 1M chars): a kept chat only
                         # gets the new turns, so try it even when the full prompt would have to be cut.
                         writer.arm_ack(delay_s)
-                        r = reuse(original, model, keys, summary=summary)
+                        r = reuse(original, model, keys, summary=summary) if req_cfg.get("reuse_sessions", True) else None
                         if r:
                             text, kept["session"], sent, sent_files, kept["file_ids"] = r
                             kept["attached_ids"] = [_file_id(m) for m in kept["file_ids"]] if sent_files else []
@@ -5723,13 +5761,15 @@ def _is_thought_option(x):
 
 
 def _rename_str(val, pairs):
+    if pairs is FROM_T3:
+        st = val.strip()
+        if st.lower().startswith("gemini-auto") and (st.lower() == "gemini-auto" or THOUGHT_SUFFIX_ID.search(st)):
+            return "gemini-3.1-pro"
     for a, b in pairs:
         if val.startswith(a):
             return b + val[len(a):]
     if pairs is FROM_T3:
         st = val.strip()
-        if st.lower() == "gemini-auto":
-            return "gemini-3.1-pro"
         if FLASH_ID.match(st):
             return FALLBACK
         if st.startswith("gemini-4-") and THOUGHT_SUFFIX_ID.search(st):
@@ -5737,19 +5777,19 @@ def _rename_str(val, pairs):
     return val
 
 
-def _transform_acp(o, pairs, filt):
+def _transform_acp(o, pairs, filt, in_model_opt=False):
     """Single-pass ACP JSON transform: hide Flash/thought_level pickers, strip thought suffixes, and rename models."""
     if isinstance(o, list):
         out, seen_ids = [], set()
         for x in o:
             if filt and (_is_flash_entry(x) or _is_thought_option(x)):
                 continue
-            y = _transform_acp(x, pairs, filt)
+            y = _transform_acp(x, pairs, filt, in_model_opt=in_model_opt)
             if filt and isinstance(y, dict):
                 dedup_key = None
                 if isinstance(y.get("modelId"), str):
                     dedup_key = ("m", y["modelId"])
-                elif isinstance(y.get("value"), str) and "name" in y:
+                elif in_model_opt and isinstance(y.get("value"), str) and "name" in y:
                     dedup_key = ("v", y["value"])
                 if dedup_key is not None:
                     if dedup_key in seen_ids:
@@ -5760,7 +5800,7 @@ def _transform_acp(o, pairs, filt):
     if isinstance(o, dict):
         is_model_opt = filt and o.get("id") == "model" and "options" in o
         has_model_id = filt and isinstance(o.get("modelId"), str)
-        is_opt_entry = filt and isinstance(o.get("value"), str) and "name" in o
+        is_opt_entry = filt and in_model_opt and isinstance(o.get("value"), str) and "name" in o
         res = {}
         for k, v in o.items():
             if k in ACP_PAYLOAD:
@@ -5771,7 +5811,8 @@ def _transform_acp(o, pairs, filt):
             elif isinstance(v, str):
                 v = _rename_str(v, pairs)
             else:
-                v = _transform_acp(v, pairs, filt)
+                child_model_opt = is_model_opt and k == "options"
+                v = _transform_acp(v, pairs, filt, in_model_opt=child_model_opt)
             if filt and isinstance(v, str):
                 if k in ("modelId", "currentModelId") or (is_model_opt and k == "currentValue") or (is_opt_entry and k == "value"):
                     v = THOUGHT_SUFFIX_ID.sub("", v)
