@@ -824,9 +824,9 @@ class Auth:
                         self.signed_out_since = now_mono
                     self._cond.notify_all()
                 self._set_status("signed_out")
+                sso_return_reloaded = False
                 if not was_signed_out:
                     was_signed_out = True
-                    sso_return_reloaded = False
                     next_recovery_at = now_mono + SIGNED_OUT_RECOVERY_INITIAL_S
                     log(f"auth status -> signed_out (redirected to {_safe_url_label(page.url)})")
                 elif next_recovery_at is not None and now_mono >= next_recovery_at:
@@ -4927,6 +4927,7 @@ class _BaseProxyHandler(BaseHTTPRequestHandler):
     _PROXY_HEADERS = (
         "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto",
         "forwarded", "tailscale-user-login", "tailscale-headers-info",
+        "x-gemproxy-relay-hop",
     )
 
     def log_message(self, fmt, *a):
@@ -5008,6 +5009,38 @@ class _BaseProxyHandler(BaseHTTPRequestHandler):
             return True
         return False
 
+    def _validate_request_target(self):
+        p = self.path or ""
+        path_only = p.split("?", 1)[0]
+        if (not p.startswith("/") or p.startswith("//") or "#" in p or "\\" in p
+                or any(ord(c) < 0x20 or ord(c) == 0x7F for c in p)
+                or ".." in path_only.split("/")):
+            self.close_connection = True
+            self.send_json(400, {"error": {"code": 400, "message": "invalid request target", "status": "INVALID_ARGUMENT"}})
+            return False
+        return True
+
+    def _validate_empty_body(self):
+        te = self.headers.get("transfer-encoding")
+        cls = self.headers.get_all("content-length") or []
+        if te is not None:
+            self.close_connection = True
+            code = 400 if cls else 411
+            msg = "conflicting Transfer-Encoding and Content-Length" if cls else "Transfer-Encoding not allowed on GET"
+            self.send_json(code, {"error": {"code": code, "message": msg, "status": "INVALID_ARGUMENT"}})
+            return False
+        if len(cls) > 1:
+            self.close_connection = True
+            self.send_json(400, {"error": {"code": 400, "message": "multiple Content-Length headers", "status": "INVALID_ARGUMENT"}})
+            return False
+        if cls:
+            cl_val = cls[0].strip()
+            if not re.fullmatch(r"[0-9]+", cl_val) or int(cl_val) != 0:
+                self.close_connection = True
+                self.send_json(400, {"error": {"code": 400, "message": "non-empty or invalid Content-Length on GET", "status": "INVALID_ARGUMENT"}})
+                return False
+        return True
+
     def _read_body_bytes(self, path):
         te = self.headers.get("transfer-encoding")
         cls = self.headers.get_all("content-length") or []
@@ -5023,16 +5056,12 @@ class _BaseProxyHandler(BaseHTTPRequestHandler):
             return None
         if not cls:
             return b""
-        try:
-            n = int(cls[0])
-        except ValueError:
+        cl_val = cls[0].strip()
+        if not re.fullmatch(r"[0-9]+", cl_val):
             self.close_connection = True
             self.send_json(400, {"error": {"code": 400, "message": "invalid Content-Length header", "status": "INVALID_ARGUMENT"}})
             return None
-        if n < 0:
-            self.close_connection = True
-            self.send_json(400, {"error": {"code": 400, "message": "negative Content-Length header", "status": "INVALID_ARGUMENT"}})
-            return None
+        n = int(cl_val)
         if n > MAX_BODY_BYTES:
             self.close_connection = True
             self.send_json(413, {"error": {"code": 413, "message": f"request body too large ({n} > {MAX_BODY_BYTES} bytes)",
@@ -5099,9 +5128,8 @@ class _BaseProxyHandler(BaseHTTPRequestHandler):
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             return self.send_json(502, {"error": {"code": 502, "message": f"invalid upstream_url: {upstream!r}",
                                                   "status": "UNAVAILABLE"}})
-        if not self.path.startswith("/") or self.path.startswith("//"):
-            self.close_connection = True
-            return self.send_json(400, {"error": {"code": 400, "message": "invalid request target", "status": "INVALID_ARGUMENT"}})
+        if not self._validate_request_target():
+            return
         target_url = f"{upstream}{self.path}"
         tp = urllib.parse.urlsplit(target_url)
         if (tp.scheme, tp.netloc) != (parsed.scheme, parsed.netloc):
@@ -5212,19 +5240,19 @@ class RelayHandler(_BaseProxyHandler):
     """Browserless relay HTTP handler forwarding requests to a primary gemproxy."""
 
     def do_GET(self):
-        if self.from_browser() or not self._check_remote_auth():
+        if self.from_browser() or not self._check_remote_auth() or not self._validate_request_target() or not self._validate_empty_body():
             return
         return self._relay_request("GET")
 
     def do_POST(self):
-        if self.from_browser() or not self._check_remote_auth():
+        if self.from_browser() or not self._check_remote_auth() or not self._validate_request_target():
             return
         path, _, query = self.path.partition("?")
-        if path == "/shutdown":
-            return self._post_shutdown(query)
         raw = self._read_body_bytes(path)
         if raw is None:
             return
+        if path == "/shutdown":
+            return self._post_shutdown(query)
         if path in ("/browser", "/debug/raw"):
             if not self._require_loopback_admin():
                 return
@@ -5236,7 +5264,7 @@ class RelayHandler(_BaseProxyHandler):
 class H(_BaseProxyHandler):
 
     def do_GET(self):
-        if self.from_browser() or not self._check_remote_auth():
+        if self.from_browser() or not self._check_remote_auth() or not self._validate_request_target() or not self._validate_empty_body():
             return
         if self._is_relay_mode():
             return self._relay_request("GET")
@@ -5326,15 +5354,15 @@ class H(_BaseProxyHandler):
         return self.send_json(200, {"text": text, **({"raw": o["raw"]} if o else {})})
 
     def do_POST(self):
-        if self.from_browser() or not self._check_remote_auth():
+        if self.from_browser() or not self._check_remote_auth() or not self._validate_request_target():
             return
         path, _, query = self.path.partition("?")
-        if path == "/shutdown":
-            return self._post_shutdown(query)
         started = time.perf_counter()
         raw = self._read_body_bytes(path)
         if raw is None:
             return
+        if path == "/shutdown":
+            return self._post_shutdown(query)
         if path in ("/browser", "/debug/raw"):
             if not self._require_loopback_admin():
                 return
@@ -5748,10 +5776,11 @@ THOUGHT_SUFFIX_ID = re.compile(r"-(?:low|medium|high|xhigh)$", re.I)
 THOUGHT_SUFFIX_NAME = re.compile(r"\s*\((?:Low|Medium|High|XHigh|Extra)\)$", re.I)
 
 
-def _is_flash_entry(x):
-    return isinstance(x, dict) and any(
-        isinstance(x.get(k), str) and "flash" in x[k].lower() for k in ("modelId", "value")
-    )
+def _is_flash_entry(x, in_model_opt=False):
+    if not isinstance(x, dict):
+        return False
+    keys = ("modelId", "value") if in_model_opt else ("modelId",)
+    return any(isinstance(x.get(k), str) and "flash" in x[k].lower() for k in keys)
 
 
 def _is_thought_option(x):
@@ -5782,7 +5811,7 @@ def _transform_acp(o, pairs, filt, in_model_opt=False):
     if isinstance(o, list):
         out, seen_ids = [], set()
         for x in o:
-            if filt and (_is_flash_entry(x) or _is_thought_option(x)):
+            if filt and (_is_flash_entry(x, in_model_opt=in_model_opt) or _is_thought_option(x)):
                 continue
             y = _transform_acp(x, pairs, filt, in_model_opt=in_model_opt)
             if filt and isinstance(y, dict):
@@ -5806,12 +5835,12 @@ def _transform_acp(o, pairs, filt, in_model_opt=False):
             if k in ACP_PAYLOAD:
                 res[k] = v
                 continue
-            if filt and k in ("currentValue", "currentModelId") and isinstance(v, str) and "flash" in v.lower():
+            if filt and ((k == "currentModelId") or (is_model_opt and k == "currentValue")) and isinstance(v, str) and "flash" in v.lower():
                 v = FALLBACK
             elif isinstance(v, str):
                 v = _rename_str(v, pairs)
             else:
-                child_model_opt = is_model_opt and k == "options"
+                child_model_opt = (is_model_opt or in_model_opt) and k == "options"
                 v = _transform_acp(v, pairs, filt, in_model_opt=child_model_opt)
             if filt and isinstance(v, str):
                 if k in ("modelId", "currentModelId") or (is_model_opt and k == "currentValue") or (is_opt_entry and k == "value"):

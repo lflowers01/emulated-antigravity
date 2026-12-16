@@ -19,7 +19,7 @@ def test_strip_thought_levels_unit():
                     {"value": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"},
                 ]},
                 {"id": "thought_level", "category": "thought_level", "currentValue": "low", "options": [{"value": "low", "name": "Low"}]},
-                {"id": "mode", "currentValue": "default", "options": [{"value": "default", "name": "Default"}, {"value": "plan-high", "name": "Plan (High)"}]},
+                {"id": "mode", "currentValue": "flash-audit", "options": [{"value": "flash-audit", "name": "Flash Audit"}, {"value": "plan-high", "name": "Plan (High)"}]},
             ],
             "models": {
                 "currentModelId": "gemini-4-neon-low",
@@ -39,6 +39,8 @@ def test_strip_thought_levels_unit():
     assert [o["id"] for o in res["configOptions"]] == ["model", "mode"], res["configOptions"]
     assert res["configOptions"][0]["currentValue"] == "gemini-4-neon", res["configOptions"][0]
     assert res["configOptions"][0]["options"] == [{"value": "gemini-4-neon", "name": "Gemini 4 Neon"}], res["configOptions"][0]
+    assert res["configOptions"][1]["currentValue"] == "flash-audit", res["configOptions"][1]
+    assert res["configOptions"][1]["options"][0] == {"value": "flash-audit", "name": "Flash Audit"}, res["configOptions"][1]
     assert res["configOptions"][1]["options"][1] == {"value": "plan-high", "name": "Plan (High)"}, res["configOptions"][1]
     assert g._rename({"modelId": "gemini-auto-low"}, g.FROM_T3)["modelId"] == "gemini-3.1-pro"
     assert res["models"]["currentModelId"] == "gemini-4-neon", res["models"]
