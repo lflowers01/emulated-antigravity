@@ -190,9 +190,61 @@ def test_reuse_propagates_auth_signed_out():
     print("reuse AuthSignedOutError propagation OK")
 
 
+def test_do_post_memory_error_and_empty_exc_message():
+    import http.client
+    import json
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), g.H)
+    srv.relay_mode = False
+    srv.cfg_override = {**g.DEFAULTS, "max_concurrent_requests": 0, "early_thought_delay_s": 0}
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    old_loads = g.json.loads
+    old_assist = g.assist
+    try:
+        # 1. json.loads raises MemoryError -> HTTP 503 + Retry-After: 5 (no dropped socket)
+        def boom_loads(*a, **k):
+            raise MemoryError()
+        g.json.loads = boom_loads
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("POST", "/v1beta/models/gemini-4-neon:generateContent", body=b'{"contents":[]}',
+                     headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        data = old_loads(resp.read())
+        conn.close()
+        assert resp.status == 503, f"expected 503 on MemoryError, got {resp.status}: {data}"
+        assert resp.getheader("retry-after") == "5", f"missing retry-after: {resp.getheaders()}"
+        assert data["error"]["status"] == "RESOURCE_EXHAUSTED"
+
+        # 2. Upstream raises bare MemoryError() -> HTTP 502 with non-empty type name message
+        g.json.loads = old_loads
+        def boom_assist(*a, **k):
+            raise MemoryError()
+        g.assist = boom_assist
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("POST", "/v1beta/models/gemini-4-neon:generateContent",
+                     body=b'{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}',
+                     headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        data = old_loads(resp.read())
+        conn.close()
+        assert resp.status == 502, f"expected 502, got {resp.status}: {data}"
+        assert data["error"]["message"] == "MemoryError", f"expected MemoryError message, got {data}"
+    finally:
+        g.json.loads = old_loads
+        g.assist = old_assist
+        srv.shutdown()
+        srv.server_close()
+    print("do_POST MemoryError & empty-message error OK")
+
+
 if __name__ == "__main__":
     test_auth_get_failfast_and_atomic_snapshot()
     test_watch_bounded_sso_recovery()
     test_delete_session_short_circuit_when_signed_out()
     test_reuse_propagates_auth_signed_out()
+    test_do_post_memory_error_and_empty_exc_message()
     print("all auth recovery checks passed")

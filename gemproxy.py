@@ -16,7 +16,7 @@ as ```call code blocks, because the web backend has no function calling.
   python gemproxy.py agy [args]       # run the real agy against the proxy (what bin\agy.cmd does)
   python gemproxy.py shim <agy> ...   # internal: ACP model-list translator used by the launcher
 """
-import base64, codecs, collections, errno, functools, hashlib, hmac, io, mimetypes, json, os, re, secrets, select, shutil, socket, ssl, sys, threading, time, queue, urllib.parse, urllib.request, urllib.error, zlib
+import base64, codecs, collections, errno, functools, gc, hashlib, hmac, io, mimetypes, json, os, re, secrets, select, shutil, socket, ssl, sys, threading, time, queue, urllib.parse, urllib.request, urllib.error, zlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -5035,7 +5035,14 @@ class H(BaseHTTPRequestHandler):
         m = re.search(r"/models/([^/:]+):(\w+)$", path)
         started = time.perf_counter()
         n = int(self.headers.get("content-length", 0))
-        raw = self.rfile.read(n)
+        try:
+            raw = self.rfile.read(n)
+        except MemoryError:
+            gc.collect()
+            log(f"do_POST MemoryError reading {n} bytes on {path}")
+            self.close_connection = True
+            return self.send_json(503, {"error": {"code": 503, "message": "Connector memory exhausted reading request; retry shortly.",
+                                                  "status": "RESOURCE_EXHAUSTED"}}, extra_headers={"Retry-After": "5"})
         if path in ("/browser", "/debug/raw"):
             if not self._require_loopback_admin():
                 return
@@ -5046,8 +5053,17 @@ class H(BaseHTTPRequestHandler):
             return self._relay_request("POST", raw)
         try:
             body = json.loads(raw or b"{}")
+        except MemoryError:
+            raw = None
+            gc.collect()
+            log(f"do_POST MemoryError parsing {n} bytes JSON on {path}")
+            self.close_connection = True
+            return self.send_json(503, {"error": {"code": 503, "message": "Connector memory exhausted parsing request; retry shortly.",
+                                                  "status": "RESOURCE_EXHAUSTED"}}, extra_headers={"Retry-After": "5"})
         except ValueError:
+            raw = None
             return self.send_json(400, {"error": {"code": 400, "message": "invalid JSON body", "status": "INVALID_ARGUMENT"}})
+        raw = None
         if not isinstance(body, dict):
             return self.send_json(400, {"error": {"code": 400, "message": "JSON body must be an object", "status": "INVALID_ARGUMENT"}})
         if path == "/browser":  # tray "Show browser window": swap only the browser, keep serving
@@ -5480,10 +5496,11 @@ class H(BaseHTTPRequestHandler):
                 resp_tool_calls = 0
                 stop_kind = "end_turn"
             else:
+                err_msg = str(e) or type(e).__name__
                 with INFLIGHT_LOCK:
-                    STATE.update(errors=STATE["errors"] + 1, last_error=f"{time.strftime('%H:%M:%S')} {e}"[:300])
-                log(f"upstream error: {e}")
-                fail = {"error": {"code": 502, "message": str(e), "status": "UNAVAILABLE"}}
+                    STATE.update(errors=STATE["errors"] + 1, last_error=f"{time.strftime('%H:%M:%S')} {err_msg}"[:300])
+                log(f"upstream error: {err_msg}")
+                fail = {"error": {"code": 502, "message": err_msg, "status": "UNAVAILABLE"}}
         finally:
             if ack_timer is not None:
                 ack_timer.cancel()
