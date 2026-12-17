@@ -926,8 +926,9 @@ AUTH = None
 
 STALL = 300  # a stream silent this long is stuck (T3 drops a turn after 15 min of nothing): drop it, complete() retries
 REUSE_TTFT_S = 90  # s: first-frame socket timeout on a reused session so silent hung chats fail over fast
-REUSE_MAX_ATTEMPT_S = 210  # s: tighter visible-output cap on reused chats so fresh retry keeps >=390s of RETRY_BUDGET
-MAX_ATTEMPT_S = 360  # s: cap a single attempt with no visible text so RETRY_BUDGET still has >=240s to recover
+SILENT_HANG_S = 120  # s: fail fast when an attempt produces zero thoughts and zero visible output
+REUSE_MAX_ATTEMPT_S = 360  # s: allow actively thinking reused chats up to 360s in-session instead of discarding reasoning at 210s
+MAX_ATTEMPT_S = 360  # s: cap a single attempt with no visible text (clamped to remaining RETRY_BUDGET)
 POOL_IDLE = 55.0  # s: evict pooled upstream sockets before Google's idle close (~60-300 s)
 
 
@@ -1330,6 +1331,11 @@ _REFUSED_UPLOADS = collections.OrderedDict()  # (upload_fn_id, sha1_hex, mime) -
 _REFUSED_LOCK = threading.Lock()
 _FENCED_BLOCK_RE = re.compile(r"```.*?(?:```|\Z)|~~~.*?(?:~~~|\Z)", re.S)
 _CHECKLIST_LINE_RE = re.compile(r"^\s*(?:[-*+]|\d+\.)\s+\[[ xX]\]")
+_SPIRAL_WORD_RE = re.compile(r"[a-z]{3,}")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+_SPIRAL_MIN_REPEATS = 6
+_SPIRAL_JACCARD = 0.65
+_SPIRAL_CHECK_START = 16_384
 
 
 def _estimate_file_tokens(data, mime):
@@ -1342,19 +1348,39 @@ def _estimate_file_tokens(data, mime):
 
 
 def _has_repeated_units(units):
-    if len(units) < 9:
+    if len(units) < _SPIRAL_MIN_REPEATS + 1:
         return False
     counts = {}
+    clusters = []  # [frozenset(words), count] for near-duplicate / paraphrased thinking loops
     for u in units[:-1]:
         s = u.strip()
         if not s or s.startswith("|") or _CHECKLIST_LINE_RE.match(s):
             continue
         norm = " ".join(s.split())
-        if len(norm) >= 80:
-            c = counts.get(norm, 0) + 1
-            if c >= 8:
-                return True
-            counts[norm] = c
+        if len(norm) < 80:
+            continue
+        c = counts.get(norm, 0) + 1
+        if c >= _SPIRAL_MIN_REPEATS:
+            return True
+        counts[norm] = c
+        words = frozenset(_SPIRAL_WORD_RE.findall(norm.lower()))
+        if len(words) < 10:
+            continue
+        matched = False
+        for cl in clusters:
+            rep = cl[0]
+            inter = len(words & rep)
+            union = len(words) + len(rep) - inter
+            if union and (inter / union) >= _SPIRAL_JACCARD:
+                cl[1] += 1
+                if cl[1] >= _SPIRAL_MIN_REPEATS:
+                    return True
+                matched = True
+                break
+        if not matched:
+            if len(clusters) >= 48:
+                clusters.pop(0)
+            clusters.append([words, 1])
     return False
 
 
@@ -1362,7 +1388,13 @@ def _has_thought_spiral(raw):
     cleaned = _FENCED_BLOCK_RE.sub("", raw)
     if _has_repeated_units(re.split(r"\n\s*\n", cleaned)):
         return True
-    return _has_repeated_units(cleaned.splitlines())
+    lines = cleaned.splitlines()
+    if _has_repeated_units(lines):
+        return True
+    prose_lines = [ln for ln in lines if ln.strip() and not ln.lstrip().startswith("|") and not _CHECKLIST_LINE_RE.match(ln)]
+    if prose_lines:
+        return _has_repeated_units(_SENTENCE_SPLIT_RE.split(" ".join(prose_lines)))
+    return False
 
 
 def assist(prompt, model=None, files=(), session=None, keep=False, out=None, known_ids=(), tools=None, tick=None, prior_files=()):
@@ -1467,10 +1499,19 @@ def assist(prompt, model=None, files=(), session=None, keep=False, out=None, kno
     held = []
     resp = None
     attempt_t0 = time.monotonic()
-    first_timeout = REUSE_TTFT_S if session else None
+    attempt_budget = None
+    if timing is not None and RETRY_BUDGET > 0:
+        attempt_budget = max(1.0, float(RETRY_BUDGET) - (attempt_t0 - timing.get("t0", attempt_t0)))
+    if session:
+        base_first = REUSE_TTFT_S
+    elif timing is not None:
+        base_first = min(SILENT_HANG_S, STALL)
+    else:
+        base_first = None
+    first_timeout = min(base_first, attempt_budget) if (base_first is not None and attempt_budget is not None) else base_first
     got_first_frame = False
     got_visible = False
-    thought_buf, thought_len, next_spiral_check = [], 0, 30_720
+    thought_buf, thought_len, next_spiral_check = [], 0, _SPIRAL_CHECK_START
     try:
         prev_timeout = getattr(TIMING, "stream_timeout", None)
         TIMING.stream_timeout = first_timeout
@@ -1484,7 +1525,8 @@ def assist(prompt, model=None, files=(), session=None, keep=False, out=None, kno
             if first_timeout is not None and not got_first_frame:
                 got_first_frame = True
                 if hasattr(resp, "settimeout"):
-                    resp.settimeout(STALL)
+                    read_timeout = min(STALL, attempt_budget) if attempt_budget is not None else STALL
+                    resp.settimeout(read_timeout)
             if tick:
                 tick()
             if timing is not None and time.monotonic() - checked > 5:  # the user pressed Stop: quit generating
@@ -1534,9 +1576,16 @@ def assist(prompt, model=None, files=(), session=None, keep=False, out=None, kno
                     if on_delta is not None:
                         on_delta(c["text"])
                     yield c["text"]
-            attempt_cap = min(MAX_ATTEMPT_S, REUSE_MAX_ATTEMPT_S) if session else MAX_ATTEMPT_S
-            if timing is not None and not got_visible and time.monotonic() - attempt_t0 > attempt_cap:
-                raise TimeoutError(f"attempt exceeded {attempt_cap}s without visible output")
+            if timing is not None and not got_visible:
+                if thought_len == 0:
+                    base_cap = min(SILENT_HANG_S, MAX_ATTEMPT_S)
+                else:
+                    base_cap = min(MAX_ATTEMPT_S, REUSE_MAX_ATTEMPT_S) if session else MAX_ATTEMPT_S
+                attempt_cap = min(base_cap, attempt_budget) if attempt_budget is not None else base_cap
+                if time.monotonic() - attempt_t0 > attempt_cap:
+                    cap_s = f"{int(attempt_cap)}s" if attempt_cap >= 1 else f"{attempt_cap:g}s"
+                    kind = "without thoughts or visible output" if thought_len == 0 else "without visible output"
+                    raise TimeoutError(f"attempt exceeded {cap_s} {kind}")
         for h in held:  # no hand-off: the root agent's text was the answer
             if on_delta is not None:
                 on_delta(h)
@@ -2817,16 +2866,73 @@ def reuse(body, model, keys=None, summary=None):
 
 
 RETRY_BUDGET = 600  # s: no new attempt starts after this; one that's streaming is never cut off
+MIN_RETRY_ATTEMPT_S = 180  # s: don't launch a new retry attempt if less than this remains in RETRY_BUDGET
+DNS_RETRY_WINDOW_S = 270.0  # s: time-based retry window for pre-send DNS/connect outages (2-3 min router reboots)
+DNS_BACKOFF_CAP_S = 20.0  # s: max sleep between pre-send DNS/connect retries (plus bounded jitter)
+DNS_MAX_TRIES = 30  # safety ceiling when monotonic time does not advance (e.g. mocked sleeps)
+_CONNECT_ERRNOS = frozenset(
+    e for e in (
+        getattr(errno, "ENETDOWN", None),
+        getattr(errno, "ENETUNREACH", None),
+        getattr(errno, "EHOSTDOWN", None),
+        getattr(errno, "EHOSTUNREACH", None),
+        getattr(errno, "ECONNREFUSED", None),
+        10050, 10051, 10061, 10064, 10065,  # Windows WSA network/connect errors
+        11001, 11002, 11004,  # Windows WSAHOST_NOT_FOUND / WSATRY_AGAIN / WSANO_DATA
+    ) if e is not None
+)
 
 
-def check_request(timing, again=False):
+def _min_retry_remaining():
+    if RETRY_BUDGET <= 0:
+        return 0.0
+    return min(float(MIN_RETRY_ATTEMPT_S), float(RETRY_BUDGET) * 0.5)
+
+
+def _is_presend_connect_error(exc):
+    """True for pre-send DNS/network-down/connect failures (router reboot, Wi-Fi drop); False for HTTP errors or stalls."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return False
+    seen = set()
+    cur = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, (socket.gaierror, ConnectionRefusedError)):
+            return True
+        if isinstance(cur, OSError) and not isinstance(cur, TimeoutError):
+            if getattr(cur, "errno", None) in _CONNECT_ERRNOS:
+                return True
+            msg = str(cur).lower()
+            if "getaddrinfo" in msg or "11001" in msg:
+                return True
+        if isinstance(cur, urllib.error.URLError):
+            reason = getattr(cur, "reason", None)
+            if isinstance(reason, BaseException):
+                cur = reason
+                continue
+            if isinstance(reason, str) and ("getaddrinfo" in reason.lower() or "11001" in reason):
+                return True
+        cur = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
+    return False
+
+
+def check_request(timing, again=False, min_remaining=None):
     """Stop work nobody will read (client gone) and, before another attempt, retry chains past RETRY_BUDGET."""
     gone = timing.get("gone")
     if gone and gone():
         raise ClientGone("client disconnected")
     dt = time.monotonic() - timing.get("t0", time.monotonic())
-    if again and (dt >= RETRY_BUDGET if RETRY_BUDGET <= 0 else dt > RETRY_BUDGET):
-        raise RequestDeadline(f"still no usable reply after {RETRY_BUDGET}s of retries")
+    if again:
+        if RETRY_BUDGET <= 0:
+            if dt >= RETRY_BUDGET:
+                raise RequestDeadline(f"still no usable reply after {RETRY_BUDGET}s of retries")
+        else:
+            remaining = RETRY_BUDGET - dt
+            need = _min_retry_remaining() if min_remaining is None else float(min_remaining)
+            if remaining <= 0 or (need > 0 and remaining < need):
+                raise RequestDeadline(
+                    f"insufficient retry budget remaining ({max(0.0, remaining):.0f}s of {RETRY_BUDGET}s)"
+                )
 
 
 def client_gone(sock):
@@ -2854,7 +2960,8 @@ def complete(prompt, model, tries=3, files=(), out=None, fallback=True, fallback
     """assist() with retry: the org policy block is stochastic, so a re-roll usually passes.
     If the chosen model keeps getting blocked, answer with FALLBACK and say so in the reply.
     Network drops (Wi-Fi blips, sleep) are retried with backoff for about a minute, separately from blocks."""
-    blocked = net = server = 0
+    blocked = net = server = dns_tries = 0
+    dns_t0 = None
     saved = None
     while blocked < tries:
         try:
@@ -2865,9 +2972,35 @@ def complete(prompt, model, tries=3, files=(), out=None, fallback=True, fallback
                 discard(o["session"])
             if isinstance(e, urllib.error.HTTPError) and 400 <= e.code < 500 and e.code not in (408, 429):
                 raise  # a 4xx is the request itself: six "network" retries only added ~80 s before the same failure
+            timing = getattr(TIMING, "request", None)
+            if _is_presend_connect_error(e):
+                HTTP_POOL.clear()
+                now = time.monotonic()
+                if dns_t0 is None:
+                    dns_t0 = now
+                dns_tries += 1
+                elapsed_dns = now - dns_t0
+                if elapsed_dns >= DNS_RETRY_WINDOW_S or dns_tries > DNS_MAX_TRIES:
+                    raise RuntimeError(f"Can't reach Gemini Enterprise (network): {e}")
+                if timing is not None:
+                    check_request(timing, again=True)
+                base_wait = min(2 ** dns_tries, DNS_BACKOFF_CAP_S)
+                jitter = (secrets.randbelow(1000) / 1000.0) * min(5.0, base_wait * 0.25)
+                wait_s = min(base_wait + jitter, max(0.0, DNS_RETRY_WINDOW_S - elapsed_dns))
+                if timing is not None and RETRY_BUDGET > 0:
+                    rem = RETRY_BUDGET - (now - timing.get("t0", now)) - _min_retry_remaining()
+                    if rem <= 0:
+                        check_request(timing, again=True)
+                    wait_s = min(wait_s, max(0.0, rem))
+                log(f"{model}: network/DNS unreachable, retrying in {wait_s:.1f}s ({elapsed_dns:.0f}s/{DNS_RETRY_WINDOW_S:.0f}s window): {e}")
+                if wait_s > 0:
+                    time.sleep(wait_s)
+                continue
             net += 1
             if net > 6:
                 raise RuntimeError(f"Can't reach Gemini Enterprise (network): {e}")
+            if timing is not None:
+                check_request(timing, again=True)
             log(f"{model}: {'reply stalled' if isinstance(e, TimeoutError) else 'network error'}, retrying ({net}/6): {e}")
             time.sleep(min(2 ** net, 20))
             continue
